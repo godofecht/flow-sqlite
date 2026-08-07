@@ -1,0 +1,36 @@
+# txn_write.flow — crash-recovery demo (part 1): write a transaction, then
+# simulate a crash (db_crash flushes dirty pages to disk but leaves the
+# rollback journal behind). Run txn_recover.flow next to see the journal
+# rolled back on open.
+#
+# Usage: FLOW_HOST=python ~/flow/flow run src/txn_write.flow
+#        FLOW_HOST=python ~/flow/flow run src/txn_recover.flow
+
+import sqlite.dbtypes { Database }
+import sqlite.engine { db_open, db_exec, db_crash }
+
+extern {
+    function printf(fmt: string, val: i64) -> i32
+}
+
+function main() -> i32 {
+    let mut db: Database = Database { table_count: 0, tables: [], err: [] }
+    let dbp: ptr<Database> = &db
+    let orc: i32 = db_open(dbp, "txn_demo.db", 1)
+    if orc != 0 {
+        printf("txn_write: open failed\n")
+        return 1
+    }
+    # committed autocommit statements
+    db_exec(dbp, "CREATE TABLE t(a INTEGER, b TEXT);")
+    db_exec(dbp, "INSERT INTO t VALUES (1, 'committed');")
+    # an uncommitted transaction
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO t VALUES (2, 'doomed');")
+    db_exec(dbp, "INSERT INTO t VALUES (3, 'doomed');")
+    db_exec(dbp, "UPDATE t SET b = 'changed' WHERE a = 1;")
+    # crash: pages flushed to disk, journal left behind, no rollback
+    db_crash(dbp)
+    printf("txn_write: crashed mid-transaction (hot journal left on disk)\n")
+    return 0
+}

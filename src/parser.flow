@@ -16,6 +16,7 @@ import sqlite.ast {
     NameBuf, Expr, ColDef, SelCol, CreateStmt, InsertStmt, SelectStmt,
     DropStmt, Stmt, MAX_COLS, MAX_EXPRS,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
+    ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
     OP_AND, OP_OR,
@@ -499,8 +500,38 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_kw(p, "DELETE") == 1 {
         return parse_delete(p, s)
     }
+    if p_kw(p, "BEGIN") == 1 {
+        return parse_txn(p, s, ST_BEGIN)
+    }
+    if p_kw(p, "COMMIT") == 1 or p_kw(p, "END") == 1 {
+        return parse_txn(p, s, ST_COMMIT)
+    }
+    if p_kw(p, "ROLLBACK") == 1 {
+        return parse_txn(p, s, ST_ROLLBACK)
+    }
     p_set_err(p, "unsupported statement")
     return 0
+}
+
+# BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE] [TRANSACTION] | COMMIT [TRANSACTION]
+# | END [TRANSACTION] | ROLLBACK [TRANSACTION] — no payload, just the kind.
+function parse_txn(p: ptr<Parser>, s: ptr<Stmt>, kind: i32) -> i32 {
+    p_advance(p)   # the keyword
+    s[0].kind = kind
+    if kind == ST_BEGIN {
+        # optional BEGIN DEFERRED | IMMEDIATE | EXCLUSIVE [TRANSACTION]
+        if p_kw(p, "DEFERRED") == 1 or p_kw(p, "IMMEDIATE") == 1 or p_kw(p, "EXCLUSIVE") == 1 {
+            p_advance(p)
+        }
+        p_accept_kw(p, "TRANSACTION")
+    } else {
+        p_accept_kw(p, "TRANSACTION")
+    }
+    if p_at_end(p) == 0 and p_op(p, ";") == 0 {
+        p_set_err(p, "syntax error")
+        return 0
+    }
+    return 1
 }
 
 function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {

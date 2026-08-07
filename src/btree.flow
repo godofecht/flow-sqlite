@@ -372,10 +372,13 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
         b_set_content(npg, noff, content2)
         pager_dirty(db, np)
         # old page keeps cells [0..mid); content start drops to the lowest
-        # surviving cell so future inserts reclaim the dead region
+        # surviving cell so future inserts reclaim the dead region. The page
+        # may have been flushed clean at a statement boundary, so the
+        # truncation must be marked dirty explicitly (or the split is lost).
         pg = pager_get(db, pageno)
         b_set_count(pg, off, mid)
         refresh_content(pg, off, hs)
+        pager_dirty(db, pageno)
         # separator = largest key in the lower half (cell mid - 1), so the
         # invariant "left child keys <= sep < right child keys" holds
         let mut sepk: i64 = 0
@@ -579,6 +582,7 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
         b_set_count(pg, off, mid)
         b_set_right(pg, off, sep_child)
         refresh_content(pg, off, hs)
+        pager_dirty(db, pageno)
         sp[0].did = 1
         sp[0].pg = np
         sp[0].key = sepk

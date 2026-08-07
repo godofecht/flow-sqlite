@@ -11,6 +11,9 @@ export const ST_SELECT: i32 = 3
 export const ST_DROP: i32 = 4
 export const ST_UPDATE: i32 = 5
 export const ST_DELETE: i32 = 6
+export const ST_BEGIN: i32 = 7
+export const ST_COMMIT: i32 = 8
+export const ST_ROLLBACK: i32 = 9
 
 # ---- Expression node kinds ----
 export const EX_LITERAL: i32 = 0

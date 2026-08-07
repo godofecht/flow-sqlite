@@ -11,8 +11,11 @@ tables and rows **persist across runs** — plus the **full DML surface**
 SELECT executor is a **VDBE-style bytecode program** — the AST compiles to a
 flat `OP_Column`/`OP_ResultRow`/... instruction stream executed by a stack
 VM, the way real SQLite compiles SQL — benchmarked 1.0–9.4× faster than the
-tree-walking evaluator it replaced. Nothing binds to the C `sqlite3` library:
-every token, AST node, instruction, record byte, and page is Flow code.
+tree-walking evaluator it replaced. Milestone 6: **transactions** — a rollback
+journal over the pager (`BEGIN`/`COMMIT`/`ROLLBACK`, statement-level
+savepoints, crash recovery at open). Nothing binds to the C `sqlite3`
+library: every token, AST node, instruction, record byte, journal record, and
+page is Flow code.
 
 ## Status
 
@@ -25,12 +28,13 @@ every token, AST node, instruction, record byte, and page is Flow code.
 | **VDBE (`src/vdbe.flow`)** | ✅ AST → bytecode compiler + stack VM (`OP_Column`, `OP_IfNot`, `OP_AggStep`, `OP_ResultRow`, …), prepared execution, result-buffer sorter |
 | **Bench (`src/bench.flow`)** | ✅ diff harness (VDBE ≡ tree-walker on every query) + timing; 1.0–9.4× speedup |
 | **Pager (`src/pager.flow`)** | ✅ 4096-byte pages, 32-slot page cache with dirty write-back, 100-byte page-1 header, freelist |
+| **Transactions (`src/pager.flow`)** | ✅ rollback journal, BEGIN/COMMIT/ROLLBACK, statement savepoints, hot-journal crash recovery at open |
 | **Record format (`src/record.flow`)** | ✅ varints, SQLite serial types, record encode/decode |
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Persistence** | ✅ tables/rows survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **47/47 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **65/65 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
-| **Differential tests (`tests/`)** | ✅ 20 SQL scripts, output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 21 SQL scripts (incl. transactions), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -55,8 +59,13 @@ FLOW_HOST=python flow run src/persist_read.flow    # verifies the data survived
 
 # differential tests: every corpus script must produce output byte-identical
 # (after normalization) to the system sqlite3 CLI
-python3 tests/difftest.py   # 20 scripts, 0 mismatches
+python3 tests/difftest.py   # 21 scripts, 0 mismatches
 python3 tests/difftest.py 03_where.sql   # run one script
+
+# transaction crash-recovery demo: txn_write "crashes" mid-transaction,
+# leaving a hot journal; txn_recover reopens and proves the rollback
+FLOW_HOST=python flow run src/txn_write.flow    # writes txn_demo.db + journal, then "crashes"
+FLOW_HOST=python flow run src/txn_recover.flow  # rolls back the hot journal, verifies
 ```
 
 ## Architecture
@@ -69,26 +78,29 @@ src/
 ├── parser.flow    # recursive-descent parser → Stmt + Expr arena
 ├── dbtypes.flow   # shared Row/Table/Database types + expression resolvers
 │                  # (imported by engine + vdbe to avoid a module cycle)
-├── pager.flow     # 4096-byte pages, page cache, page-1 header, freelist
+├── pager.flow     # 4096-byte pages, page cache, page-1 header, freelist,
+│                  # rollback journal: tx state, journal write, commit/rollback,
+│                  # statement savepoints, hot-journal crash recovery
 ├── record.flow    # varints, serial types, record encode/decode
 ├── btree.flow     # SQLite table b-trees: cells, split insert, delete, cursor
 ├── engine.flow    # catalog on page 1, DML, persistence; SELECT → VDBE.
 │                  # exec_select_tree keeps the old tree-walker as bench baseline
 ├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
 │                  # stack VM (vdbe_run), accumulator slots, result-buffer sort
-├── main.flow      # self-testing demo (47 checks)
+├── main.flow      # self-testing demo (65 checks, incl. transactions)
 ├── repl.flow      # persistent interactive shell
 ├── bench.flow     # VDBE vs tree-walker: result-diff harness + timing table
 ├── persist_write.flow / persist_read.flow  # cross-run persistence demo
+├── txn_write.flow / txn_recover.flow       # crash-recovery demo (hot journal)
 └── compile_check2.flow  # storage-stack driver (insert storm, reopen, delete)
 ```
 
 ```
 tests/
 ├── difftest.py    # differential harness: flow REPL binary vs system sqlite3
-└── corpus/*.sql   # 20 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
+└── corpus/*.sql   # 21 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
                    # grouping, NULLs, type ordering, arithmetic, strings,
-                   # affinity, errors, PKs, aliases, qualified names
+                   # affinity, errors, PKs, aliases, qualified names, transactions
 ```
 
 ### Differential testing (milestone 5)
@@ -116,6 +128,31 @@ fixed a batch of real semantic bugs:
 
 Modules are wired through `flow.toml` `[paths] sqlite = "src"`, so
 `import sqlite.parser { ... }` etc.
+
+### Transactions (milestone 6: the rollback journal)
+
+A transaction is made durable through a **rollback journal**: the first time
+a statement modifies a page, the page's pre-modification content is appended
+to `<database>-journal` (a documented 28-byte header + 4104-byte records;
+real sqlite3 3.47+ adds a nonce/checksum we don't need since only this
+engine reads the journal back). `COMMIT` flushes all pages then deletes the
+journal; `ROLLBACK` (or a crash detected at next open) rewinds the file by
+restoring those originals. Statement-level savepoints (`pager_stmt_begin` /
+`pager_stmt_rollback`) record the journal length before each statement, so a
+failed statement inside an explicit transaction undoes only itself while the
+transaction stays open — exactly sqlite3's semantics. Autocommit wraps every
+write statement in its own transaction. `db_close` rolls back an open
+transaction like sqlite3; `db_crash`/`pager_crash` simulate a crash by
+flushing pages and closing while leaving the journal hot, which the next
+`db_open`'s recovery rolls back. Transaction semantics (`BEGIN` nested error,
+no-transaction `COMMIT`/`ROLLBACK` errors, statement-error behavior) are
+verified in the self-test demo and differential corpus.
+
+Known durability simplification: a crash in the tiny window between `COMMIT`'s
+final page flush and the journal deletion would, on reopen, roll back a
+committed transaction. Real SQLite closes this window by cross-checking the
+database change counter against the journal before considering it hot; ours
+does not yet — documented, not silently relied upon.
 
 ### The on-disk format (SQLite `fileformat2.html`)
 
@@ -221,13 +258,16 @@ per-row projection. The harness verifies every result row (all cells via
 - **Fixed limits:** 8 tables, 8 columns, 200 rows per table, 63-byte text
   values, 1024-byte records. These are milestone simplifications, not
   architecture.
+- **The per-statement flush exposed a latent b-tree bug.** Wrapping every
+  write in a transaction means dirty pages are flushed at every statement
+  boundary. The b-tree split paths truncated the old page's cell count but
+  never marked it dirty, so with a clean page the truncation was silently
+  lost on the next flush (multi-page tables corrupted on reopen). The splits
+  now `pager_dirty` the old page explicitly.
 
 ## Roadmap
 
-- **Milestone 5 — transactions.** A rollback journal (or journal-mode
-  semantics) over the pager, `BEGIN`/`COMMIT`/`ROLLBACK`, and the VDBE
-  extended to multi-statement programs.
-- **Milestone 5 — indexes.** Index b-trees (unique + non-unique), index
+- **Milestone 7 — indexes.** Index b-trees (unique + non-unique), index
   lookups in WHERE, then joins (nested-loop and hash), and `GROUP BY`
   index-ordered plans.
 - **Depth.** The trunk-page freelist format, overflow pages for large

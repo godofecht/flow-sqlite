@@ -12,7 +12,8 @@ import sqlite.value {
     AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT
 }
 import sqlite.pager {
-    pager_open, pager_close, pager_alloc
+    pager_open, pager_close, pager_alloc, pager_begin_tx, pager_commit,
+    pager_rollback, pager_stmt_begin, pager_stmt_rollback, pager_crash
 }
 import sqlite.record { record_encode, record_decode }
 import sqlite.btree {
@@ -27,6 +28,7 @@ import sqlite.ast {
     NameBuf, Expr, ColDef, CreateStmt, InsertStmt, SelectStmt,
     DropStmt, UpdateStmt, DeleteStmt, Stmt, MAX_COLS,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
+    ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
     EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
     OP_AND, OP_OR,
@@ -68,6 +70,14 @@ export function db_open(db: ptr<Database>, path: string, fresh: i32) -> i32 {
     if fresh == 1 {
         return 0
     }
+    return db_reload(db)
+}
+
+# Rebuild the in-memory catalog + tables from the on-disk b-trees. Used after
+# open and after any rollback (which rewinds the file).
+export function db_reload(db: ptr<Database>) -> i32 {
+    db[0].table_count = 0
+    db[0].seq = 1
     # reload: walk the catalog b-tree on page 1, rebuilding each table
     let mut cur: BtreeCursor = BtreeCursor { stk: [], depth: 0 }
     btree_first(&db[0].file, 1, &cur)
@@ -96,7 +106,18 @@ export function db_open(db: ptr<Database>, path: string, fresh: i32) -> i32 {
 }
 
 export function db_close(db: ptr<Database>) {
+    # sqlite3 rolls back an uncommitted transaction on close
+    if db[0].txn == 1 {
+        pager_rollback(&db[0].file)
+        db[0].txn = 0
+    }
     pager_close(&db[0].file)
+}
+
+# simulate a crash: pages flushed to disk but the journal is left behind
+# (the next open's pager_recover rolls the uncommitted transaction back)
+export function db_crash(db: ptr<Database>) {
+    pager_crash(&db[0].file)
 }
 
 # serialize the catalog row for table ti (uses its current rootpage).
@@ -1316,6 +1337,38 @@ function print_result(db: ptr<Database>, sel: SelectStmt, ti: i32, res: ptr<Row>
 # Top-level statement runner
 # ============================================================================
 
+# dispatch one parsed statement (no transaction handling here)
+function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Row>, nres: ptr<i32>, mode: i32) -> i32 {
+    if s[0].kind == ST_CREATE {
+        return exec_create(db, &s[0].create)
+    }
+    if s[0].kind == ST_DROP {
+        return exec_drop(db, &s[0].drop)
+    }
+    if s[0].kind == ST_INSERT {
+        return exec_insert(db, &s[0].insert)
+    }
+    if s[0].kind == ST_UPDATE {
+        return exec_update(db, p, &s[0].update)
+    }
+    if s[0].kind == ST_DELETE {
+        return exec_delete(db, p, &s[0].delete)
+    }
+    # SELECT
+    let mut scratch: array<Row, 200> = []
+    let mut nr: i32 = 0
+    let sel: SelectStmt = s[0].select
+    let ti: i32 = find_table(db, sel.from.b)
+    if mode == 1 {
+        return exec_select_vdbe(db, p, sel, res, 200, nres)
+    }
+    let rc2: i32 = exec_select_vdbe(db, p, sel, scratch, 200, &nr)
+    if rc2 == 0 {
+        print_result(db, sel, ti, scratch, nr)
+    }
+    return rc2
+}
+
 export function db_run(db: ptr<Database>, sql: string, res: ptr<Row>, nres: ptr<i32>, mode: i32) -> i32 {
     let mut p: Parser = new_parser()
     let nt: i32 = tokenize(sql, p.toks, 400)
@@ -1346,28 +1399,59 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<Row>, nres: ptr<
             }
             break
         }
-        if s.kind == ST_CREATE {
-            rc = exec_create(db, &s.create)
-        } elif s.kind == ST_DROP {
-            rc = exec_drop(db, &s.drop)
-        } elif s.kind == ST_INSERT {
-            rc = exec_insert(db, &s.insert)
-        } elif s.kind == ST_UPDATE {
-            rc = exec_update(db, &p, &s.update)
-        } elif s.kind == ST_DELETE {
-            rc = exec_delete(db, &p, &s.delete)
-        } elif s.kind == ST_SELECT {
-            let mut scratch: array<Row, 200> = []
-            let mut nr: i32 = 0
-            let sel: SelectStmt = s.select
-            let ti: i32 = find_table(db, sel.from.b)
-            if mode == 1 {
-                rc = exec_select_vdbe(db, &p, sel, res, 200, nres)
+        # ---- transaction control ----
+        if s.kind == ST_BEGIN {
+            if db[0].txn == 1 {
+                db_set_err(db, "cannot start a transaction within a transaction")
+                rc = 1
             } else {
-                rc = exec_select_vdbe(db, &p, sel, scratch, 200, &nr)
-                if rc == 0 {
-                    print_result(db, sel, ti, scratch, nr)
+                pager_begin_tx(&db[0].file)
+                db[0].txn = 1
+            }
+        } elif s.kind == ST_COMMIT {
+            if db[0].txn == 0 {
+                db_set_err(db, "cannot commit - no transaction is active")
+                rc = 1
+            } else {
+                pager_commit(&db[0].file)
+                db[0].txn = 0
+            }
+        } elif s.kind == ST_ROLLBACK {
+            if db[0].txn == 0 {
+                db_set_err(db, "cannot rollback - no transaction is active")
+                rc = 1
+            } else {
+                pager_rollback(&db[0].file)
+                db[0].txn = 0
+                db_reload(db)
+            }
+        } else {
+            let mut is_write: i32 = 0
+            if s.kind == ST_CREATE or s.kind == ST_DROP or s.kind == ST_INSERT or s.kind == ST_UPDATE or s.kind == ST_DELETE {
+                is_write = 1
+            }
+            if is_write == 1 and db[0].txn == 1 {
+                # explicit tx: statement savepoint, so a failure rolls back
+                # only this statement (sqlite3 keeps the tx open)
+                let sp: i32 = pager_stmt_begin(&db[0].file)
+                rc = exec_stmt(db, &p, &s, res, nres, mode)
+                if rc != 0 {
+                    pager_stmt_rollback(&db[0].file, sp)
+                    db_reload(db)
                 }
+            } elif is_write == 1 {
+                # autocommit: an implicit transaction around the statement
+                pager_begin_tx(&db[0].file)
+                rc = exec_stmt(db, &p, &s, res, nres, mode)
+                if rc != 0 {
+                    pager_rollback(&db[0].file)
+                    db_reload(db)
+                } else {
+                    pager_commit(&db[0].file)
+                }
+            } else {
+                # SELECT: never writes pages, no journaling needed
+                rc = exec_stmt(db, &p, &s, res, nres, mode)
             }
         }
         if rc != 0 {

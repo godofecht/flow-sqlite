@@ -16,7 +16,31 @@ extern {
     function fseek(fp: ptr<u8>, off: i64, whence: i32) -> i32
     function fflush(fp: ptr<u8>) -> i32
     function memset(dst: ptr<u8>, c: i32, n: i64) -> ptr<u8>
+    function remove(path: string) -> i32
 }
+
+# ============================================================================
+# Rollback journal (milestone 2: transactions)
+#
+# A transaction is durable via a rollback journal: before a page's first
+# modification in a statement, its pre-modification content is appended to
+# <database>-journal. COMMIT deletes the journal; ROLLBACK (or a crash
+# detected at open) rewinds the file by restoring those originals. The
+# journal also gives statement-level savepoints: pager_stmt_begin records the
+# current record count, and pager_stmt_rollback applies only the records
+# written since that point, so a failed statement inside an explicit
+# transaction undoes just itself (sqlite3 semantics).
+#
+# Journal format (documented here; only our own pager reads it):
+#   28-byte header: [0..8)  nHdr = 28 (i64 BE)
+#                   [8..16) page size (i64 BE)
+#                   [16..24) record count (i64 BE)
+#                   [24..28) reserved
+#   then records of 4104 bytes: [0..4) pageno (i32 BE), [4..8) zeros,
+#                               [8..4104) original page content
+# NOTE: real sqlite3's journal adds a nonce/checksum (3.47+ format); ours is
+# a documented simplification — only this engine reads it back.
+# ============================================================================
 
 export const PAGE_SIZE: i32 = 4096
 export const HEADER_SIZE: i32 = 100
@@ -42,8 +66,17 @@ export struct DbFile {
     change: i32,       # file change counter (header offset 24)
     seq: i64,          # next sqlite_schema rowid (recomputed on open)
     err: array<u8, 128>,
-    pages: array<Page, 32>
+    pages: array<Page, 32>,
+    # ---- transaction state ----
+    in_tx: i32,             # 1 while a transaction is open
+    jfp: ptr<u8>,           # journal file handle (null until first write)
+    jn: i32,                # number of records in the journal
+    stmt: i32,              # statement sequence (for statement savepoints)
+    jpath: array<u8, 160>,  # "<database>-journal" path
+    jflag: array<i32, 32>   # per cache slot: last statement that journaled it
 }
+
+const JREC: i32 = 4104   # journal record size: 4 pageno + 4 pad + 4096 content
 
 # ============================================================================
 # Big-endian accessors
@@ -71,6 +104,17 @@ export function rd64(p: ptr<u8>, o: i32) -> i64 {
         i = i + 1
     }
     return v
+}
+
+export function wr64(p: ptr<u8>, o: i32, v: i64) {
+    p[o] = ((v / 72057594037927936) % 256) as u8
+    p[o + 1] = ((v / 281474976710656) % 256) as u8
+    p[o + 2] = ((v / 1099511627776) % 256) as u8
+    p[o + 3] = ((v / 4294967296) % 256) as u8
+    p[o + 4] = ((v / 16777216) % 256) as u8
+    p[o + 5] = ((v / 65536) % 256) as u8
+    p[o + 6] = ((v / 256) % 256) as u8
+    p[o + 7] = (v % 256) as u8
 }
 
 export function wr16(p: ptr<u8>, o: i32, v: i32) {
@@ -102,6 +146,16 @@ export function pager_init(db: ptr<DbFile>) {
     db[0].change = 0
     db[0].seq = 1
     db[0].err[0] = 0
+    db[0].in_tx = 0
+    db[0].jfp = null
+    db[0].jn = 0
+    db[0].stmt = 0
+    db[0].jpath[0] = 0
+    let mut i: i32 = 0
+    while i < NCACHE {
+        db[0].jflag[i] = 0 - 1
+        i = i + 1
+    }
 }
 
 function pager_set_err(db: ptr<DbFile>, msg: string) {
@@ -122,8 +176,32 @@ export function pager_ok(db: ptr<DbFile>) -> i32 {
     return db[0].ok
 }
 
+# build the journal path ("<database>-journal") into db[0].jpath
+function build_jpath(db: ptr<DbFile>, path: string) {
+    let mut i: i32 = 0
+    let p: ptr<u8> = path
+    while i < 140 {
+        let c: i32 = p[i] as i32
+        if c == 0 {
+            break
+        }
+        db[0].jpath[i] = p[i]
+        i = i + 1
+    }
+    db[0].jpath[i] = 45      # '-'
+    db[0].jpath[i + 1] = 106 # j
+    db[0].jpath[i + 2] = 111 # o
+    db[0].jpath[i + 3] = 117 # u
+    db[0].jpath[i + 4] = 114 # r
+    db[0].jpath[i + 5] = 110 # n
+    db[0].jpath[i + 6] = 97  # a
+    db[0].jpath[i + 7] = 108 # l
+    db[0].jpath[i + 8] = 0
+}
+
 # Open (or create) a database file. fresh == 1 truncates/creates a new file.
 export function pager_open(db: ptr<DbFile>, path: string, fresh: i32) -> i32 {
+    build_jpath(db, path)
     let mut fp: ptr<u8> = null
     let mut is_new: i32 = 0
     if fresh == 1 {
@@ -133,6 +211,9 @@ export function pager_open(db: ptr<DbFile>, path: string, fresh: i32) -> i32 {
             return 1
         }
         is_new = 1
+        # a stale journal from a crashed run must not outlive a fresh db
+        let jp: string = db[0].jpath
+        remove(jp)
     } else {
         fp = fopen(path, "r+b")
         if fp == null {
@@ -142,6 +223,8 @@ export function pager_open(db: ptr<DbFile>, path: string, fresh: i32) -> i32 {
                 return 1
             }
             is_new = 1
+            let jp2: string = db[0].jpath
+            remove(jp2)
         }
     }
     db[0].fp = fp
@@ -167,7 +250,9 @@ export function pager_open(db: ptr<DbFile>, path: string, fresh: i32) -> i32 {
         hdr_write(db)
         return 0
     }
-    # existing file: parse the header
+    # existing file: roll back any hot journal left by a crash, THEN parse
+    # the header (the journal may restore page 1 itself)
+    pager_recover(db)
     let mut pg1: ptr<u8> = pager_get(db, 1)
     let magic: array<u8, 17> = [
         83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0
@@ -180,13 +265,19 @@ export function pager_open(db: ptr<DbFile>, path: string, fresh: i32) -> i32 {
         }
         m = m + 1
     }
+    pager_read_hdr(db)
+    return 0
+}
+
+# re-read the header fields from page 1 (after open and after rollback)
+export function pager_read_hdr(db: ptr<DbFile>) {
+    let mut pg1: ptr<u8> = pager_get(db, 1)
     db[0].page_count = rd32(pg1, 28)
     db[0].freelist = rd32(pg1, 32)
     db[0].nfree = rd32(pg1, 36)
     db[0].cookie = rd32(pg1, 40)
     db[0].largest = rd32(pg1, 52)
     db[0].change = rd32(pg1, 24)
-    return 0
 }
 
 # Write the 100-byte database header into page 1 (marks it dirty).
@@ -256,6 +347,7 @@ export function pager_get(db: ptr<DbFile>, pageno: i32) -> ptr<u8> {
     db[0].pages[slot].valid = 1
     db[0].pages[slot].dirty = 0
     db[0].pages[slot].pageno = pageno
+    db[0].jflag[slot] = 0 - 1   # fresh page: not yet journaled for any statement
     memset(db[0].pages[slot].data, 0, PAGE_SIZE)
     let off2: i64 = (pageno - 1) * PAGE_SIZE
     fseek(db[0].fp, off2, 0)
@@ -268,6 +360,15 @@ export function pager_dirty(db: ptr<DbFile>, pageno: i32) {
     while i < db[0].ncache {
         if db[0].pages[i].valid == 1 and db[0].pages[i].pageno == pageno {
             db[0].pages[i].dirty = 1
+            # rollback journal: the first time this page is dirtied in the
+            # current statement, record its pre-modification content (read
+            # from the file — the cache buffer has already been modified).
+            # The file still holds the original unless the page was written
+            # back mid-statement, in which case it was already journaled.
+            if db[0].in_tx == 1 and db[0].jflag[i] != db[0].stmt {
+                j_append(db, pageno)
+                db[0].jflag[i] = db[0].stmt
+            }
             return
         }
         i = i + 1
@@ -327,6 +428,226 @@ export function pager_flush(db: ptr<DbFile>) {
 export function pager_close(db: ptr<DbFile>) {
     if db[0].ok == 1 {
         pager_flush(db)
+        fclose(db[0].fp)
+        db[0].fp = null
+        db[0].ok = 0
+    }
+}
+
+# ============================================================================
+# Transactions (rollback journal)
+# ============================================================================
+
+# open/create the journal file and write a fresh header
+function j_open(db: ptr<DbFile>) -> i32 {
+    if db[0].jfp != null {
+        return 0
+    }
+    let jp: string = db[0].jpath
+    db[0].jfp = fopen(jp, "w+b")
+    if db[0].jfp == null {
+        pager_set_err(db, "cannot open journal")
+        return 1
+    }
+    let mut hdr: array<u8, 28> = []
+    wr64(hdr, 0, 28)
+    wr64(hdr, 8, PAGE_SIZE)
+    wr64(hdr, 16, 0)
+    wr32(hdr, 24, 0)
+    fwrite(hdr, 28, 1, db[0].jfp)
+    db[0].jn = 0
+    return 0
+}
+
+# append a journal record for pageno, capturing the page's current on-disk
+# content (the cache buffer has already been modified by the caller — the
+# file still holds the pre-modification bytes, or zeros for a fresh page).
+# The header's record count is rewritten after each append so crash recovery
+# knows how many records are valid.
+function j_append(db: ptr<DbFile>, pageno: i32) {
+    if j_open(db) != 0 {
+        return
+    }
+    let mut rec: array<u8, 4104> = []
+    # zero the record: for a fresh page (offset at/beyond EOF) the fread below
+    # returns 0 bytes and would otherwise leave the "original" as garbage
+    memset(rec, 0, JREC)
+    wr32(rec, 0, pageno)
+    let off: i64 = (pageno - 1) * PAGE_SIZE
+    fseek(db[0].fp, off, 0)
+    fread(rec + 8, 1, PAGE_SIZE, db[0].fp)
+    let rec_off: i64 = 28 + (db[0].jn as i64) * JREC
+    fseek(db[0].jfp, rec_off, 0)
+    fwrite(rec, JREC, 1, db[0].jfp)
+    db[0].jn = db[0].jn + 1
+    let mut nb: array<u8, 8> = []
+    wr64(nb, 0, db[0].jn)
+    fseek(db[0].jfp, 16, 0)
+    fwrite(nb, 8, 1, db[0].jfp)
+}
+
+# apply journal records [jf, jt) to the database file in REVERSE order:
+# a page may be journaled more than once across statements (its content at
+# each statement boundary), so the earliest record for a page — the true
+# pre-transaction original — must be written last to win.
+function j_apply_range(db: ptr<DbFile>, jf: i32, jt: i32) {
+    let mut i: i32 = jt - 1
+    while i >= jf {
+        let rec_off: i64 = 28 + (i as i64) * JREC
+        fseek(db[0].jfp, rec_off, 0)
+        let mut rec: array<u8, 8> = []
+        let got: i64 = fread(rec, 1, 8, db[0].jfp)
+        if got < 8 {
+            break
+        }
+        let pageno: i32 = rd32(rec, 0)
+        let mut content: array<u8, 4096> = []
+        let cgot: i64 = fread(content, 1, PAGE_SIZE, db[0].jfp)
+        if cgot < PAGE_SIZE {
+            break
+        }
+        if pageno >= 1 {
+            let off: i64 = (pageno - 1) * PAGE_SIZE
+            fseek(db[0].fp, off, 0)
+            fwrite(content, PAGE_SIZE, 1, db[0].fp)
+        }
+        i = i - 1
+    }
+}
+
+# invalidate every cached page so the next pager_get re-reads from disk
+function pager_invalidate(db: ptr<DbFile>) {
+    let mut i: i32 = 0
+    while i < db[0].ncache {
+        db[0].pages[i].valid = 0
+        db[0].pages[i].dirty = 0
+        i = i + 1
+    }
+}
+
+# close the journal handle and delete the journal file
+function j_close(db: ptr<DbFile>) {
+    if db[0].jfp != null {
+        fclose(db[0].jfp)
+        db[0].jfp = null
+    }
+    let jp: string = db[0].jpath
+    remove(jp)
+    db[0].jn = 0
+}
+
+# open a transaction (BEGIN / implicit per-statement tx)
+export function pager_begin_tx(db: ptr<DbFile>) -> i32 {
+    pager_flush(db)   # ensure any pre-tx dirty pages are already on disk
+    db[0].in_tx = 1
+    db[0].stmt = 0
+    db[0].jn = 0
+    # stale per-slot "journaled in statement N" flags from a previous tx must
+    # not suppress journaling in this one
+    let mut i: i32 = 0
+    while i < db[0].ncache {
+        db[0].jflag[i] = 0 - 1
+        i = i + 1
+    }
+    return 0
+}
+
+# statement savepoint: flush so the journal's "original" for this statement
+# is the state after all prior statements of the tx. Returns the journal
+# record index at the savepoint.
+export function pager_stmt_begin(db: ptr<DbFile>) -> i32 {
+    pager_flush(db)
+    db[0].stmt = db[0].stmt + 1
+    return db[0].jn
+}
+
+# undo everything the statement wrote since the savepoint (statement rollback)
+export function pager_stmt_rollback(db: ptr<DbFile>, sp: i32) {
+    if db[0].in_tx == 0 or db[0].jfp == null {
+        return
+    }
+    if db[0].jn > sp {
+        j_apply_range(db, sp, db[0].jn)
+        db[0].jn = sp
+        let mut nb: array<u8, 8> = []
+        wr64(nb, 0, sp)
+        fseek(db[0].jfp, 16, 0)
+        fwrite(nb, 8, 1, db[0].jfp)
+    }
+    pager_invalidate(db)
+    pager_read_hdr(db)
+}
+
+# commit: flush all pages, then delete the journal
+export function pager_commit(db: ptr<DbFile>) -> i32 {
+    if db[0].in_tx == 0 {
+        return 0
+    }
+    pager_flush(db)
+    j_close(db)
+    db[0].in_tx = 0
+    return 0
+}
+
+# roll back the whole transaction: apply every record, then delete the journal
+export function pager_rollback(db: ptr<DbFile>) -> i32 {
+    if db[0].in_tx == 0 {
+        return 0
+    }
+    if db[0].jfp != null and db[0].jn > 0 {
+        j_apply_range(db, 0, db[0].jn)
+    }
+    j_close(db)
+    db[0].in_tx = 0
+    pager_invalidate(db)
+    pager_read_hdr(db)
+    return 0
+}
+
+# crash recovery: if a hot journal is present (a previous process crashed
+# mid-transaction), roll it back before the database is used. Journals not in
+# our format are left untouched.
+export function pager_recover(db: ptr<DbFile>) -> i32 {
+    let jp: string = db[0].jpath
+    let jf: ptr<u8> = fopen(jp, "rb")
+    if jf == null {
+        return 0
+    }
+    let mut hdr: array<u8, 28> = []
+    let got: i64 = fread(hdr, 1, 28, jf)
+    if got >= 24 {
+        let nh: i64 = rd64(hdr, 0)
+        let ps: i64 = rd64(hdr, 8)
+        let nrec: i64 = rd64(hdr, 16)
+        if nh == 28 and ps == PAGE_SIZE and nrec > 0 and nrec < 100000 {
+            db[0].jfp = jf
+            j_apply_range(db, 0, nrec as i32)
+            db[0].jfp = null
+            fclose(jf)
+            remove(jp)
+            return 0
+        }
+        # a journal that is ours but holds no records (a crash right after the
+        # header was written) has nothing to restore — just clean it up
+        if nh == 28 and ps == PAGE_SIZE and nrec == 0 {
+            fclose(jf)
+            remove(jp)
+            return 0
+        }
+    }
+    fclose(jf)
+    return 0
+}
+
+# simulate a crash: flush dirty pages to disk, close both files, but LEAVE
+# the journal behind (a hot journal for the next open to recover)
+export function pager_crash(db: ptr<DbFile>) {
+    if db[0].ok == 1 {
+        pager_flush(db)
+        if db[0].jfp != null {
+            fclose(db[0].jfp)
+            db[0].jfp = null
+        }
         fclose(db[0].fp)
         db[0].fp = null
         db[0].ok = 0

@@ -10,6 +10,8 @@ import sqlite.value { fmt_i64, str_eq }
 
 extern {
     function printf(fmt: string, val: i64) -> i32
+    function fopen(path: string, mode: string) -> ptr<u8>
+    function fclose(fp: ptr<u8>) -> i32
 }
 
 # run one SELECT-bearing check; returns 1 on pass
@@ -44,6 +46,30 @@ function run_check_str(dbp: ptr<Database>, sql: string, want: string, name: stri
     let msg: string = "  CHECK " + name + " got=" + outs + " want=" + want + " rc=" + rcs
     printf("%s\n", msg)
     if rc == 0 and str_eq(outs, want) == 1 {
+        return 1
+    }
+    return 0
+}
+
+# run a statement that must FAIL (nonzero rc); returns 1 on pass
+function run_check_err(dbp: ptr<Database>, sql: string, name: string) -> i32 {
+    let rc: i32 = db_exec(dbp, sql)
+    let mut rcb: array<u8, 96> = []
+    fmt_i64(rcb, 96, rc as i64)
+    let rcs: string = rcb
+    let msg: string = "  CHECK " + name + " rc=" + rcs + " (expected error)"
+    printf("%s\n", msg)
+    if rc != 0 {
+        return 1
+    }
+    return 0
+}
+
+# does the rollback journal file currently exist on disk?
+function journal_exists() -> i32 {
+    let f: ptr<u8> = fopen("flow_test.db-journal", "rb")
+    if f != null {
+        fclose(f)
         return 1
     }
     return 0
@@ -317,6 +343,120 @@ function main() -> i32 {
 
     total = total + 1
     pass = pass + run_check_str(dbp, "SELECT item FROM sales ORDER BY qty DESC, item ASC LIMIT 1", "apple", "persist order")
+
+    # ---- transactions: BEGIN / COMMIT / ROLLBACK over the journal ----
+    header("")
+    header("Transactions (BEGIN/COMMIT/ROLLBACK + rollback journal):")
+
+    # 1. BEGIN..ROLLBACK undoes the INSERT (journal restores the original page)
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO sales(item, qty) VALUES ('peach', 9);")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales WHERE item = 'peach'", 1, "tx insert visible")
+    db_exec(dbp, "ROLLBACK;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales WHERE item = 'peach'", 0, "tx rollback undid insert")
+
+    # 2. BEGIN..COMMIT keeps the INSERT
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO sales(item, qty) VALUES ('peach', 9);")
+    db_exec(dbp, "COMMIT;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales WHERE item = 'peach'", 1, "tx commit kept insert")
+
+    # 3. nested BEGIN is an error, outer tx stays open
+    db_exec(dbp, "BEGIN;")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "BEGIN;", "nested begin errors")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales", 6, "outer tx alive after nested-begin error")
+    db_exec(dbp, "ROLLBACK;")
+
+    # 4. COMMIT / ROLLBACK with no open tx are errors
+    total = total + 1
+    pass = pass + run_check_err(dbp, "COMMIT;", "commit without tx errors")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ROLLBACK;", "rollback without tx errors")
+
+    # 5. a statement error inside a tx rolls back only that statement
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO sales(item, qty) VALUES ('kiwi', 2);")
+    # duplicate primary key: INSERT INTO users(id=100) already exists (Zed)
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO users(id, name, age, score) VALUES (100, 'Dup', 1, 1.0);", "dup pk errors inside tx")
+    db_exec(dbp, "INSERT INTO sales(item, qty) VALUES ('plum', 4);")
+    db_exec(dbp, "COMMIT;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales WHERE item = 'kiwi' OR item = 'plum'", 2, "tx survived statement error")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM users WHERE id = 100", 1, "dup insert rolled back")
+
+    # 6. DDL inside a transaction rolls back too
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "CREATE TABLE tx_tmp(x INTEGER);")
+    db_exec(dbp, "INSERT INTO tx_tmp VALUES (7);")
+    db_exec(dbp, "ROLLBACK;")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT COUNT(*) FROM tx_tmp", "ddl rolled back (no such table)")
+
+    # 7. DDL inside a committed transaction persists
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "CREATE TABLE tx_keep(x INTEGER);")
+    db_exec(dbp, "INSERT INTO tx_keep VALUES (7);")
+    db_exec(dbp, "COMMIT;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM tx_keep", 1, "ddl committed")
+
+    # 8. the journal file exists mid-tx and is gone after commit
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO tx_keep VALUES (8);")
+    let je1: i32 = journal_exists()
+    total = total + 1
+    if je1 == 1 {
+        pass = pass + 1
+        printf("  CHECK journal present mid-tx ok\n")
+    } else {
+        printf("  CHECK journal present mid-tx FAILED\n")
+    }
+    db_exec(dbp, "COMMIT;")
+    let je2: i32 = journal_exists()
+    total = total + 1
+    if je2 == 0 {
+        pass = pass + 1
+        printf("  CHECK journal gone after commit ok\n")
+    } else {
+        printf("  CHECK journal gone after commit FAILED\n")
+    }
+
+    # 9. ROLLBACK also deletes the journal; tx state persists across reopen
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO sales(item, qty) VALUES ('fig', 6);")
+    db_exec(dbp, "ROLLBACK;")
+    let je3: i32 = journal_exists()
+    total = total + 1
+    if je3 == 0 {
+        pass = pass + 1
+        printf("  CHECK journal gone after rollback ok\n")
+    } else {
+        printf("  CHECK journal gone after rollback FAILED\n")
+    }
+
+    # 10. committed tx rows survive a close/reopen, rolled-back ones do not
+    header("Closing and reopening (tx results must survive)...")
+    db_close(dbp)
+    let rorc4: i32 = db_open(dbp, "flow_test.db", 0)
+    if rorc4 != 0 {
+        header("FOURTH REOPEN FAILED")
+        return 1
+    }
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales WHERE item = 'peach'", 1, "tx commit survived reopen")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales WHERE item = 'fig'", 0, "tx rollback survived reopen")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM tx_keep", 2, "ddl commit survived reopen")
 
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")

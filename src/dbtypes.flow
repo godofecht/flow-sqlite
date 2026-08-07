@@ -37,6 +37,7 @@ export struct Database {
     tables: array<Table, 8>,
     seq: i64,           # next catalog rowid
     file: DbFile,       # the pager (on-disk pages)
+    txn: i32,           # 1 while an explicit BEGIN..COMMIT transaction is open
     err: array<u8, 128>
 }
 
@@ -45,6 +46,7 @@ export function db_init(db: ptr<Database>) {
     # reset the mutable counters here (C cannot reassign whole arrays).
     db[0].table_count = 0
     db[0].seq = 1
+    db[0].txn = 0
     db[0].err[0] = 0
     pager_init(&db[0].file)
 }

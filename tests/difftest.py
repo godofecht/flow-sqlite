@@ -56,6 +56,9 @@ ERR_KEYS = [
     (re.compile(r"row too large"), "row too large"),
     (re.compile(r"too many tables"), "too many tables"),
     (re.compile(r"too many tokens"), "too many tokens"),
+    (re.compile(r"cannot start a transaction within a transaction"), "tx in tx"),
+    (re.compile(r"cannot commit - no transaction is active"), "tx no-commit"),
+    (re.compile(r"cannot rollback - no transaction is active"), "tx no-rollback"),
     (re.compile(r"syntax error"), "parse error"),
     (re.compile(r"near \""), "parse error"),
     (re.compile(r"expected "), "parse error"),
@@ -108,7 +111,7 @@ def canon_sqlite(out: str):
         line = raw.strip()
         if not line:
             continue
-        m = re.match(r"Runtime error near line \d+: (.*) \(\d+\)$", line)
+        m = re.match(r"Runtime error near line \d+: (.*?)(?: \(\d+\))?$", line)
         if m:
             lines.append("ERR " + canon_error(m.group(1)))
             continue
@@ -116,7 +119,7 @@ def canon_sqlite(out: str):
         if m:
             lines.append("ERR " + canon_error(m.group(1)))
             continue  # prepare errors abort the statement, not the batch
-        m = re.match(r"Runtime error: (.*) \(\d+\)$", line)
+        m = re.match(r"Runtime error: (.*?)(?: \(\d+\))?$", line)
         if m:
             lines.append("ERR " + canon_error(m.group(1)))
             continue
@@ -147,8 +150,9 @@ def ensure_built():
 
 
 def run_flow(sql: str) -> str:
-    if os.path.exists(DB):
-        os.remove(DB)
+    for f in (DB, DB + "-journal"):
+        if os.path.exists(f):
+            os.remove(f)
     p = subprocess.run([BUILD], input=sql, capture_output=True, text=True, cwd=ROOT)
     return (p.stdout or "") + (p.stderr or "")
 

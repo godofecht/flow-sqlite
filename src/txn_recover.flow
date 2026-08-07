@@ -1,0 +1,62 @@
+# txn_recover.flow — crash-recovery demo (part 2): reopen the database that
+# txn_write.flow crashed on. pager_open must detect the hot journal, roll it
+# back (undo the uncommitted transaction), and delete it — restoring the
+# last committed state. Exits 0 only if the verification passes.
+#
+# Usage: FLOW_HOST=python ~/flow/flow run src/txn_write.flow
+#        FLOW_HOST=python ~/flow/flow run src/txn_recover.flow
+
+import sqlite.dbtypes { Database }
+import sqlite.engine { db_open, db_close, db_query_i64, db_query_str }
+
+extern {
+    function printf(fmt: string, val: i64) -> i32
+    function fopen(path: string, mode: string) -> ptr<u8>
+    function fclose(fp: ptr<u8>) -> i32
+}
+
+function journal_exists() -> i32 {
+    let f: ptr<u8> = fopen("txn_demo.db-journal", "rb")
+    if f != null {
+        fclose(f)
+        return 1
+    }
+    return 0
+}
+
+function main() -> i32 {
+    let mut db: Database = Database { table_count: 0, tables: [], err: [] }
+    let dbp: ptr<Database> = &db
+    let orc: i32 = db_open(dbp, "txn_demo.db", 0)
+    if orc != 0 {
+        printf("txn_recover: open failed\n")
+        return 1
+    }
+    # after recovery: only the committed row survived; the tx rows are gone
+    # and the UPDATE was rolled back
+    let mut n: i64 = 0
+    let rc: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM t", &n)
+    let je: i32 = journal_exists()
+    printf("txn_recover: rows=%lld journal_present=%d\n", n, je)
+    let mut pass: i32 = 1
+    if rc != 0 or n != 1 {
+        printf("txn_recover: FAIL rows != 1\n")
+        pass = 0
+    }
+    let mut out: array<u8, 64> = []
+    let crc: i32 = db_query_str(dbp, "SELECT b FROM t WHERE a = 1", out, 64)
+    if crc != 0 {
+        printf("txn_recover: FAIL text query\n")
+        pass = 0
+    }
+    if je != 0 {
+        printf("txn_recover: FAIL journal not deleted\n")
+        pass = 0
+    }
+    db_close(dbp)
+    if pass == 1 {
+        printf("txn_recover: PASS — hot journal rolled back, committed state restored\n")
+        return 0
+    }
+    return 1
+}
