@@ -39,7 +39,7 @@ import sqlite.dbtypes {
     Database, Row, Table, Index, MAX_TABLES, MAX_INDEXES, MAX_ROWS,
     db_init, db_set_err, find_table, find_index,
     to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
-    resolve_expr_cols, resolve_select
+    resolve_expr_cols, resolve_select, resolve_select_full
 }
 import sqlite.idxtree {
     IdxCursor, idx_insert, idx_delete, idx_seek, idx_first, idx_next,
@@ -1090,13 +1090,15 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
 }
 
 # group-aware binary evaluation: children may be aggregate functions, so they
-# are evaluated against the group's rows instead of a single row
-function eval_binary_group(p: ptr<Parser>, db: ptr<Database>, ti: i32, rows: ptr<i32>, start: i32, nrows: i32, e: Expr) -> Value {
+# are evaluated against the group's rows instead of a single row. src_rows is
+# the row source (a table's rows, or generated joined rows); rows indexes into
+# it.
+function eval_binary_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, rows: ptr<i32>, start: i32, nrows: i32, e: Expr) -> Value {
     let op: i32 = e.op
     if op == OP_AND or op == OP_OR {
         # SQLite three-valued logic (matches vm_binary in vdbe.flow)
-        let l: Value = eval_expr_group(p, db, ti, rows, start, nrows, e.left)
-        let r: Value = eval_expr_group(p, db, ti, rows, start, nrows, e.right)
+        let l: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.left)
+        let r: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.right)
         let lt: i32 = v_truth(l)
         let rt: i32 = v_truth(r)
         if op == OP_AND {
@@ -1123,8 +1125,8 @@ function eval_binary_group(p: ptr<Parser>, db: ptr<Database>, ti: i32, rows: ptr
         return v_null()
     }
     if op == OP_EQ or op == OP_NE or op == OP_LT or op == OP_LE or op == OP_GT or op == OP_GE {
-        let l: Value = eval_expr_group(p, db, ti, rows, start, nrows, e.left)
-        let r: Value = eval_expr_group(p, db, ti, rows, start, nrows, e.right)
+        let l: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.left)
+        let r: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.right)
         if l.t == TYPE_NULL or r.t == TYPE_NULL {
             return v_null()
         }
@@ -1158,8 +1160,8 @@ function eval_binary_group(p: ptr<Parser>, db: ptr<Database>, ti: i32, rows: ptr
         return v_int(res as i64)
     }
     # arithmetic
-    let l: Value = eval_expr_group(p, db, ti, rows, start, nrows, e.left)
-    let r: Value = eval_expr_group(p, db, ti, rows, start, nrows, e.right)
+    let l: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.left)
+    let r: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.right)
     if l.t == TYPE_NULL or r.t == TYPE_NULL {
         return v_null()
     }
@@ -1207,24 +1209,24 @@ function eval_binary_group(p: ptr<Parser>, db: ptr<Database>, ti: i32, rows: ptr
 
 # Evaluate an expression in grouped context: aggregate function nodes compute
 # over the group's member rows (rows[start .. start+nrows) are indices into
-# the table's rows array); everything else evaluates against the group's
-# first row.
-function eval_expr_group(p: ptr<Parser>, db: ptr<Database>, ti: i32, rows: ptr<i32>, start: i32, nrows: i32, idx: i32) -> Value {
+# src_rows, the row source — a table's rows or generated joined rows);
+# everything else evaluates against the group's first row.
+function eval_expr_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, rows: ptr<i32>, start: i32, nrows: i32, idx: i32) -> Value {
     let e: Expr = p[0].arena[idx]
     if e.kind == EX_BINARY {
-        return eval_binary_group(p, db, ti, rows, start, nrows, e)
+        return eval_binary_group(p, db, src_rows, rows, start, nrows, e)
     }
     if e.kind == EX_FUNC {
-        return eval_agg_one(p, db, ti, rows, start, nrows, idx)
+        return eval_agg_one(p, db, src_rows, rows, start, nrows, idx)
     }
-    return eval_expr(p, db[0].tables[ti].rows[rows[start]], idx)
+    return eval_expr(p, src_rows[rows[start]], idx)
 }
 
 # ============================================================================
 # Aggregates
 # ============================================================================
 
-function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, ti: i32, sel_idx: ptr<i32>, start: i32, nsel: i32, eidx: i32) -> Value {
+function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel_idx: ptr<i32>, start: i32, nsel: i32, eidx: i32) -> Value {
     let e: Expr = p[0].arena[eidx]
     if e.kind != EX_FUNC {
         return v_null()
@@ -1237,7 +1239,7 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, ti: i32, sel_idx: ptr<i
         let mut cnt: i64 = 0
         let mut i: i32 = 0
         while i < nsel {
-            let v: Value = eval_expr(p, db[0].tables[ti].rows[sel_idx[start + i]], e.right)
+            let v: Value = eval_expr(p, src_rows[sel_idx[start + i]], e.right)
             if v.t != TYPE_NULL {
                 cnt = cnt + 1
             }
@@ -1250,7 +1252,7 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, ti: i32, sel_idx: ptr<i
         let mut seen: i32 = 0
         let mut i: i32 = 0
         while i < nsel {
-            let v: Value = eval_expr(p, db[0].tables[ti].rows[sel_idx[start + i]], e.right)
+            let v: Value = eval_expr(p, src_rows[sel_idx[start + i]], e.right)
             if v.t != TYPE_NULL {
                 if seen == 0 {
                     best = v
@@ -1282,7 +1284,7 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, ti: i32, sel_idx: ptr<i
     let mut count: i64 = 0
     let mut i: i32 = 0
     while i < nsel {
-        let v: Value = eval_expr(p, db[0].tables[ti].rows[sel_idx[start + i]], e.right)
+        let v: Value = eval_expr(p, src_rows[sel_idx[start + i]], e.right)
         if v.t != TYPE_NULL {
             let n: Value = to_sum_number(v)
             if n.t == TYPE_REAL {
@@ -1337,7 +1339,6 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
     # filter rows with WHERE -> selected indices
     let mut sel_idx: array<i32, 200> = []
     let mut nsel: i32 = 0
-    let mut vrow: Row = Row { cells: [], rowid: 0 }
     if sel.has_from == 1 {
         let mut r: i32 = 0
         while r < db[0].tables[ti].row_count {
@@ -1356,9 +1357,38 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
         sel_idx[0] = 0
         nsel = 1
     }
+    # the shared post-scan pipeline (GROUP BY / aggregates / ORDER BY /
+    # projection with star expansion) — single-table queries pass the table's
+    # own rows; no-FROM queries evaluate literals against a dummy row
+    let mut tis: array<i32, 8> = []
+    let mut bases: array<i32, 8> = []
+    let mut ntis: i32 = 0
+    if sel.has_from == 1 {
+        tis[0] = ti
+        bases[0] = 0
+        ntis = 1
+    }
+    let mut dummy: array<Row, 200> = []
+    if sel.has_from == 1 {
+        return finish_select(db, p, sel, db[0].tables[ti].rows, sel_idx, nsel, tis, ntis, bases, res, res_cap, nres)
+    }
+    return finish_select(db, p, sel, dummy, sel_idx, nsel, tis, ntis, bases, res, res_cap, nres)
+}
+
+# ============================================================================
+# The shared post-scan SELECT pipeline (single-table and joins)
+# ============================================================================
+
+# The post-scan pipeline shared by the tree-walking executor (single table)
+# and the join executor: GROUP BY / HAVING, non-grouped aggregates, ORDER BY,
+# LIMIT, and projection (star expansion across every FROM table in order).
+# sel_idx indexes into src_rows (table row indices for a single table, or
+# joined-row indices for a join); tis/ntis/bases describe the FROM tables
+# (star expansion reads src row cells at bases[t] + k).
+function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: i32, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
     # GROUP BY produces one result row per group
     if sel.has_group == 1 {
-        return exec_select_group(db, p, sel, ti, sel_idx, nsel, res, res_cap, nres)
+        return finish_group(db, p, sel, src_rows, sel_idx, nsel, tis, ntis, bases, res, res_cap, nres)
     }
     # aggregate queries (no GROUP BY) produce exactly one row. Each column
     # evaluates over the single implicit group: aggregates compute over all
@@ -1369,8 +1399,24 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
         let mut oi: i32 = 0
         let mut c: i32 = 0
         while c < sel.col_count {
-            out.cells[oi] = eval_expr_group(p, db, ti, sel_idx, 0, nsel, sel.cols[c].expr)
-            oi = oi + 1
+            if sel.cols[c].is_star == 1 {
+                # a star beside aggregates: expand the representative row
+                if nsel > 0 and ntis > 0 {
+                    let mut t: i32 = 0
+                    while t < ntis and oi < 16 {
+                        let mut k: i32 = 0
+                        while k < db[0].tables[tis[t]].col_count and oi < 16 {
+                            out.cells[oi] = src_rows[sel_idx[0]].cells[bases[t] + k]
+                            oi = oi + 1
+                            k = k + 1
+                        }
+                        t = t + 1
+                    }
+                }
+            } else {
+                out.cells[oi] = eval_expr_group(p, db, src_rows, sel_idx, 0, nsel, sel.cols[c].expr)
+                oi = oi + 1
+            }
             c = c + 1
         }
         res[0] = out
@@ -1384,7 +1430,7 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
         order[i] = i
         i = i + 1
     }
-    if sel.has_order == 1 and sel.order_count > 0 and ti >= 0 {
+    if sel.has_order == 1 and sel.order_count > 0 and ntis > 0 {
         let mut a: i32 = 0
         while a < nsel {
             let mut b: i32 = 0
@@ -1392,8 +1438,8 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
                 let mut cmp: i32 = 0
                 let mut t: i32 = 0
                 while t < sel.order_count and cmp == 0 {
-                    let ka: Value = eval_expr(p, db[0].tables[ti].rows[sel_idx[order[b + 1]]], sel.order_exprs[t])
-                    let kb: Value = eval_expr(p, db[0].tables[ti].rows[sel_idx[order[b]]], sel.order_exprs[t])
+                    let ka: Value = eval_expr(p, src_rows[sel_idx[order[b + 1]]], sel.order_exprs[t])
+                    let kb: Value = eval_expr(p, src_rows[sel_idx[order[b]]], sel.order_exprs[t])
                     cmp = v_compare(ka, kb)
                     if sel.order_descs[t] == 1 {
                         cmp = 0 - cmp
@@ -1423,19 +1469,23 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
         let mut out: Row = Row { cells: [], rowid: 0 }
         let mut ci: i32 = 0
         let mut c: i32 = 0
-        while c < sel.col_count and ci < 8 {
-            if sel.cols[c].is_star == 1 {
-                let mut k: i32 = 0
-                while k < db[0].tables[ti].col_count and ci < 8 {
-                    out.cells[ci] = db[0].tables[ti].rows[ridx].cells[k]
-                    ci = ci + 1
-                    k = k + 1
+        while c < sel.col_count and ci < 16 {
+            if sel.cols[c].is_star == 1 and ntis > 0 {
+                let mut t: i32 = 0
+                while t < ntis and ci < 16 {
+                    let mut k: i32 = 0
+                    while k < db[0].tables[tis[t]].col_count and ci < 16 {
+                        out.cells[ci] = src_rows[ridx].cells[bases[t] + k]
+                        ci = ci + 1
+                        k = k + 1
+                    }
+                    t = t + 1
                 }
             } else {
-                if ti >= 0 {
-                    out.cells[ci] = eval_expr(p, db[0].tables[ti].rows[ridx], sel.cols[c].expr)
+                if ntis > 0 {
+                    out.cells[ci] = eval_expr(p, src_rows[ridx], sel.cols[c].expr)
                 } else {
-                    out.cells[ci] = eval_expr(p, vrow, sel.cols[c].expr)
+                    out.cells[ci] = eval_expr(p, src_rows[0], sel.cols[c].expr)
                 }
                 ci = ci + 1
             }
@@ -1451,9 +1501,10 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
 
 # grouped SELECT: partition the selected rows by the GROUP BY expressions,
 # filter groups with HAVING, aggregate per group, sort groups, apply LIMIT.
-function exec_select_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, sel_idx: ptr<i32>, nsel: i32, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: i32, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
     # assign group ids by comparing the group-by values against each group's
-    # representative (first) row
+    # representative (first selected) row. grep[] holds the representative's
+    # row index (into src_rows), so it is compared / projected directly.
     let mut grep: array<i32, 200> = []
     let mut gcount: array<i32, 200> = []
     let mut gidx: array<i32, 200> = []
@@ -1466,8 +1517,8 @@ function exec_select_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, t
             let mut same: i32 = 1
             let mut e: i32 = 0
             while e < sel.group_count {
-                let v1: Value = eval_expr(p, db[0].tables[ti].rows[sel_idx[s]], sel.group_exprs[e])
-                let v2: Value = eval_expr(p, db[0].tables[ti].rows[grep[gi]], sel.group_exprs[e])
+                let v1: Value = eval_expr(p, src_rows[sel_idx[s]], sel.group_exprs[e])
+                let v2: Value = eval_expr(p, src_rows[grep[gi]], sel.group_exprs[e])
                 if v_compare(v1, v2) != 0 {
                     same = 0
                     break
@@ -1483,7 +1534,7 @@ function exec_select_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, t
         if g < 0 {
             g = ngroups
             ngroups = ngroups + 1
-            grep[g] = s
+            grep[g] = sel_idx[s]
             gcount[g] = 0
         }
         gidx[s] = g
@@ -1523,27 +1574,32 @@ function exec_select_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, t
         let gbase: i32 = gstart[g4]
         let gcnt: i32 = gcount[g4]
         if sel.has_having == 1 {
-            let hv: Value = eval_expr_group(p, db, ti, gmembers, gbase, gcnt, sel.having_expr)
+            let hv: Value = eval_expr_group(p, db, src_rows, gmembers, gbase, gcnt, sel.having_expr)
             if v_truth(hv) == 0 {
                 g4 = g4 + 1
                 continue
             }
         }
-        let rep: Row = db[0].tables[ti].rows[grep[g4]]
+        let rep: Row = src_rows[grep[g4]]
         let mut outrow: Row = Row { cells: [], rowid: 0 }
         let mut ci: i32 = 0
         let mut c: i32 = 0
-        while c < sel.col_count and ci < 8 {
+        while c < sel.col_count and ci < 16 {
             if sel.cols[c].is_star == 1 {
-                let mut k: i32 = 0
-                while k < db[0].tables[ti].col_count and ci < 8 {
-                    outrow.cells[ci] = rep.cells[k]
-                    ci = ci + 1
-                    k = k + 1
+                # * expands to every FROM table's columns, in FROM order
+                let mut t: i32 = 0
+                while t < ntis and ci < 16 {
+                    let mut k: i32 = 0
+                    while k < db[0].tables[tis[t]].col_count and ci < 16 {
+                        outrow.cells[ci] = rep.cells[bases[t] + k]
+                        ci = ci + 1
+                        k = k + 1
+                    }
+                    t = t + 1
                 }
             } else {
                 if sel.cols[c].is_agg == 1 {
-                    outrow.cells[ci] = eval_expr_group(p, db, ti, gmembers, gbase, gcnt, sel.cols[c].expr)
+                    outrow.cells[ci] = eval_expr_group(p, db, src_rows, gmembers, gbase, gcnt, sel.cols[c].expr)
                 } else {
                     outrow.cells[ci] = eval_expr(p, rep, sel.cols[c].expr)
                 }
@@ -1567,8 +1623,8 @@ function exec_select_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, t
                 while t < sel.order_count and cmp == 0 {
                     let ga: i32 = og[b + 1]
                     let gb2: i32 = og[b]
-                    let va: Value = eval_expr_group(p, db, ti, gmembers, gstart[ga], gcount[ga], sel.order_exprs[t])
-                    let vb: Value = eval_expr_group(p, db, ti, gmembers, gstart[gb2], gcount[gb2], sel.order_exprs[t])
+                    let va: Value = eval_expr_group(p, db, src_rows, gmembers, gstart[ga], gcount[ga], sel.order_exprs[t])
+                    let vb: Value = eval_expr_group(p, db, src_rows, gmembers, gstart[gb2], gcount[gb2], sel.order_exprs[t])
                     cmp = v_compare(va, vb)
                     if sel.order_descs[t] == 1 {
                         cmp = 0 - cmp
@@ -1603,45 +1659,313 @@ function exec_select_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, t
 }
 
 # ============================================================================
+# Joins (milestone 4)
+# ============================================================================
+
+# Which FROM table does a resolved column offset belong to? (-1 if none).
+# Column offsets in a joined row run from bases[0] == 0; table t's columns
+# occupy [bases[t], ends[t]).
+function col_table(bases: ptr<i32>, ends: ptr<i32>, ntis: i32, off: i32) -> i32 {
+    let mut t: i32 = 0
+    while t < ntis {
+        if off >= bases[t] and off < ends[t] {
+            return t
+        }
+        t = t + 1
+    }
+    return 0 - 1
+}
+
+# Does the WHERE clause contain an equi-join term (a column of one FROM table
+# compared equal to a column of another)? Returns 1 and fills the two column
+# offsets + their FROM-table positions. Scans the AND chain top-down.
+function find_equi_join(p: ptr<Parser>, sel: SelectStmt, bases: ptr<i32>, ends: ptr<i32>, ntis: i32, a_off: ptr<i32>, a_tab: ptr<i32>, b_off: ptr<i32>, b_tab: ptr<i32>) -> i32 {
+    return find_equi_join_walk(p, sel, bases, ends, ntis, sel.where_expr, a_off, a_tab, b_off, b_tab)
+}
+
+function find_equi_join_walk(p: ptr<Parser>, sel: SelectStmt, bases: ptr<i32>, ends: ptr<i32>, ntis: i32, eidx: i32, a_off: ptr<i32>, a_tab: ptr<i32>, b_off: ptr<i32>, b_tab: ptr<i32>) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_BINARY and e.op == OP_EQ {
+        let le: Expr = p[0].arena[e.left]
+        let re: Expr = p[0].arena[e.right]
+        if le.kind == EX_COLUMN and re.kind == EX_COLUMN {
+            let ta: i32 = col_table(bases, ends, ntis, le.col)
+            let tb: i32 = col_table(bases, ends, ntis, re.col)
+            if ta >= 0 and tb >= 0 and ta != tb {
+                a_off[0] = le.col
+                a_tab[0] = ta
+                b_off[0] = re.col
+                b_tab[0] = tb
+                return 1
+            }
+        }
+        return 0
+    }
+    if e.kind == EX_BINARY and e.op == OP_AND {
+        if find_equi_join_walk(p, sel, bases, ends, ntis, e.left, a_off, a_tab, b_off, b_tab) == 1 {
+            return 1
+        }
+        return find_equi_join_walk(p, sel, bases, ends, ntis, e.right, a_off, a_tab, b_off, b_tab)
+    }
+    return 0
+}
+
+# join-key hash bucket (0..255). Collisions are harmless: every candidate is
+# re-verified with v_compare, so only equal keys must share a bucket. Numeric
+# values hash by their f64 form so INT 1 and REAL 1.0 (equal per v_compare)
+# collide; NULLs land in bucket 0 and are filtered by the WHERE re-verification.
+function value_bucket(v: Value) -> i32 {
+    if v.t == TYPE_NULL {
+        return 0
+    }
+    if v.t == TYPE_INTEGER or v.t == TYPE_REAL {
+        let f: f64 = num_to_real(v)
+        let x: i64 = f as i64
+        let mut b: i64 = x % 256
+        if b < 0 {
+            b = b + 256
+        }
+        return b as i32
+    }
+    if v.t == TYPE_TEXT {
+        let mut h: i64 = 0
+        let mut i: i32 = 0
+        while i < v.tlen {
+            h = h * 33 + (v.txt[i] as i64)
+            i = i + 1
+        }
+        let mut b: i64 = h % 256
+        if b < 0 {
+            b = b + 256
+        }
+        return b as i32
+    }
+    return 0
+}
+
+# append a joined row to the selected set after re-verifying the full WHERE
+# clause against it (the same check the nested loop performs)
+function join_emit_row(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, jrow: Row, sel_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: ptr<i32>) {
+    if sel.has_where == 1 {
+        let wv: Value = eval_expr(p, jrow, sel.where_expr)
+        if v_truth(wv) == 0 {
+            return
+        }
+    }
+    if nsel[0] < 200 {
+        sel_rows[nsel[0]] = jrow
+        sel_idx[nsel[0]] = nsel[0]
+        nsel[0] = nsel[0] + 1
+    }
+}
+
+# nested-loop join: every combination of one row per FROM table, in FROM order
+# (table 0 outer, table N innermost). Emits joined rows whose WHERE passes.
+function gen_nested_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, sel_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: ptr<i32>) {
+    let mut cnt: array<i32, 8> = []
+    let mut cur: array<i32, 8> = []
+    let mut t: i32 = 0
+    while t < ntis {
+        cnt[t] = db[0].tables[tis[t]].row_count
+        cur[t] = 0
+        t = t + 1
+    }
+    # an empty table makes the whole join empty (SQLite: no matches)
+    t = 0
+    while t < ntis {
+        if cnt[t] == 0 {
+            return
+        }
+        t = t + 1
+    }
+    while nsel[0] < 200 {
+        # build the joined row: concatenate each table's cells in FROM order
+        let mut jrow: Row = Row { cells: [], rowid: 0 }
+        t = 0
+        while t < ntis {
+            let row: Row = db[0].tables[tis[t]].rows[cur[t]]
+            let mut k: i32 = 0
+            while k < db[0].tables[tis[t]].col_count {
+                jrow.cells[bases[t] + k] = row.cells[k]
+                k = k + 1
+            }
+            if t == 0 {
+                jrow.rowid = row.rowid
+            }
+            t = t + 1
+        }
+        join_emit_row(db, p, sel, jrow, sel_rows, sel_idx, nsel)
+        # advance the combination counter (last table fastest), stopping when
+        # the first table overflows (all combinations exhausted)
+        let mut pos: i32 = ntis - 1
+        while pos >= 0 {
+            cur[pos] = cur[pos] + 1
+            if cur[pos] >= cnt[pos] {
+                cur[pos] = 0
+                pos = pos - 1
+            } else {
+                break
+            }
+        }
+        if pos < 0 {
+            break
+        }
+    }
+}
+
+# hash join: build a hash table over the inner table's join-key column (table
+# 1 in the FROM list), then probe it with every outer row (table 0). Produces
+# exactly the same joined rows as the nested loop — in the same order — with
+# the WHERE clause re-verified on each candidate.
+function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, probe_off: i32, hash_off: i32, sel_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: ptr<i32>) {
+    let inner: i32 = tis[1]
+    let outer: i32 = tis[0]
+    # the join-key offsets are global (joined-row) offsets; each table's own
+    # row is indexed by its local column index (offset minus its base)
+    let hash_col: i32 = hash_off - bases[1]
+    let probe_col: i32 = probe_off - bases[0]
+    # build phase: hash every inner-table row by its join-key column
+    let mut head: array<i32, 256> = []
+    let mut chain: array<i32, 200> = []
+    let mut hkey: array<Value, 200> = []
+    let mut hrow: array<i32, 200> = []
+    let mut b2: i32 = 0
+    while b2 < 256 {
+        head[b2] = 0 - 1
+        b2 = b2 + 1
+    }
+    let mut nent: i32 = 0
+    let mut r: i32 = 0
+    while r < db[0].tables[inner].row_count and nent < 200 {
+        let row: Row = db[0].tables[inner].rows[r]
+        let key: Value = row.cells[hash_col]
+        let b: i32 = value_bucket(key)
+        hkey[nent] = key
+        hrow[nent] = r
+        chain[nent] = head[b]
+        head[b] = nent
+        nent = nent + 1
+        r = r + 1
+    }
+    # probe phase: every outer row looks up its key; equal entries emit the
+    # joined row (table 0's cells then table 1's, matching the nested loop)
+    r = 0
+    while r < db[0].tables[outer].row_count and nsel[0] < 200 {
+        let orow: Row = db[0].tables[outer].rows[r]
+        let ok: Value = orow.cells[probe_col]
+        let b: i32 = value_bucket(ok)
+        let mut e: i32 = head[b]
+        while e >= 0 and nsel[0] < 200 {
+            if v_compare(ok, hkey[e]) == 0 {
+                let jrow: Row = db[0].tables[outer].rows[r]
+                let mut jr2: Row = jrow
+                # concatenate the inner row's cells at offset col_count(outer)
+                let mut k: i32 = 0
+                while k < db[0].tables[inner].col_count {
+                    jr2.cells[bases[1] + k] = db[0].tables[inner].rows[hrow[e]].cells[k]
+                    k = k + 1
+                }
+                join_emit_row(db, p, sel, jr2, sel_rows, sel_idx, nsel)
+            }
+            e = chain[e]
+        }
+        r = r + 1
+    }
+}
+
+# Multi-table SELECT (milestone 4): generate the joined rows — nested-loop by
+# default, or a hash join when the WHERE is an equi-join between the two FROM
+# tables and db.join_mode allows it — then run the shared post-scan pipeline
+# (finish_select) over them, so GROUP BY / HAVING / aggregates / ORDER BY /
+# LIMIT work on joins exactly as on single tables.
+export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+    nres[0] = 0
+    let mut sel_rows: array<Row, 200> = []
+    let mut sel_idx: array<i32, 200> = []
+    let mut nsel: i32 = 0
+    let mut hashed: i32 = 0
+    if ntis == 2 and sel.has_where == 1 and db[0].join_mode != 1 {
+        let mut ends: array<i32, 8> = []
+        let mut t: i32 = 0
+        while t < ntis {
+            ends[t] = bases[t] + db[0].tables[tis[t]].col_count
+            t = t + 1
+        }
+        let mut a_off: i32 = 0
+        let mut a_tab: i32 = 0
+        let mut b_off: i32 = 0
+        let mut b_tab: i32 = 0
+        if find_equi_join(p, sel, bases, ends, ntis, &a_off, &a_tab, &b_off, &b_tab) == 1 {
+            # probe table 0, hash table 1 (both sides of the condition are
+            # equivalent; table 0 stays the outer so output order matches the
+            # nested loop)
+            let mut probe_off: i32 = 0
+            let mut hash_off: i32 = 0
+            if a_tab == 0 {
+                probe_off = a_off
+                hash_off = b_off
+            } else {
+                probe_off = b_off
+                hash_off = a_off
+            }
+            gen_hash_rows(db, p, sel, tis, ntis, bases, probe_off, hash_off, sel_rows, sel_idx, &nsel)
+            hashed = 1
+        }
+    }
+    if hashed == 0 {
+        gen_nested_rows(db, p, sel, tis, ntis, bases, sel_rows, sel_idx, &nsel)
+    }
+    return finish_select(db, p, sel, sel_rows, sel_idx, nsel, tis, ntis, bases, res, res_cap, nres)
+}
+
+# ============================================================================
 # Result printing
 # ============================================================================
 
-function print_result(db: ptr<Database>, sel: SelectStmt, ti: i32, res: ptr<Row>, nres: i32) {
+function print_result(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<Row>, nres: i32) {
     # sqlite3 prints nothing at all for an empty result set (no header either)
     if nres == 0 {
         return
     }
-    # expanded output column count (* expands to the table's columns)
+    # expanded output column count (* expands to every FROM table's columns)
     let mut out_cols: i32 = 0
     let mut c: i32 = 0
     while c < sel.col_count {
-        if sel.cols[c].is_star == 1 and ti >= 0 {
-            out_cols = out_cols + db[0].tables[ti].col_count
+        if sel.cols[c].is_star == 1 and ntis > 0 {
+            let mut t: i32 = 0
+            while t < ntis {
+                out_cols = out_cols + db[0].tables[tis[t]].col_count
+                t = t + 1
+            }
         } else {
             out_cols = out_cols + 1
         }
         c = c + 1
     }
-    # Row cells hold at most 8 values; never read past them
-    if out_cols > 8 {
-        out_cols = 8
+    # Row cells hold at most 16 values; never read past them
+    if out_cols > 16 {
+        out_cols = 16
     }
     # header
     let mut line: string = ""
     let mut ci: i32 = 0
     let mut ch: i32 = 0
     while ch < sel.col_count {
-        if sel.cols[ch].is_star == 1 and ti >= 0 {
-            let mut k: i32 = 0
-            while k < db[0].tables[ti].col_count {
-                let nb: NameBuf = db[0].tables[ti].cols[k].name
-                let piece: string = nb.b
-                line = line + piece
-                if ci < out_cols - 1 {
-                    line = line + "|"
+        if sel.cols[ch].is_star == 1 and ntis > 0 {
+            let mut t: i32 = 0
+            while t < ntis {
+                let mut k: i32 = 0
+                while k < db[0].tables[tis[t]].col_count {
+                    let nb: NameBuf = db[0].tables[tis[t]].cols[k].name
+                    let piece: string = nb.b
+                    line = line + piece
+                    if ci < out_cols - 1 {
+                        line = line + "|"
+                    }
+                    ci = ci + 1
+                    k = k + 1
                 }
-                ci = ci + 1
-                k = k + 1
+                t = t + 1
             }
         } else {
             let nb: NameBuf = sel.cols[ch].out
@@ -1687,7 +2011,8 @@ function print_result(db: ptr<Database>, sel: SelectStmt, ti: i32, res: ptr<Row>
 # to the full scan the index replaces. nrestr stays 0 when no index applies.
 function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, restr: ptr<i32>, nrestr: ptr<i32>) {
     nrestr[0] = 0
-    if ti < 0 or sel.has_from == 0 or sel.has_where == 0 {
+    # single FROM table only: a join's WHERE mixes both tables' columns
+    if ti < 0 or sel.has_from == 0 or sel.from_count != 1 or sel.has_where == 0 {
         return
     }
     let e: Expr = p[0].arena[sel.where_expr]
@@ -1716,7 +2041,7 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
     let mut k: i32 = 0
     while k < db[0].index_count {
         let ix: Index = db[0].indexes[k]
-        if ix.col_count >= 1 and ix.cols[0] == ci and buf_eq_ci(ix.table.b, sel.from.b) == 1 {
+        if ix.col_count >= 1 and ix.cols[0] == ci and buf_eq_ci(ix.table.b, sel.from_tables[0].b) == 1 {
             ii = k
             break
         }
@@ -1808,13 +2133,28 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Row
     if s[0].kind == ST_DELETE {
         return exec_delete(db, p, &s[0].delete)
     }
-    # SELECT: resolve, then try an index-restricted scan, then run the VDBE
+    # SELECT: resolve the FROM list (handles joins), then run the executor.
+    # Multi-table FROM clauses run in the tree-walking join executor
+    # (nested-loop or hash); single-table queries compile to the VDBE.
     let mut scratch: array<Row, 200> = []
     let mut nr: i32 = 0
     let sel: SelectStmt = s[0].select
     let mut ti: i32 = 0 - 1
-    if resolve_select(db, p, sel, &ti) != 0 {
+    let mut tis: array<i32, 8> = []
+    let mut ntis: i32 = 0
+    let mut bases: array<i32, 8> = []
+    if resolve_select_full(db, p, sel, &ti, tis, &ntis, bases) != 0 {
         return 1
+    }
+    if ntis >= 2 {
+        if mode == 1 {
+            return exec_select_join(db, p, sel, tis, ntis, bases, res, 200, nres)
+        }
+        let rcj: i32 = exec_select_join(db, p, sel, tis, ntis, bases, scratch, 200, &nr)
+        if rcj == 0 {
+            print_result(db, sel, tis, ntis, bases, scratch, nr)
+        }
+        return rcj
     }
     let mut restr: array<i32, 200> = []
     let mut nrestr: i32 = 0
@@ -1824,7 +2164,7 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Row
     }
     let rc2: i32 = exec_select_vdbe_r(db, p, sel, scratch, 200, &nr, restr, nrestr)
     if rc2 == 0 {
-        print_result(db, sel, ti, scratch, nr)
+        print_result(db, sel, tis, ntis, bases, scratch, nr)
     }
     return rc2
 }
@@ -1982,7 +2322,7 @@ export function zero_stmt() -> Stmt {
             val_count: 0, vals: []
         },
         select: SelectStmt {
-            col_count: 0, cols: [], from: NameBuf { b: [] },
+            col_count: 0, cols: [], from_count: 0, from_tables: [],
             has_from: 0, has_where: 0, where_expr: 0,
             has_group: 0, group_count: 0, group_exprs: [],
             has_having: 0, having_expr: 0,

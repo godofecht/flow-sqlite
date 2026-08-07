@@ -7,25 +7,28 @@ Milestones 2+3: the **on-disk SQLite format** — a pager with 4096-byte pages,
 the SQLite table B-tree (page-1 header, interior/leaf pages, cell layout),
 varint record serialization, and a page cache over the `FILE*` APIs — so
 tables and rows **persist across runs** — plus the **full DML surface**
-(UPDATE, DELETE, GROUP BY, HAVING, multi-column ORDER BY). Milestone 4: the
-SELECT executor is a **VDBE-style bytecode program** — the AST compiles to a
-flat `OP_Column`/`OP_ResultRow`/... instruction stream executed by a stack
-VM, the way real SQLite compiles SQL — benchmarked 1.0–9.4× faster than the
-tree-walking evaluator it replaced. Milestone 6: **transactions** — a rollback
-journal over the pager (`BEGIN`/`COMMIT`/`ROLLBACK`, statement-level
-savepoints, crash recovery at open). Milestone 3 tag: **indexes** — SQLite
-style index b-trees (unique + non-unique) with WHERE lookups. Nothing binds
-to the C `sqlite3` library: every token, AST node, instruction, record byte,
-journal record, index key, and page is Flow code.
+(UPDATE, DELETE, GROUP BY, HAVING, multi-column ORDER BY). Milestone 4 (VDBE
+milestone): the SELECT executor is a **VDBE-style bytecode program** — the
+AST compiles to a flat `OP_Column`/`OP_ResultRow`/... instruction stream
+executed by a stack VM, the way real SQLite compiles SQL — benchmarked
+1.0–9.4× faster than the tree-walking evaluator it replaced. Milestone 6:
+**transactions** — a rollback journal over the pager
+(`BEGIN`/`COMMIT`/`ROLLBACK`, statement-level savepoints, crash recovery at
+open). Milestone 3 tag: **indexes** — SQLite-style index b-trees (unique +
+non-unique) with WHERE lookups. Milestone 4 tag: **joins** — `FROM a, b` and
+`JOIN .. ON` inner joins executed with **nested-loop and hash joins**, with
+GROUP BY / HAVING / aggregates / ORDER BY working over joined rows. Nothing
+binds to the C `sqlite3` library: every token, AST node, instruction, record
+byte, journal record, index key, joined row, and page is Flow code.
 
 ## Status
 
 | Piece | Status |
 |-------|--------|
 | SQL lexer (`src/tokenizer.flow`) | ✅ words, numbers, strings (`''` escapes), operators (`<>`), `--` and `/* */` comments |
-| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, expressions, WHERE, GROUP BY + HAVING, multi-column ORDER BY, LIMIT, aggregates, `AS` aliases, `table.col` qualifiers |
+| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, expressions, WHERE, GROUP BY + HAVING, multi-column ORDER BY, LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON` |
 | Value system (`src/value.flow`) | ✅ 5 storage classes, type affinity, comparison rules |
-| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE |
+| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor |
 | **VDBE (`src/vdbe.flow`)** | ✅ AST → bytecode compiler + stack VM (`OP_Column`, `OP_IfNot`, `OP_AggStep`, `OP_ResultRow`, …), prepared execution, result-buffer sorter |
 | **Bench (`src/bench.flow`)** | ✅ diff harness (VDBE ≡ tree-walker on every query) + timing; 1.0–9.4× speedup |
 | **Pager (`src/pager.flow`)** | ✅ 4096-byte pages, 32-slot page cache with dirty write-back, 100-byte page-1 header, freelist |
@@ -34,9 +37,9 @@ journal record, index key, and page is Flow code.
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **91/91 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **115/115 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
-| **Differential tests (`tests/`)** | ✅ 22 SQL scripts (incl. transactions + indexes), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 23 SQL scripts (incl. transactions, indexes, joins), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -61,8 +64,13 @@ FLOW_HOST=python flow run src/persist_read.flow    # verifies the data survived
 
 # differential tests: every corpus script must produce output byte-identical
 # (after normalization) to the system sqlite3 CLI
-python3 tests/difftest.py   # 21 scripts, 0 mismatches
+python3 tests/difftest.py   # 22 scripts, 0 mismatches
 python3 tests/difftest.py 03_where.sql   # run one script
+
+# verify a milestone tag from a pristine clone (clones the repo into a temp
+# dir, checks out the tag, forces a rebuild, runs the self-test + corpus)
+tests/verify_clean.sh              # newest tag reachable from HEAD
+tests/verify_clean.sh milestone-2  # any specific tag/branch/commit
 
 # transaction crash-recovery demo: txn_write "crashes" mid-transaction,
 # leaving a hot journal; txn_recover reopens and proves the rollback
@@ -87,11 +95,14 @@ src/
 ├── btree.flow     # SQLite table b-trees: cells, split insert, delete, cursor
 ├── idxtree.flow   # SQLite index b-trees: sort-order-preserving key encoding,
 │                  # unique + non-unique, prefix seeks (index lookups)
-├── engine.flow    # catalog on page 1, DML, persistence; SELECT → VDBE.
-│                  # exec_select_tree keeps the old tree-walker as bench baseline
+├── engine.flow    # catalog on page 1, DML, persistence; single-table SELECT
+│                  # → VDBE; multi-table FROM → join executor (nested-loop +
+│                  # hash). exec_select_tree keeps the old tree-walker as the
+│                  # bench baseline; finish_select is the shared post-scan
+│                  # pipeline (GROUP BY / aggregates / ORDER BY / projection)
 ├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
 │                  # stack VM (vdbe_run), accumulator slots, result-buffer sort
-├── main.flow      # self-testing demo (65 checks, incl. transactions)
+├── main.flow      # self-testing demo (115 checks, incl. joins)
 ├── repl.flow      # persistent interactive shell
 ├── bench.flow     # VDBE vs tree-walker: result-diff harness + timing table
 ├── persist_write.flow / persist_read.flow  # cross-run persistence demo
@@ -102,10 +113,10 @@ src/
 ```
 tests/
 ├── difftest.py    # differential harness: flow REPL binary vs system sqlite3
-└── corpus/*.sql   # 22 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
+└── corpus/*.sql   # 23 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
                    # grouping, NULLs, type ordering, arithmetic, strings,
                    # affinity, errors, PKs, aliases, qualified names,
-                   # transactions, indexes
+                   # transactions, indexes, joins
 ```
 
 ### Differential testing (milestone 5)
@@ -196,6 +207,46 @@ encoding as the rowid — so a 1-column-prefix scan on a 2-column index (e.g.
 `WHERE item = 'banana'` on `(item, qty)`) silently dropped the first
 matching entry. The rowid is now decoded from the end of the entry (`elen -
 9`, the final INT column), which is correct for any index width.
+
+### Joins (milestone 4 tag: nested-loop + hash)
+
+`FROM a, b` (comma), `FROM a JOIN b ON cond`, `INNER`/`CROSS JOIN`, and
+N-table joins are parsed into a **multi-table FROM list** (`SelectStmt`
+`from_tables[]`); `ON` is folded into the WHERE clause the way SQLite lowers
+inner joins. Every column reference resolves against the whole FROM list:
+`t.col` qualifiers must name a table in the FROM list (a qualifier that
+isn't — or a column it doesn't have — reports "no such column" exactly like
+sqlite3), and unqualified names must be unambiguous across all tables
+("ambiguous column name" otherwise). Resolution records each column's
+**global offset within the joined row** — the concatenation of every FROM
+table's cells in order — so one evaluator handles both single-table and
+joined rows, and `SELECT *` expands across all tables in FROM order.
+
+Execution (`exec_select_join` in `src/engine.flow`) generates the joined-row
+candidates, re-verifies the full WHERE clause on each (so restricted scans
+are provably equivalent to the full cross product), and hands the survivors
+to the shared post-scan pipeline (`finish_select`) — so **GROUP BY / HAVING /
+aggregates / multi-column ORDER BY / LIMIT work over joins exactly as over a
+single table**. Two candidate generators:
+
+- **Nested-loop join** — every combination of one row per table, in FROM
+  order (table 0 outer, table N innermost), with the WHERE filter applied per
+  combination.
+- **Hash join** — when the WHERE is (or AND-chains contain) an equi-join
+  term between the two FROM tables, the engine builds a 256-bucket open
+  hash table over the inner table's join-key column and probes it with every
+  outer row. Keys hash by value (numeric values through their f64 form, so
+  `INT 1` and `REAL 1.0` — equal per SQLite's comparison rules — share a
+  bucket; TEXT keys hash their bytes), and bucket collisions are harmless
+  because every candidate is re-verified with `v_compare` and the full WHERE
+  clause. Output order matches the nested loop exactly.
+
+`Database.join_mode` selects the strategy (0 = auto: hash when applicable;
+1 = force nested loop; 2 = force hash); the self-test runs both and requires
+identical results. A join with an empty table yields no rows, LEFT/RIGHT/FULL
+JOIN are rejected as unsupported, and joined tables persist across
+close/reopen like everything else. The `(N rows)` output cap means corpus
+join scripts keep their cross products small.
 
 ### The on-disk format (SQLite `fileformat2.html`)
 
@@ -310,10 +361,10 @@ per-row projection. The harness verifies every result row (all cells via
 
 ## Roadmap
 
-- **Milestone 4 — joins.** Nested-loop and hash joins, then `GROUP BY`
-  index-ordered plans and multi-column index prefix matches (`WHERE a = 1
-  AND b = 2` on `(a, b)`), which `idx_restrict` currently falls back to a
-  full scan for.
+- **Query planning.** Multi-column index prefix matches (`WHERE a = 1 AND
+  b = 2` on `(a, b)`), which `idx_restrict` currently falls back to a full
+  scan for; index-ordered GROUP BY plans; choosing the hash-join side by
+  estimated row counts.
 - **Depth.** The trunk-page freelist format, overflow pages for large
   records, `sqlite_sequence` autoincrement, a `sqlite_master` view, WASM
   build, and the upstream `tests/` corpus.

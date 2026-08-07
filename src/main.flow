@@ -588,6 +588,164 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM big WHERE pad = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr'", 150, "idx persisted split")
 
+    # ---- joins (milestone 4): nested-loop + hash, FROM a, b / JOIN..ON ----
+    header("")
+    header("Joins (milestone 4): nested-loop + hash, FROM a, b and JOIN..ON")
+    # free table slots (dupe's backfill test and empty_t's demo are done)
+    db_exec(dbp, "DROP TABLE dupe;")
+    db_exec(dbp, "DROP TABLE empty_t;")
+    db_exec(dbp, "CREATE TABLE cities(cid INTEGER, cname TEXT);")
+    db_exec(dbp, "CREATE TABLE people(pid INTEGER, name TEXT, cid INTEGER, salary INTEGER);")
+    db_exec(dbp, "CREATE TABLE orders(oid INTEGER, pid INTEGER, amount INTEGER);")
+    db_exec(dbp, "CREATE TABLE colors(cname TEXT, rgb TEXT);")
+    db_exec(dbp, "INSERT INTO cities VALUES (1, 'London');")
+    db_exec(dbp, "INSERT INTO cities VALUES (2, 'Paris');")
+    db_exec(dbp, "INSERT INTO cities VALUES (3, 'Berlin');")
+    db_exec(dbp, "INSERT INTO cities VALUES (4, 'Rome');")
+    db_exec(dbp, "INSERT INTO people VALUES (10, 'Ada', 1, 120);")
+    db_exec(dbp, "INSERT INTO people VALUES (11, 'Bob', 1, 80);")
+    db_exec(dbp, "INSERT INTO people VALUES (12, 'Cy', 2, 100);")
+    db_exec(dbp, "INSERT INTO people VALUES (13, 'Dee', 3, 90);")
+    db_exec(dbp, "INSERT INTO people VALUES (14, 'Eve', 5, 70);")
+    db_exec(dbp, "INSERT INTO orders VALUES (1, 10, 50);")
+    db_exec(dbp, "INSERT INTO orders VALUES (2, 11, 30);")
+    db_exec(dbp, "INSERT INTO orders VALUES (3, 12, 20);")
+    db_exec(dbp, "INSERT INTO orders VALUES (4, 10, 40);")
+    db_exec(dbp, "INSERT INTO colors VALUES ('London', 'FF0000');")
+    db_exec(dbp, "INSERT INTO colors VALUES ('Paris', '00FF00');")
+    db_exec(dbp, "INSERT INTO colors VALUES ('Berlin', '0000FF');")
+
+    header("SELECT people.name, cities.cname FROM people, cities WHERE people.cid = cities.cid ORDER BY people.name;")
+    db_exec(dbp, "SELECT people.name, cities.cname FROM people, cities WHERE people.cid = cities.cid ORDER BY people.name;")
+    header("")
+    header("SELECT * FROM people, cities WHERE people.cid = cities.cid AND people.salary >= 100 ORDER BY people.pid;")
+    db_exec(dbp, "SELECT * FROM people, cities WHERE people.cid = cities.cid AND people.salary >= 100 ORDER BY people.pid;")
+    header("")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people, cities WHERE people.cid = cities.cid", 4, "join inner count")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(people.salary) FROM people, cities WHERE people.cid = cities.cid", 390, "join sum salary")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT cities.cname FROM people, cities WHERE people.name = 'Ada' AND people.cid = cities.cid", "London", "join qualified value")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT cname FROM people, cities WHERE name = 'Cy' AND people.cid = cities.cid", "Paris", "join unqualified value")
+
+    # hash join (auto / forced) must agree with the forced nested loop
+    dbp[0].join_mode = 2
+    let mut hc: i64 = 0
+    let mut hs: i64 = 0
+    db_query_i64(dbp, "SELECT COUNT(*) FROM people, cities WHERE people.cid = cities.cid", &hc)
+    db_query_i64(dbp, "SELECT SUM(salary) FROM people, cities WHERE people.cid = cities.cid", &hs)
+    dbp[0].join_mode = 1
+    let mut nc: i64 = 0
+    let mut ns: i64 = 0
+    db_query_i64(dbp, "SELECT COUNT(*) FROM people, cities WHERE people.cid = cities.cid", &nc)
+    db_query_i64(dbp, "SELECT SUM(salary) FROM people, cities WHERE people.cid = cities.cid", &ns)
+    dbp[0].join_mode = 0
+    total = total + 1
+    if hc == nc and hs == ns {
+        pass = pass + 1
+        printf("  CHECK hash join agrees with nested loop ok (count=%lld sum=%lld)\n", hc)
+    } else {
+        printf("  CHECK hash join agrees with nested loop FAILED hash=(%lld,%lld) nested=(%lld,%lld)\n", hc, hs, nc, ns)
+    }
+
+    # reversed operand order (cities outer, people inner hash)
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM cities, people WHERE cities.cid = people.cid", 4, "join hash reversed")
+
+    # text-keyed hash join
+    dbp[0].join_mode = 2
+    let mut htc: i64 = 0
+    db_query_i64(dbp, "SELECT COUNT(*) FROM colors, cities WHERE colors.cname = cities.cname", &htc)
+    dbp[0].join_mode = 1
+    let mut ntc: i64 = 0
+    db_query_i64(dbp, "SELECT COUNT(*) FROM colors, cities WHERE colors.cname = cities.cname", &ntc)
+    dbp[0].join_mode = 0
+    total = total + 1
+    if htc == ntc {
+        pass = pass + 1
+        printf("  CHECK text-key hash join agrees with nested loop ok (count=%lld)\n", htc)
+    } else {
+        printf("  CHECK text-key hash join FAILED hash=%lld nested=%lld\n", htc, ntc)
+    }
+    # free a table slot (the table cap is 8) before empty_j arrives
+    db_exec(dbp, "DROP TABLE colors;")
+
+    # AND-chain with extra predicates still uses the hash (re-verified WHERE)
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people, cities WHERE people.cid = cities.cid AND people.salary >= 100 AND cities.cid < 3", 2, "join hash with extra conds")
+
+    # non-equi join condition (forces the nested loop)
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people, cities WHERE people.salary > cities.cid * 30", 12, "join non-equi")
+
+    # cross join (no WHERE): the full product
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people, cities", 20, "join cross product")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people CROSS JOIN cities", 20, "join cross keyword")
+
+    # JOIN .. ON (parsed into the WHERE clause)
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people JOIN cities ON people.cid = cities.cid", 4, "join on count")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT cname FROM people JOIN cities ON people.cid = cities.cid WHERE name = 'Dee'", "Berlin", "join on value")
+
+    # GROUP BY + ORDER BY + LIMIT over a join
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT cities.cname FROM people, cities WHERE people.cid = cities.cid GROUP BY cities.cname ORDER BY SUM(people.salary) DESC LIMIT 1", "London", "join group order limit")
+
+    # HAVING over a join
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT cities.cname FROM people, cities WHERE people.cid = cities.cid GROUP BY cities.cname HAVING SUM(people.salary) > 150", "London", "join having")
+
+    # multi-column ORDER BY on a join
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT people.name FROM people, cities WHERE people.cid = cities.cid ORDER BY cities.cname DESC, people.name LIMIT 1", "Cy", "join multi order")
+
+    # three-table join
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people, cities, orders WHERE people.pid = orders.pid AND people.cid = cities.cid", 4, "join 3-way count")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT cities.cname FROM people, cities, orders WHERE orders.oid = 3 AND people.pid = orders.pid AND people.cid = cities.cid", "Paris", "join 3-way value")
+
+    # empty table makes the join empty
+    db_exec(dbp, "CREATE TABLE empty_j(x INTEGER);")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people, empty_j", 0, "join empty table")
+
+    # errors: ambiguous unqualified column, qualified table not in FROM, LEFT JOIN
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT cid FROM people, cities", "join ambiguous column")
+
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT cities.cname FROM people", "join qualified no such table")
+
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT * FROM people LEFT JOIN cities ON people.cid = cities.cid", "join left unsupported")
+
+    # joins survive close/reopen (joined rows come from persisted b-trees)
+    header("Closing and reopening (joins must survive)...")
+    db_close(dbp)
+    let rorc6: i32 = db_open(dbp, "flow_test.db", 0)
+    if rorc6 != 0 {
+        header("SIXTH REOPEN FAILED")
+        return 1
+    }
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people, cities WHERE people.cid = cities.cid", 4, "join persisted")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT cities.cname FROM people, cities WHERE people.name = 'Ada' AND people.cid = cities.cid", "London", "join persisted value")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

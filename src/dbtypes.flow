@@ -18,7 +18,9 @@ export const MAX_INDEXES: i32 = 8
 export const MAX_ROWS: i32 = 200
 
 export struct Row {
-    cells: array<Value, 8>,
+    # 16 cells: a joined row (FROM a, b) holds the concatenation of both
+    # tables' columns, so `SELECT * FROM a, b` can span two 8-column tables
+    cells: array<Value, 16>,
     rowid: i64
 }
 
@@ -53,6 +55,7 @@ export struct Database {
     seq: i64,           # next catalog rowid
     file: DbFile,       # the pager (on-disk pages)
     txn: i32,           # 1 while an explicit BEGIN..COMMIT transaction is open
+    join_mode: i32,     # SELECT join strategy: 0 auto, 1 nested-loop, 2 hash
     err: array<u8, 128>
 }
 
@@ -63,6 +66,7 @@ export function db_init(db: ptr<Database>) {
     db[0].index_count = 0
     db[0].seq = 1
     db[0].txn = 0
+    db[0].join_mode = 0
     db[0].err[0] = 0
     pager_init(&db[0].file)
 }
@@ -182,63 +186,144 @@ export function expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
     return 0
 }
 
-# resolve every column reference in one expression tree to its column index
-# (recursive). Returns 1 and sets db.err on an unknown column.
-export function resolve_expr_cols(p: ptr<Parser>, db: ptr<Database>, ti: i32, eidx: i32) -> i32 {
+# Resolve every column reference in one expression tree to its offset within
+# a joined row (recursive). tis[] maps FROM position -> table index; bases[t]
+# is the cell offset of table t's columns in the joined row (bases[t] == 0 and
+# the offset is just the column index for a single-table query). A qualified
+# t.col reference must name a table in the FROM list; an unqualified one must
+# be unique across all FROM tables (SQLite: "ambiguous column name"). Returns
+# 1 and sets db.err on an unknown or ambiguous column.
+export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, eidx: i32) -> i32 {
     let e: Expr = p[0].arena[eidx]
     if e.kind == EX_COLUMN {
-        let mut ci: i32 = 0 - 1
-        let mut k: i32 = 0
-        while k < db[0].tables[ti].col_count {
-            if buf_eq_ci(e.colname.b, db[0].tables[ti].cols[k].name.b) == 1 {
-                ci = k
-                break
+        let mut t: i32 = 0 - 1
+        let mut col: i32 = 0 - 1
+        if e.tabname.b[0] != 0 {
+            # qualified t.col: the table must be in the FROM list
+            let mut ti: i32 = 0
+            while ti < ntis {
+                if buf_eq_ci(e.tabname.b, db[0].tables[tis[ti]].name.b) == 1 {
+                    t = ti
+                    break
+                }
+                ti = ti + 1
             }
-            k = k + 1
+            # sqlite3 reports a qualifier that is not in the FROM list as a
+            # missing column, not a missing table
+            if t < 0 {
+                db_set_err(db, "no such column")
+                return 1
+            }
+            let mut k: i32 = 0
+            while k < db[0].tables[tis[t]].col_count {
+                if buf_eq_ci(e.colname.b, db[0].tables[tis[t]].cols[k].name.b) == 1 {
+                    col = k
+                    break
+                }
+                k = k + 1
+            }
+            if col < 0 {
+                db_set_err(db, "no such column")
+                return 1
+            }
+        } else {
+            # unqualified: must match exactly one column across all FROM tables
+            let mut matches: i32 = 0
+            let mut mt: i32 = 0 - 1
+            let mut mcol: i32 = 0 - 1
+            let mut ti: i32 = 0
+            while ti < ntis {
+                let mut k: i32 = 0
+                while k < db[0].tables[tis[ti]].col_count {
+                    if buf_eq_ci(e.colname.b, db[0].tables[tis[ti]].cols[k].name.b) == 1 {
+                        matches = matches + 1
+                        mt = ti
+                        mcol = k
+                    }
+                    k = k + 1
+                }
+                ti = ti + 1
+            }
+            if matches == 0 {
+                db_set_err(db, "no such column")
+                return 1
+            }
+            if matches > 1 {
+                db_set_err(db, "ambiguous column name")
+                return 1
+            }
+            t = mt
+            col = mcol
         }
-        if ci < 0 {
-            db_set_err(db, "no such column")
-            return 1
-        }
-        p[0].arena[eidx].col = ci
+        p[0].arena[eidx].col = bases[t] + col
         return 0
     }
     if e.kind == EX_BINARY {
-        if resolve_expr_cols(p, db, ti, e.left) != 0 {
+        if resolve_expr_cols_multi(p, db, tis, ntis, bases, e.left) != 0 {
             return 1
         }
-        return resolve_expr_cols(p, db, ti, e.right)
+        return resolve_expr_cols_multi(p, db, tis, ntis, bases, e.right)
     }
     if e.kind == EX_UNARY or e.kind == EX_FUNC {
-        return resolve_expr_cols(p, db, ti, e.right)
+        return resolve_expr_cols_multi(p, db, tis, ntis, bases, e.right)
     }
     return 0
 }
 
-# Resolve the FROM table and every column reference in this select's own
+# single-table column resolution (DML: UPDATE / DELETE set exprs + WHERE),
+# kept for the tree-walking executor's old call sites
+# resolve every column reference in one expression tree to its column index
+# within a single table (recursive). Returns 1 and sets db.err on failure.
+export function resolve_expr_cols(p: ptr<Parser>, db: ptr<Database>, ti: i32, eidx: i32) -> i32 {
+    let mut tis: array<i32, 8> = []
+    let mut bases: array<i32, 8> = []
+    tis[0] = ti
+    bases[0] = 0
+    return resolve_expr_cols_multi(p, db, tis, 1, bases, eidx)
+}
+
+# Resolve the FROM tables and every column reference in this select's own
 # expression trees (projection, WHERE, GROUP BY, HAVING, ORDER BY), then run
 # the aggregate-misuse checks. Resolving only the select's trees keeps the
-# arena shared across statements safe. Sets *ti_out (or -1 for no FROM) and
-# returns 0 on success, 1 with db.err set on failure.
-export function resolve_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti_out: ptr<i32>) -> i32 {
-    let mut ti: i32 = 0 - 1
-    if sel.has_from == 1 {
-        ti = find_table(db, sel.from.b)
-        if ti < 0 {
+# arena shared across statements safe. Fills tis[0..ntis) with the table
+# indices of the FROM list (in order) and bases[] with each table's column
+# offset within a joined row; sets *ti_out to the first table (or -1 for no
+# FROM). Returns 0 on success, 1 with db.err set on failure.
+export function resolve_select_full(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti_out: ptr<i32>, tis: ptr<i32>, ntis: ptr<i32>, bases: ptr<i32>) -> i32 {
+    ntis[0] = 0
+    let mut nf: i32 = sel.from_count
+    if nf > 8 {
+        nf = 8
+    }
+    let mut i: i32 = 0
+    while i < nf {
+        let t: i32 = find_table(db, sel.from_tables[i].b)
+        if t < 0 {
             db_set_err(db, "no such table")
             return 1
         }
+        tis[i] = t
+        ntis[0] = i + 1
+        i = i + 1
+    }
+    # column offset base of each FROM table within a joined row
+    let mut base: i32 = 0
+    i = 0
+    while i < ntis[0] {
+        bases[i] = base
+        base = base + db[0].tables[tis[i]].col_count
+        i = i + 1
     }
     let mut cc: i32 = 0
     while cc < sel.col_count {
         if sel.cols[cc].is_star == 0 {
-            if ti < 0 {
+            if ntis[0] == 0 {
                 if expr_has_col(p, sel.cols[cc].expr) == 1 {
                     db_set_err(db, "column reference without FROM")
                     return 1
                 }
             } else {
-                if resolve_expr_cols(p, db, ti, sel.cols[cc].expr) != 0 {
+                if resolve_expr_cols_multi(p, db, tis, ntis[0], bases, sel.cols[cc].expr) != 0 {
                     return 1
                 }
             }
@@ -246,52 +331,52 @@ export function resolve_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStm
         cc = cc + 1
     }
     if sel.has_where == 1 {
-        if ti < 0 {
+        if ntis[0] == 0 {
             if expr_has_col(p, sel.where_expr) == 1 {
                 db_set_err(db, "column reference without FROM")
                 return 1
             }
         } else {
-            if resolve_expr_cols(p, db, ti, sel.where_expr) != 0 {
+            if resolve_expr_cols_multi(p, db, tis, ntis[0], bases, sel.where_expr) != 0 {
                 return 1
             }
         }
     }
     let mut gi: i32 = 0
     while gi < sel.group_count {
-        if ti < 0 {
+        if ntis[0] == 0 {
             if expr_has_col(p, sel.group_exprs[gi]) == 1 {
                 db_set_err(db, "column reference without FROM")
                 return 1
             }
         } else {
-            if resolve_expr_cols(p, db, ti, sel.group_exprs[gi]) != 0 {
+            if resolve_expr_cols_multi(p, db, tis, ntis[0], bases, sel.group_exprs[gi]) != 0 {
                 return 1
             }
         }
         gi = gi + 1
     }
     if sel.has_having == 1 {
-        if ti < 0 {
+        if ntis[0] == 0 {
             if expr_has_col(p, sel.having_expr) == 1 {
                 db_set_err(db, "column reference without FROM")
                 return 1
             }
         } else {
-            if resolve_expr_cols(p, db, ti, sel.having_expr) != 0 {
+            if resolve_expr_cols_multi(p, db, tis, ntis[0], bases, sel.having_expr) != 0 {
                 return 1
             }
         }
     }
     let mut oe: i32 = 0
     while oe < sel.order_count {
-        if ti < 0 {
+        if ntis[0] == 0 {
             if expr_has_col(p, sel.order_exprs[oe]) == 1 {
                 db_set_err(db, "column reference without FROM")
                 return 1
             }
         } else {
-            if resolve_expr_cols(p, db, ti, sel.order_exprs[oe]) != 0 {
+            if resolve_expr_cols_multi(p, db, tis, ntis[0], bases, sel.order_exprs[oe]) != 0 {
                 return 1
             }
         }
@@ -324,6 +409,18 @@ export function resolve_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStm
     }
     # SQLite allows bare columns beside aggregates in a non-grouped aggregate
     # query (evaluated against the representative row), so no mixing ban.
-    ti_out[0] = ti
+    if ntis[0] > 0 {
+        ti_out[0] = tis[0]
+    } else {
+        ti_out[0] = 0 - 1
+    }
     return 0
+}
+
+# single-table convenience wrapper (VDBE path, tree walker, index lookup)
+export function resolve_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti_out: ptr<i32>) -> i32 {
+    let mut tis: array<i32, 8> = []
+    let mut ntis: i32 = 0
+    let mut bases: array<i32, 8> = []
+    return resolve_select_full(db, p, sel, ti_out, tis, &ntis, bases)
 }

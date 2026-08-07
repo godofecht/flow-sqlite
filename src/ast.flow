@@ -60,6 +60,7 @@ export struct Expr {
     fnc: i32,
     col: i32,
     colname: NameBuf,
+    tabname: NameBuf,   # table qualifier of a t.col reference (empty if none)
     lit: Value,
     left: i32,
     right: i32
@@ -96,7 +97,8 @@ export struct InsertStmt {
 export struct SelectStmt {
     col_count: i32,
     cols: array<SelCol, 8>,
-    from: NameBuf,
+    from_count: i32,
+    from_tables: array<NameBuf, 8>,
     has_from: i32,
     has_where: i32,
     where_expr: i32,

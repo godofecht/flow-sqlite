@@ -114,7 +114,7 @@ function p_new_expr(p: ptr<Parser>) -> i32 {
     p[0].nexpr = p[0].nexpr + 1
     p[0].arena[idx] = Expr {
         kind: EX_LITERAL, op: 0, fnc: 0, col: 0,
-        colname: NameBuf { b: [] }, lit: v_null(),
+        colname: NameBuf { b: [] }, tabname: NameBuf { b: [] }, lit: v_null(),
         left: 0, right: 0
     }
     return idx
@@ -273,10 +273,11 @@ function p_parse_primary(p: ptr<Parser>) -> i32 {
         }
         # table-qualified column reference: t.col  (header shows "col")
         if p[0].toks[p[0].pos + 1].kind == TK_OPERATOR and tok_is_op(p[0].toks, p[0].pos + 1, ".") == 1 and p[0].toks[p[0].pos + 2].kind == TK_WORD {
-            p_advance(p)   # table name
-            p_advance(p)   # .
             let qnode: i32 = p_new_expr(p)
             p[0].arena[qnode].kind = EX_COLUMN
+            tok_raw_copy(p[0].toks, p[0].pos, p[0].arena[qnode].tabname.b, 32)   # table qualifier
+            p_advance(p)   # table name
+            p_advance(p)   # .
             tok_raw_copy(p[0].toks, p[0].pos, p[0].arena[qnode].colname.b, 32)
             p_advance(p)   # column name
             return qnode
@@ -838,10 +839,67 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     }
     s[0].select.col_count = ncols
     if p_accept_kw(p, "FROM") == 1 {
-        if p_read_name(p, s[0].select.from.b, 32) == 0 {
+        # FROM a [, b [, c ...]]  —  also accepts [INNER|CROSS] JOIN b [ON expr]
+        # (comma and JOIN/ON are equivalent inner joins, like SQLite)
+        if p_read_name(p, s[0].select.from_tables[0].b, 32) == 0 {
             return 0
         }
+        s[0].select.from_count = 1
         s[0].select.has_from = 1
+        while true {
+            if p_accept_op(p, ",") == 1 {
+                if s[0].select.from_count >= 8 {
+                    p_set_err(p, "too many tables")
+                    return 0
+                }
+                if p_read_name(p, s[0].select.from_tables[s[0].select.from_count].b, 32) == 0 {
+                    return 0
+                }
+                s[0].select.from_count = s[0].select.from_count + 1
+                continue
+            }
+            if p_kw(p, "LEFT") == 1 or p_kw(p, "RIGHT") == 1 or p_kw(p, "FULL") == 1 {
+                p_set_err(p, "LEFT/RIGHT/FULL JOIN not supported")
+                return 0
+            }
+            if p_kw(p, "JOIN") == 1 or p_kw(p, "INNER") == 1 or p_kw(p, "CROSS") == 1 {
+                if p_kw(p, "INNER") == 1 or p_kw(p, "CROSS") == 1 {
+                    p_advance(p)
+                }
+                if p_accept_kw(p, "JOIN") == 0 {
+                    p_set_err(p, "expected JOIN")
+                    return 0
+                }
+                if s[0].select.from_count >= 8 {
+                    p_set_err(p, "too many tables")
+                    return 0
+                }
+                if p_read_name(p, s[0].select.from_tables[s[0].select.from_count].b, 32) == 0 {
+                    return 0
+                }
+                s[0].select.from_count = s[0].select.from_count + 1
+                # ON expr is ANDed into the WHERE clause (SQLite folds it in)
+                if p_accept_kw(p, "ON") == 1 {
+                    let on: i32 = p_parse_expr(p, 0)
+                    if p[0].ok == 0 {
+                        return 0
+                    }
+                    if s[0].select.has_where == 1 {
+                        let node: i32 = p_new_expr(p)
+                        p[0].arena[node].kind = EX_BINARY
+                        p[0].arena[node].op = OP_AND
+                        p[0].arena[node].left = s[0].select.where_expr
+                        p[0].arena[node].right = on
+                        s[0].select.where_expr = node
+                    } else {
+                        s[0].select.where_expr = on
+                        s[0].select.has_where = 1
+                    }
+                }
+                continue
+            }
+            break
+        }
     }
     # SELECT * without FROM has nothing to expand (sqlite3: syntax error)
     if saw_star == 1 and s[0].select.has_from == 0 {
@@ -853,8 +911,19 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         if p[0].ok == 0 {
             return 0
         }
-        s[0].select.where_expr = w
-        s[0].select.has_where = 1
+        if s[0].select.has_where == 1 {
+            # an earlier JOIN..ON clause already set the WHERE: AND them
+            # together (SQLite folds ON into the WHERE for inner joins)
+            let node: i32 = p_new_expr(p)
+            p[0].arena[node].kind = EX_BINARY
+            p[0].arena[node].op = OP_AND
+            p[0].arena[node].left = s[0].select.where_expr
+            p[0].arena[node].right = w
+            s[0].select.where_expr = node
+        } else {
+            s[0].select.where_expr = w
+            s[0].select.has_where = 1
+        }
     }
     # GROUP BY expr [, expr ...] [HAVING expr]
     if p_accept_kw(p, "GROUP") == 1 {
