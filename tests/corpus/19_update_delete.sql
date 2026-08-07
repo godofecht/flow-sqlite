@@ -1,0 +1,21 @@
+-- 19_update_delete.sql — UPDATE/DELETE edge cases: expressions, WHERE, cascades
+CREATE TABLE t(a INTEGER, b TEXT, c REAL);
+INSERT INTO t VALUES (1, 'one', 1.5);
+INSERT INTO t VALUES (2, 'two', 2.5);
+INSERT INTO t VALUES (3, 'three', 3.5);
+UPDATE t SET a = a * 10;
+SELECT * FROM t ORDER BY a;
+UPDATE t SET b = 'x' WHERE a > 15;
+SELECT * FROM t ORDER BY a;
+UPDATE t SET c = c + 0.5, a = a + 1 WHERE b = 'two';
+SELECT * FROM t ORDER BY a;
+UPDATE t SET a = 100 WHERE a = 30;
+SELECT * FROM t ORDER BY a;
+DELETE FROM t WHERE a > 10;
+SELECT * FROM t ORDER BY a;
+DELETE FROM t;
+SELECT COUNT(*) FROM t;
+UPDATE t SET a = 1;
+SELECT COUNT(*) FROM t;
+INSERT INTO t VALUES (5, 'five', 5.5);
+SELECT * FROM t;

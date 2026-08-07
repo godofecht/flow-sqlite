@@ -1,0 +1,65 @@
+# repl.flow — interactive sqlite3-style shell
+# Reads SQL from stdin and executes it against the persistent engine
+# (tables survive across runs in repl.db).
+
+import sqlite.dbtypes { Database }
+import sqlite.engine { db_open, db_close, db_exec }
+import sqlite.value { buf_set_str, buf_copy }
+
+extern {
+    function printf(fmt: string, val: i64) -> i32
+    function getchar() -> i32
+    function strcmp(a: string, b: string) -> i32
+}
+
+function read_line(buf: ptr<u8>, cap: i32) -> i32 {
+    let mut i: i32 = 0
+    while i < cap - 1 {
+        let c: i32 = getchar()
+        if c == 10 or c == -1 {
+            break
+        }
+        if c == 13 {
+            continue
+        }
+        buf[i] = c as u8
+        i = i + 1
+    }
+    buf[i] = 0
+    return i
+}
+
+function main() -> i32 {
+    let mut db: Database = Database { table_count: 0, tables: [], err: [] }
+    let dbp: ptr<Database> = &db
+    let orc: i32 = db_open(dbp, "repl.db", 0)
+    if orc != 0 {
+        let e: string = db.err
+        printf("Error: %s\n", e)
+        return 1
+    }
+    printf("%s\n", "flow-sqlite shell (persistent repl.db) — type SQL, Ctrl-D to exit")
+    while true {
+        printf("%s", "sqlite> ")
+        let mut linebuf: array<u8, 512> = []
+        let n: i32 = read_line(linebuf, 512)
+        if n == 0 {
+            break
+        }
+        let sql: string = linebuf
+        if strcmp(sql, ".exit") == 0 or strcmp(sql, ".quit") == 0 {
+            break
+        }
+        if strcmp(sql, "") == 0 {
+            continue
+        }
+        let rc: i32 = db_exec(dbp, sql)
+        if rc != 0 {
+            let e: string = db.err
+            printf("Error: %s\n", e)
+        }
+    }
+    db_close(dbp)
+    printf("%s\n", "bye")
+    return 0
+}

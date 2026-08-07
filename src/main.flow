@@ -1,0 +1,348 @@
+# main.flow — flow-sqlite milestone 2 demo
+# Runs a SQL script against the persistent engine (b-tree on disk) and
+# verifies results, exiting 0 only if every check passes. Covers SQLite's
+# on-disk format: page-1 header + catalog b-tree, record serialization,
+# multi-page tables (leaf + root splits), and cross-run persistence.
+
+import sqlite.dbtypes { Database }
+import sqlite.engine { db_open, db_close, db_exec, db_query_i64, db_query_str }
+import sqlite.value { fmt_i64, str_eq }
+
+extern {
+    function printf(fmt: string, val: i64) -> i32
+}
+
+# run one SELECT-bearing check; returns 1 on pass
+function run_check(dbp: ptr<Database>, sql: string, want: i64, name: string) -> i32 {
+    let mut out: i64 = 0
+    let rc: i32 = db_query_i64(dbp, sql, &out)
+    let mut nb: array<u8, 96> = []
+    fmt_i64(nb, 96, out)
+    let mut wb: array<u8, 96> = []
+    fmt_i64(wb, 96, want)
+    let outs: string = nb
+    let wants: string = wb
+    let mut rcb: array<u8, 96> = []
+    fmt_i64(rcb, 96, rc as i64)
+    let rcs: string = rcb
+    let msg: string = "  CHECK " + name + " got=" + outs + " want=" + wants + " rc=" + rcs
+    printf("%s\n", msg)
+    if rc == 0 and out == want {
+        return 1
+    }
+    return 0
+}
+
+# run a text-result check (SELECT ... LIMIT 1 -> one text cell)
+function run_check_str(dbp: ptr<Database>, sql: string, want: string, name: string) -> i32 {
+    let mut out: array<u8, 96> = []
+    let rc: i32 = db_query_str(dbp, sql, out, 96)
+    let outs: string = out
+    let mut rcb: array<u8, 96> = []
+    fmt_i64(rcb, 96, rc as i64)
+    let rcs: string = rcb
+    let msg: string = "  CHECK " + name + " got=" + outs + " want=" + want + " rc=" + rcs
+    printf("%s\n", msg)
+    if rc == 0 and str_eq(outs, want) == 1 {
+        return 1
+    }
+    return 0
+}
+
+function header(msg: string) {
+    printf("%s\n", msg)
+}
+
+function main() -> i32 {
+    let mut db: Database = Database { table_count: 0, tables: [], err: [] }
+    let dbp: ptr<Database> = &db
+    let orc: i32 = db_open(dbp, "flow_test.db", 1)
+    if orc != 0 {
+        header("OPEN FAILED")
+        return 1
+    }
+
+    header("flow-sqlite — SQLite rewritten in Flow (milestone 2)")
+    header("On-disk format: 4096-byte pages, b-trees, varint records")
+    header("")
+
+    # ---- schema ----
+    db_exec(dbp, "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, age INTEGER, score REAL);")
+    db_exec(dbp, "CREATE TABLE empty_t(id INTEGER, note TEXT);")
+
+    # ---- data ----
+    db_exec(dbp, "INSERT INTO users(name, age, score) VALUES ('Alice', 30, 9.5);")
+    db_exec(dbp, "INSERT INTO users(name, age, score) VALUES ('Bob', 25, 8.0);")
+    db_exec(dbp, "INSERT INTO users(name, age, score) VALUES ('Carol', 35, 7.5);")
+    db_exec(dbp, "INSERT INTO users(name, age, score) VALUES ('Dave', 28, 8.5);")
+    db_exec(dbp, "INSERT INTO users(name, age, score) VALUES ('Eve', 40, 9.0);")
+    db_exec(dbp, "INSERT INTO users(id, name, age, score) VALUES (100, 'Zed', 22, 6.0);")
+    db_exec(dbp, "INSERT INTO users(name, age, score) VALUES ('Neg', -7, -1.5);")
+
+    header("SELECT * FROM users;")
+    db_exec(dbp, "SELECT * FROM users;")
+    header("")
+
+    header("SELECT name, age FROM users WHERE age >= 30 ORDER BY age DESC;")
+    db_exec(dbp, "SELECT name, age FROM users WHERE age >= 30 ORDER BY age DESC;")
+    header("")
+
+    header("SELECT name FROM users WHERE age > 30 AND score >= 8.5 ORDER BY name;")
+    db_exec(dbp, "SELECT name FROM users WHERE age > 30 AND score >= 8.5 ORDER BY name;")
+    header("")
+
+    header("SELECT name FROM users ORDER BY age DESC LIMIT 1;")
+    db_exec(dbp, "SELECT name FROM users ORDER BY age DESC LIMIT 1;")
+    header("")
+
+    header("SELECT age * 2 FROM users WHERE name = 'Alice';")
+    db_exec(dbp, "SELECT age * 2 FROM users WHERE name = 'Alice';")
+    header("")
+
+    header("SELECT COUNT(*), SUM(age), AVG(age), MIN(age), MAX(age) FROM users;")
+    db_exec(dbp, "SELECT COUNT(*), SUM(age), AVG(age), MIN(age), MAX(age) FROM users;")
+    header("")
+
+    header("SELECT 2 + 3 * 4;   (no FROM)")
+    db_exec(dbp, "SELECT 2 + 3 * 4;")
+    header("")
+
+    header("SELECT * FROM empty_t;   (0 rows)")
+    db_exec(dbp, "SELECT * FROM empty_t;")
+    header("")
+
+    # ---- verification: milestone-1 checks (now hitting the b-tree) ----
+    header("Verification (fresh database):")
+    let mut pass: i32 = 0
+    let mut total: i32 = 0
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM users", 7, "count users")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT age FROM users WHERE name = 'Neg'", -7, "negative literal")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT MIN(age) FROM users", -7, "min age")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(age) FROM users", 173, "sum age")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT AVG(age) FROM users", 24, "avg age")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT MAX(age) FROM users", 40, "max age")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM users WHERE age >= 30", 3, "where count")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT age * 2 FROM users WHERE name = 'Alice'", 60, "arith")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 2 + 3 * 4", 14, "no-from expr")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM empty_t", 0, "empty table")
+
+    # ---- persistence: close and reopen the file ----
+    header("")
+    header("Closing flow_test.db ...")
+    db_close(dbp)
+    let rorc: i32 = db_open(dbp, "flow_test.db", 0)
+    if rorc != 0 {
+        header("REOPEN FAILED")
+        return 1
+    }
+    header("Reopened flow_test.db — tables and rows must survive:")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM users", 7, "persist count users")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(age) FROM users", 173, "persist sum age")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM users WHERE name = 'Alice'", 1, "persist row lookup")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM users", 101, "persist rowid sequence")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM empty_t", 0, "persist empty table")
+
+    # ---- multi-page table: 150 rows force leaf + root splits ----
+    header("")
+    header("Multi-page table 'big': 150 rows with 40-char text (forces splits)")
+    db_exec(dbp, "CREATE TABLE big(n INTEGER PRIMARY KEY, pad TEXT);")
+    let mut i: i64 = 1
+    while i <= 150 {
+        let mut nb: array<u8, 24> = []
+        fmt_i64(nb, 24, i)
+        let ns: string = nb
+        let sql: string = "INSERT INTO big(n, pad) VALUES (" + ns + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr');"
+        let irc: i32 = db_exec(dbp, sql)
+        if irc != 0 {
+            header("BIG INSERT FAILED")
+            return 1
+        }
+        i = i + 1
+    }
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM big", 150, "big count")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT MIN(n) FROM big", 1, "big min")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT MAX(n) FROM big", 150, "big max")
+
+    # persist the multi-page tree too
+    header("Closing and reopening again (multi-page tree must survive)...")
+    db_close(dbp)
+    let rorc2: i32 = db_open(dbp, "flow_test.db", 0)
+    if rorc2 != 0 {
+        header("SECOND REOPEN FAILED")
+        return 1
+    }
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM big", 150, "persist big count")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT MAX(n) FROM big", 150, "persist big max")
+
+    # ---- UPDATE / DELETE / GROUP BY / HAVING / multi-column ORDER BY ----
+    header("")
+    header("DML + grouping: sales table (apple 3,6,4 / banana 2,5,6 / cherry 1)")
+    db_exec(dbp, "CREATE TABLE sales(item TEXT, qty INTEGER);")
+    db_exec(dbp, "INSERT INTO sales VALUES ('apple', 3);")
+    db_exec(dbp, "INSERT INTO sales VALUES ('apple', 6);")
+    db_exec(dbp, "INSERT INTO sales VALUES ('apple', 4);")
+    db_exec(dbp, "INSERT INTO sales VALUES ('banana', 2);")
+    db_exec(dbp, "INSERT INTO sales VALUES ('banana', 5);")
+    db_exec(dbp, "INSERT INTO sales VALUES ('banana', 6);")
+    db_exec(dbp, "INSERT INTO sales VALUES ('cherry', 1);")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales", 7, "sales count")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(qty) FROM sales", 27, "sales sum")
+
+    # GROUP BY + HAVING (single-row results via HAVING on the group key)
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(qty) FROM sales GROUP BY item HAVING item = 'apple'", 13, "group sum apple")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(qty) FROM sales GROUP BY item HAVING SUM(qty) > 10 ORDER BY item ASC LIMIT 1", 13, "group having sum")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(qty) FROM sales GROUP BY item HAVING COUNT(*) >= 3 ORDER BY item DESC LIMIT 1", 13, "group having count")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT item FROM sales GROUP BY item HAVING SUM(qty) > 10 ORDER BY item ASC LIMIT 1", "apple", "group having str")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT item FROM sales GROUP BY item ORDER BY SUM(qty) DESC, item ASC LIMIT 1", "apple", "group order agg")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT item FROM sales GROUP BY item ORDER BY SUM(qty) ASC, item DESC LIMIT 1", "cherry", "group order asc")
+
+    # multi-column ORDER BY: qty tiebreak by item (apple 6 vs banana 6)
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT item FROM sales ORDER BY qty DESC, item ASC LIMIT 1", "apple", "order multi asc")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT item FROM sales ORDER BY qty DESC, item DESC LIMIT 1", "banana", "order multi desc")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT item FROM sales ORDER BY qty ASC, item ASC LIMIT 1", "cherry", "order multi asc2")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT item FROM sales ORDER BY qty ASC, item DESC LIMIT 1", "cherry", "order multi desc2")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT qty FROM sales ORDER BY qty DESC, item ASC LIMIT 1", 6, "order multi qty")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT qty FROM sales ORDER BY qty ASC, item DESC LIMIT 1", 1, "order multi qty asc")
+
+    # UPDATE: expression SET, WHERE on another column, multi-assignment
+    db_exec(dbp, "UPDATE sales SET qty = qty + 10 WHERE item = 'apple';")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(qty) FROM sales WHERE item = 'apple'", 43, "update sum apple")
+
+    db_exec(dbp, "UPDATE sales SET qty = qty * 2 WHERE item = 'cherry';")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT qty FROM sales WHERE item = 'cherry'", 2, "update expr")
+
+    db_exec(dbp, "UPDATE sales SET qty = qty + 100, item = 'fruit' WHERE item = 'banana' AND qty = 5;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales WHERE item = 'fruit'", 1, "update multi assign")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(qty) FROM sales WHERE item = 'banana'", 8, "update partial")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(qty) FROM sales", 158, "update total")
+
+    # DELETE with WHERE
+    db_exec(dbp, "DELETE FROM sales WHERE qty > 50;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales", 6, "delete where")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales WHERE item = 'fruit'", 0, "delete fruit")
+
+    db_exec(dbp, "DELETE FROM sales WHERE item = 'cherry';")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales", 5, "delete cherry")
+
+    # persist the DML result (close + reopen again)
+    header("Closing and reopening (DML must survive)...")
+    db_close(dbp)
+    let rorc3: i32 = db_open(dbp, "flow_test.db", 0)
+    if rorc3 != 0 {
+        header("THIRD REOPEN FAILED")
+        return 1
+    }
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sales", 5, "persist dml count")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(qty) FROM sales", 51, "persist dml sum")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(qty) FROM sales GROUP BY item HAVING item = 'apple'", 43, "persist group")
+
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT item FROM sales ORDER BY qty DESC, item ASC LIMIT 1", "apple", "persist order")
+
+    # ---- negative test: dropping then querying must fail ----
+    let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
+    let mut outq: i64 = 0
+    let qrc: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &outq)
+    if droprc == 0 and qrc != 0 {
+        pass = pass + 1
+    }
+    total = total + 1
+
+    db_close(dbp)
+
+    header("")
+    let mut pb: array<u8, 96> = []
+    fmt_i64(pb, 96, pass as i64)
+    let mut tb: array<u8, 96> = []
+    fmt_i64(tb, 96, total as i64)
+    let ps: string = pb
+    let ts: string = tb
+    let summary: string = "RESULT: " + ps + "/" + ts + " checks passed"
+    header(summary)
+
+    if pass == total {
+        header("flow-sqlite demo OK")
+        return 0
+    }
+    header("flow-sqlite demo FAILED")
+    return 1
+}

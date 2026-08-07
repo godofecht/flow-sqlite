@@ -1,0 +1,11 @@
+# Freebuff workspace state
+.freebuff/
+
+# Flow build artifacts
+build/
+*.c
+
+# Database files created by the demos / repl / tests
+*.db
+*.db-shm
+*.db-wal

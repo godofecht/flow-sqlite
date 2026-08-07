@@ -1,0 +1,22 @@
+-- 05_aggregates.sql — COUNT/SUM/AVG/MIN/MAX over the whole table and filtered
+CREATE TABLE t(a INTEGER, b TEXT, c REAL);
+INSERT INTO t VALUES (1, 'apple', 1.0);
+INSERT INTO t VALUES (2, 'banana', 2.0);
+INSERT INTO t VALUES (3, 'cherry', 3.0);
+INSERT INTO t VALUES (4, 'apple', 4.0);
+INSERT INTO t VALUES (5, 'apple', 5.0);
+SELECT COUNT(*) FROM t;
+SELECT COUNT(b) FROM t;
+SELECT SUM(a) FROM t;
+SELECT AVG(a) FROM t;
+SELECT MIN(a) FROM t;
+SELECT MAX(a) FROM t;
+SELECT MIN(b) FROM t;
+SELECT MAX(b) FROM t;
+SELECT SUM(c) FROM t;
+SELECT AVG(c) FROM t;
+SELECT SUM(a) FROM t WHERE a > 2;
+SELECT COUNT(*) FROM t WHERE b = 'apple';
+SELECT MAX(a) FROM t WHERE b = 'banana';
+SELECT MIN(c) FROM t WHERE a <= 2;
+SELECT AVG(a) FROM t WHERE b = 'apple';

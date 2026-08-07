@@ -1,0 +1,28 @@
+# persist_write.flow — cross-run persistence demo (part 1)
+# Creates scratch.db, writes a table + rows, and closes. Run this, then run
+# persist_read.flow in a SEPARATE process: it must find the same data.
+
+import sqlite.dbtypes { Database }
+import sqlite.engine { db_open, db_close, db_exec }
+
+extern {
+    function printf(fmt: string, val: i64) -> i32
+}
+
+function main() -> i32 {
+    let mut db: Database = Database { table_count: 0, tables: [], err: [] }
+    let dbp: ptr<Database> = &db
+    let orc: i32 = db_open(dbp, "scratch.db", 1)
+    if orc != 0 {
+        printf("write: open failed\n", 0)
+        return 1
+    }
+    db_exec(dbp, "CREATE TABLE notes(id INTEGER PRIMARY KEY, msg TEXT);")
+    db_exec(dbp, "INSERT INTO notes(msg) VALUES ('first');")
+    db_exec(dbp, "INSERT INTO notes(msg) VALUES ('second');")
+    db_exec(dbp, "INSERT INTO notes(msg) VALUES ('third');")
+    # cross-run: leave the file dirty-free by closing (flush)
+    db_close(dbp)
+    printf("write: created scratch.db with 3 rows\n", 0)
+    return 0
+}

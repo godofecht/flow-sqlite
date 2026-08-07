@@ -1,0 +1,20 @@
+-- 03_where.sql — WHERE predicates: comparisons, AND/OR, strings, numbers
+CREATE TABLE t(a INTEGER, b TEXT, c REAL);
+INSERT INTO t VALUES (1, 'apple', 1.5);
+INSERT INTO t VALUES (2, 'banana', 2.5);
+INSERT INTO t VALUES (3, 'cherry', 3.5);
+INSERT INTO t VALUES (4, 'apple', 4.5);
+SELECT a FROM t WHERE a > 2;
+SELECT a FROM t WHERE a <= 2;
+SELECT a FROM t WHERE a >= 2 AND a <= 3;
+SELECT a FROM t WHERE a = 2 OR a = 4;
+SELECT a FROM t WHERE b = 'apple';
+SELECT a FROM t WHERE b = 'APPLE';
+SELECT a FROM t WHERE c > 2.0;
+SELECT a FROM t WHERE a * 2 = 6;
+SELECT a FROM t WHERE 1;
+SELECT a FROM t WHERE 0;
+SELECT a FROM t WHERE a + 1 = 3;
+SELECT a FROM t WHERE b != 'apple';
+SELECT a FROM t WHERE c <= 2.5;
+SELECT a FROM t WHERE a <> 3;

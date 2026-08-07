@@ -1,0 +1,863 @@
+# parser.flow — recursive-descent SQL parser
+# Supports CREATE TABLE, DROP TABLE, INSERT INTO ... VALUES, UPDATE ... SET,
+# DELETE FROM, and SELECT (projection, WHERE, GROUP BY + HAVING, multi-column
+# ORDER BY, LIMIT, aggregate functions, arithmetic expressions).
+
+import sqlite.value {
+    Value, v_null, v_int, v_real, v_text, buf_set_str, buf_copy, buf_len,
+    span_is_int, parse_i64_span, parse_f64_span, col_affinity, str_eq,
+    AFF_NONE, TYPE_NULL
+}
+import sqlite.tokenizer {
+    Token, tokenize, tok_kind, tok_is_kw, tok_is_op, tok_raw_copy,
+    TK_EOF, TK_WORD, TK_NUMBER, TK_STRING, TK_OPERATOR
+}
+import sqlite.ast {
+    NameBuf, Expr, ColDef, SelCol, CreateStmt, InsertStmt, SelectStmt,
+    DropStmt, Stmt, MAX_COLS, MAX_EXPRS,
+    ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
+    EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
+    OP_AND, OP_OR,
+    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX
+}
+
+export struct Parser {
+    toks: array<Token, 400>,
+    ntok: i32,
+    pos: i32,
+    ok: i32,
+    arena: array<Expr, 400>,
+    nexpr: i32,
+    err: array<u8, 128>,
+    sql: string   # original SQL text (for raw-text column headers)
+}
+
+extern {
+    function printf(fmt: string, val: i64) -> i32
+}
+
+# ============================================================================
+# Parser plumbing
+# ============================================================================
+
+export function new_parser() -> Parser {
+    return Parser { toks: [], ntok: 0, pos: 0, ok: 1, arena: [], nexpr: 0, err: [], sql: "" }
+}
+
+function p_peek(p: ptr<Parser>) -> Token {
+    return p[0].toks[p[0].pos]
+}
+
+function p_peek_next(p: ptr<Parser>) -> Token {
+    return p[0].toks[p[0].pos + 1]
+}
+
+function p_advance(p: ptr<Parser>) {
+    p[0].pos = p[0].pos + 1
+}
+
+function p_kw(p: ptr<Parser>, kw: string) -> i32 {
+    return tok_is_kw(p[0].toks, p[0].pos, kw)
+}
+
+function p_op(p: ptr<Parser>, op: string) -> i32 {
+    return tok_is_op(p[0].toks, p[0].pos, op)
+}
+
+function p_at_end(p: ptr<Parser>) -> i32 {
+    if tok_kind(p[0].toks, p[0].pos) == TK_EOF {
+        return 1
+    }
+    return 0
+}
+
+function p_set_err(p: ptr<Parser>, msg: string) {
+    buf_set_str(p[0].err, 127, msg)
+    p[0].ok = 0
+}
+
+function p_accept_kw(p: ptr<Parser>, kw: string) -> i32 {
+    if p_kw(p, kw) == 1 {
+        p_advance(p)
+        return 1
+    }
+    return 0
+}
+
+function p_accept_op(p: ptr<Parser>, op: string) -> i32 {
+    if p_op(p, op) == 1 {
+        p_advance(p)
+        return 1
+    }
+    return 0
+}
+
+function p_read_name(p: ptr<Parser>, dst: ptr<u8>, cap: i32) -> i32 {
+    let t: Token = p_peek(p)
+    if t.kind != TK_WORD {
+        p_set_err(p, "expected identifier")
+        return 0
+    }
+    tok_raw_copy(p[0].toks, p[0].pos, dst, cap)
+    p_advance(p)
+    return 1
+}
+
+# ============================================================================
+# Expression arena
+# ============================================================================
+
+function p_new_expr(p: ptr<Parser>) -> i32 {
+    let idx: i32 = p[0].nexpr
+    p[0].nexpr = p[0].nexpr + 1
+    p[0].arena[idx] = Expr {
+        kind: EX_LITERAL, op: 0, fnc: 0, col: 0,
+        colname: NameBuf { b: [] }, lit: v_null(),
+        left: 0, right: 0
+    }
+    return idx
+}
+
+function op_prec(op: i32) -> i32 {
+    # OR < AND < comparisons < + - < * /
+    if op == OP_OR {
+        return 1
+    }
+    if op == OP_AND {
+        return 2
+    }
+    if op == OP_EQ or op == OP_NE or op == OP_LT or op == OP_LE or op == OP_GT or op == OP_GE {
+        return 3
+    }
+    if op == OP_ADD or op == OP_SUB {
+        return 4
+    }
+    if op == OP_MUL or op == OP_DIV {
+        return 5
+    }
+    return 0
+}
+
+function op_from_op_tok(p: ptr<Parser>) -> i32 {
+    if p_op(p, "+") {
+        return OP_ADD
+    }
+    if p_op(p, "-") {
+        return OP_SUB
+    }
+    if p_op(p, "*") {
+        return OP_MUL
+    }
+    if p_op(p, "/") {
+        return OP_DIV
+    }
+    if p_op(p, "=") {
+        return OP_EQ
+    }
+    if p_op(p, "==") {
+        return OP_EQ
+    }
+    if p_op(p, "!=") {
+        return OP_NE
+    }
+    if p_op(p, "<>") {
+        return OP_NE
+    }
+    if p_op(p, "<") {
+        return OP_LT
+    }
+    if p_op(p, "<=") {
+        return OP_LE
+    }
+    if p_op(p, ">") {
+        return OP_GT
+    }
+    if p_op(p, ">=") {
+        return OP_GE
+    }
+    return 0
+}
+
+function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
+    let mut left: i32 = p_parse_unary(p)
+    if p[0].ok == 0 {
+        return 0
+    }
+    while true {
+        let mut op: i32 = op_from_op_tok(p)
+        if op == 0 and p_kw(p, "AND") == 1 {
+            op = OP_AND
+        }
+        if op == 0 and p_kw(p, "OR") == 1 {
+            op = OP_OR
+        }
+        if op == 0 {
+            break
+        }
+        let prec: i32 = op_prec(op)
+        if prec < min_prec {
+            break
+        }
+        p_advance(p)
+        let right: i32 = p_parse_expr(p, prec + 1)
+        if p[0].ok == 0 {
+            return 0
+        }
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_BINARY
+        p[0].arena[node].op = op
+        p[0].arena[node].left = left
+        p[0].arena[node].right = right
+        left = node
+    }
+    return left
+}
+
+function p_parse_unary(p: ptr<Parser>) -> i32 {
+    if p_op(p, "-") {
+        p_advance(p)
+        let inner: i32 = p_parse_unary(p)
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_UNARY
+        p[0].arena[node].right = inner
+        return node
+    }
+    return p_parse_primary(p)
+}
+
+function p_parse_primary(p: ptr<Parser>) -> i32 {
+    let t: Token = p_peek(p)
+    if t.kind == TK_NUMBER {
+        let pnum: ptr<u8> = t.raw
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_LITERAL
+        if span_is_int(pnum, 0, t.len) == 1 {
+            p[0].arena[node].lit = v_int(parse_i64_span(pnum, 0, t.len))
+        } else {
+            p[0].arena[node].lit = v_real(parse_f64_span(pnum, 0, t.len))
+        }
+        p_advance(p)
+        return node
+    }
+    if t.kind == TK_STRING {
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_LITERAL
+        p[0].arena[node].lit = string_literal_value(p, &t)
+        p_advance(p)
+        return node
+    }
+    if p_kw(p, "NULL") {
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_LITERAL
+        p[0].arena[node].lit = v_null()
+        p_advance(p)
+        return node
+    }
+    if p_op(p, "(") {
+        p_advance(p)
+        let inner: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        if p_accept_op(p, ")") == 0 {
+            p_set_err(p, "expected )")
+        }
+        return inner
+    }
+    if t.kind == TK_WORD {
+        # aggregate function?
+        if p[0].toks[p[0].pos + 1].kind == TK_OPERATOR and tok_is_op(p[0].toks, p[0].pos + 1, "(") == 1 {
+            return p_parse_func(p)
+        }
+        # table-qualified column reference: t.col  (header shows "col")
+        if p[0].toks[p[0].pos + 1].kind == TK_OPERATOR and tok_is_op(p[0].toks, p[0].pos + 1, ".") == 1 and p[0].toks[p[0].pos + 2].kind == TK_WORD {
+            p_advance(p)   # table name
+            p_advance(p)   # .
+            let qnode: i32 = p_new_expr(p)
+            p[0].arena[qnode].kind = EX_COLUMN
+            tok_raw_copy(p[0].toks, p[0].pos, p[0].arena[qnode].colname.b, 32)
+            p_advance(p)   # column name
+            return qnode
+        }
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_COLUMN
+        tok_raw_copy(p[0].toks, p[0].pos, p[0].arena[node].colname.b, 32)
+        p_advance(p)
+        return node
+    }
+    if t.kind == TK_OPERATOR and tok_is_op(p[0].toks, p[0].pos, "*") == 1 {
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_STAR
+        p_advance(p)
+        return node
+    }
+    p_set_err(p, "unexpected token in expression")
+    return 0
+}
+
+function p_parse_func(p: ptr<Parser>) -> i32 {
+    let fname: string = "NONE"
+    if p_kw(p, "COUNT") {
+        fname = "COUNT"
+    }
+    if p_kw(p, "SUM") {
+        fname = "SUM"
+    }
+    if p_kw(p, "AVG") {
+        fname = "AVG"
+    }
+    if p_kw(p, "MIN") {
+        fname = "MIN"
+    }
+    if p_kw(p, "MAX") {
+        fname = "MAX"
+    }
+    if str_eq(fname, "NONE") == 1 {
+        p_set_err(p, "unsupported function")
+        return 0
+    }
+    p_advance(p)   # func name
+    p_advance(p)   # (
+    let node: i32 = p_new_expr(p)
+    p[0].arena[node].kind = EX_FUNC
+    # stash the function name so the projection header can show it
+    buf_set_str(p[0].arena[node].colname.b, 32, fname)
+    if str_eq(fname, "COUNT") {
+        p[0].arena[node].fnc = FN_COUNT
+    }
+    if str_eq(fname, "SUM") {
+        p[0].arena[node].fnc = FN_SUM
+    }
+    if str_eq(fname, "AVG") {
+        p[0].arena[node].fnc = FN_AVG
+    }
+    if str_eq(fname, "MIN") {
+        p[0].arena[node].fnc = FN_MIN
+    }
+    if str_eq(fname, "MAX") {
+        p[0].arena[node].fnc = FN_MAX
+    }
+    if p_op(p, "*") == 1 {
+        let star: i32 = p_new_expr(p)
+        p[0].arena[star].kind = EX_STAR
+        p[0].arena[node].right = star
+        p_advance(p)
+    } else {
+        let arg: i32 = p_parse_expr(p, 0)
+        p[0].arena[node].right = arg
+    }
+    if p_accept_op(p, ")") == 0 {
+        p_set_err(p, "expected )")
+    }
+    return node
+}
+
+# does this expression tree contain an aggregate function node?
+# (local copy of dbtypes.expr_has_func — parser cannot import dbtypes, which
+# imports the parser)
+function p_expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_FUNC {
+        return 1
+    }
+    if e.kind == EX_BINARY {
+        if p_expr_has_func(p, e.left) == 1 {
+            return 1
+        }
+        return p_expr_has_func(p, e.right)
+    }
+    if e.kind == EX_UNARY {
+        return p_expr_has_func(p, e.right)
+    }
+    return 0
+}
+
+# build a TEXT value from a string-literal token (strip quotes, collapse '')
+function string_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
+    let mut buf: array<u8, 64> = []
+    let src: ptr<u8> = t[0].raw
+    let total: i32 = t[0].len
+    let mut i: i32 = 1
+    let mut j: i32 = 0
+    while i < total - 1 and j < 62 {
+        let c: i32 = src[i] as i32
+        if c == 39 {
+            # '' escape
+            let nxt: i32 = src[i + 1] as i32
+            if nxt == 39 {
+                buf[j] = 39
+                j = j + 1
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+        } else {
+            buf[j] = src[i]
+            j = j + 1
+            i = i + 1
+        }
+    }
+    buf[j] = 0
+    return v_text(buf, 0, j)
+}
+
+function parse_update(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    p_advance(p)   # UPDATE
+    s[0].kind = ST_UPDATE
+    if p_read_name(p, s[0].update.table.b, 32) == 0 {
+        return 0
+    }
+    if p_accept_kw(p, "SET") == 0 {
+        p_set_err(p, "expected SET")
+        return 0
+    }
+    let mut ncols: i32 = 0
+    while true {
+        if ncols >= MAX_COLS {
+            p_set_err(p, "too many assignments")
+            return 0
+        }
+        if p_read_name(p, s[0].update.colnames[ncols].b, 32) == 0 {
+            return 0
+        }
+        if p_accept_op(p, "=") == 0 {
+            p_set_err(p, "expected =")
+            return 0
+        }
+        let e: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        s[0].update.exprs[ncols] = e
+        ncols = ncols + 1
+        if p_accept_op(p, ",") == 1 {
+            continue
+        }
+        break
+    }
+    s[0].update.col_count = ncols
+    if p_accept_kw(p, "WHERE") == 1 {
+        let w: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        s[0].update.where_expr = w
+        s[0].update.has_where = 1
+    }
+    return 1
+}
+
+function parse_delete(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    p_advance(p)   # DELETE
+    s[0].kind = ST_DELETE
+    if p_accept_kw(p, "FROM") == 0 {
+        p_set_err(p, "expected FROM")
+        return 0
+    }
+    if p_read_name(p, s[0].delete.table.b, 32) == 0 {
+        return 0
+    }
+    if p_accept_kw(p, "WHERE") == 1 {
+        let w: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        s[0].delete.where_expr = w
+        s[0].delete.has_where = 1
+    }
+    return 1
+}
+
+# ============================================================================
+# Statement parsing
+# ============================================================================
+
+export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    # skip stray semicolons
+    while p_op(p, ";") == 1 {
+        p_advance(p)
+    }
+    if p_at_end(p) == 1 {
+        return 0
+    }
+    if p_kw(p, "CREATE") == 1 {
+        return parse_create(p, s)
+    }
+    if p_kw(p, "DROP") == 1 {
+        return parse_drop(p, s)
+    }
+    if p_kw(p, "INSERT") == 1 {
+        return parse_insert(p, s)
+    }
+    if p_kw(p, "SELECT") == 1 {
+        return parse_select(p, s)
+    }
+    if p_kw(p, "UPDATE") == 1 {
+        return parse_update(p, s)
+    }
+    if p_kw(p, "DELETE") == 1 {
+        return parse_delete(p, s)
+    }
+    p_set_err(p, "unsupported statement")
+    return 0
+}
+
+function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    p_advance(p)   # CREATE
+    if p_accept_kw(p, "TABLE") == 0 {
+        p_set_err(p, "expected TABLE")
+        return 0
+    }
+    s[0].kind = ST_CREATE
+    if p_read_name(p, s[0].create.table.b, 32) == 0 {
+        return 0
+    }
+    if p_accept_op(p, "(") == 0 {
+        p_set_err(p, "expected (")
+        return 0
+    }
+    let mut ncols: i32 = 0
+    while true {
+        if ncols >= MAX_COLS {
+            p_set_err(p, "too many columns")
+            return 0
+        }
+        if p_read_name(p, s[0].create.cols[ncols].name.b, 32) == 0 {
+            return 0
+        }
+        # column type
+        let tt: Token = p_peek(p)
+        if tt.kind == TK_WORD {
+            # copy type name into a temp and compute affinity
+            let mut tn: array<u8, 33> = []
+            let tnlen: i32 = tok_raw_copy(p[0].toks, p[0].pos, tn, 32)
+            s[0].create.cols[ncols].aff = col_affinity(tn, tnlen)
+            p_advance(p)
+        } else {
+            s[0].create.cols[ncols].aff = AFF_NONE
+        }
+        # constraints
+        while true {
+            if p_kw(p, "PRIMARY") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "KEY") == 1 {
+                s[0].create.cols[ncols].pk = 1
+                p_advance(p)
+                p_advance(p)
+            } elif p_kw(p, "NOT") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "NULL") == 1 {
+                s[0].create.cols[ncols].notnull = 1
+                p_advance(p)
+                p_advance(p)
+            } elif p_kw(p, "UNIQUE") == 1 {
+                p_advance(p)
+            } elif p_kw(p, "DEFAULT") == 1 {
+                # milestone 1: parsed and ignored (value is not stored)
+                p_advance(p)
+                if p_op(p, "-") == 1 {
+                    p_advance(p)
+                }
+                if p_peek(p).kind == TK_NUMBER or p_peek(p).kind == TK_STRING or p_kw(p, "NULL") == 1 {
+                    p_advance(p)
+                }
+            } else {
+                break
+            }
+        }
+        ncols = ncols + 1
+        if p_accept_op(p, ",") == 1 {
+            continue
+        }
+        break
+    }
+    s[0].create.col_count = ncols
+    if p_accept_op(p, ")") == 0 {
+        p_set_err(p, "expected )")
+        return 0
+    }
+    return 1
+}
+
+function parse_drop(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    p_advance(p)   # DROP
+    if p_accept_kw(p, "TABLE") == 0 {
+        p_set_err(p, "expected TABLE")
+        return 0
+    }
+    s[0].kind = ST_DROP
+    if p_read_name(p, s[0].drop.table.b, 32) == 0 {
+        return 0
+    }
+    return 1
+}
+
+function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    p_advance(p)   # INSERT
+    if p_accept_kw(p, "INTO") == 0 {
+        p_set_err(p, "expected INTO")
+        return 0
+    }
+    s[0].kind = ST_INSERT
+    if p_read_name(p, s[0].insert.table.b, 32) == 0 {
+        return 0
+    }
+    # optional explicit column list
+    let mut ncols: i32 = 0
+    if p_accept_op(p, "(") == 1 {
+        while true {
+            if ncols >= MAX_COLS {
+                p_set_err(p, "too many columns")
+                return 0
+            }
+            if p_read_name(p, s[0].insert.colnames[ncols].b, 32) == 0 {
+                return 0
+            }
+            ncols = ncols + 1
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            break
+        }
+        if p_accept_op(p, ")") == 0 {
+            p_set_err(p, "expected )")
+            return 0
+        }
+    }
+    s[0].insert.col_count = ncols
+    if p_accept_kw(p, "VALUES") == 0 {
+        p_set_err(p, "expected VALUES")
+        return 0
+    }
+    if p_accept_op(p, "(") == 0 {
+        p_set_err(p, "expected (")
+        return 0
+    }
+    let mut nvals: i32 = 0
+    while true {
+        if nvals >= MAX_COLS {
+            p_set_err(p, "too many values")
+            return 0
+        }
+        let t: Token = p_peek(p)
+        if t.kind == TK_NUMBER {
+            let pnum: ptr<u8> = t.raw
+            if span_is_int(pnum, 0, t.len) == 1 {
+                s[0].insert.vals[nvals] = v_int(parse_i64_span(pnum, 0, t.len))
+            } else {
+                s[0].insert.vals[nvals] = v_real(parse_f64_span(pnum, 0, t.len))
+            }
+            p_advance(p)
+        } elif t.kind == TK_STRING {
+            s[0].insert.vals[nvals] = string_literal_value(p, &t)
+            p_advance(p)
+        } elif p_kw(p, "NULL") == 1 {
+            s[0].insert.vals[nvals] = v_null()
+            p_advance(p)
+        } elif p_op(p, "-") == 1 and p_peek_next(p).kind == TK_NUMBER {
+            p_advance(p)   # -
+            let tn: Token = p_peek(p)
+            let pnum: ptr<u8> = tn.raw
+            if span_is_int(pnum, 0, tn.len) == 1 {
+                s[0].insert.vals[nvals] = v_int(0 - parse_i64_span(pnum, 0, tn.len))
+            } else {
+                s[0].insert.vals[nvals] = v_real(0.0 - parse_f64_span(pnum, 0, tn.len))
+            }
+            p_advance(p)
+        } else {
+            p_set_err(p, "expected value")
+            return 0
+        }
+        nvals = nvals + 1
+        if p_accept_op(p, ",") == 1 {
+            continue
+        }
+        break
+    }
+    s[0].insert.val_count = nvals
+    if p_accept_op(p, ")") == 0 {
+        p_set_err(p, "expected )")
+        return 0
+    }
+    return 1
+}
+
+function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    p_advance(p)   # SELECT
+    s[0].kind = ST_SELECT
+    let mut ncols: i32 = 0
+    let mut saw_star: i32 = 0
+    while true {
+        if ncols >= MAX_COLS {
+            p_set_err(p, "too many select columns")
+            return 0
+        }
+        if p_op(p, "*") == 1 {
+            p_advance(p)
+            saw_star = 1
+            s[0].select.cols[ncols].is_star = 1
+            s[0].select.cols[ncols].is_agg = 0
+            s[0].select.cols[ncols].expr = 0
+            s[0].select.cols[ncols].out = NameBuf { b: [] }
+        } else {
+            let tstart: i32 = p[0].pos
+            let e: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            let tend: i32 = p[0].pos
+            s[0].select.cols[ncols].is_star = 0
+            s[0].select.cols[ncols].expr = e
+            # an aggregate anywhere in the expression (SUM(a) + 1, -SUM(a))
+            # makes this an aggregate query, like SQLite
+            if p_expr_has_func(p, e) == 1 {
+                s[0].select.cols[ncols].is_agg = 1
+                s[0].select.is_agg = 1
+            }
+            # output name: an AS alias, else the column name for a bare column
+            # reference (qualifier stripped, like the sqlite3 CLI), else the
+            # raw SQL text of the expression
+            if p_accept_kw(p, "AS") == 1 {
+                if p_read_name(p, s[0].select.cols[ncols].out.b, 32) == 0 {
+                    return 0
+                }
+            } elif p[0].arena[e].kind == EX_COLUMN {
+                let mut k: i32 = 0
+                while k < 33 {
+                    let c: i32 = p[0].arena[e].colname.b[k] as i32
+                    s[0].select.cols[ncols].out.b[k] = p[0].arena[e].colname.b[k]
+                    if c == 0 {
+                        break
+                    }
+                    k = k + 1
+                }
+            } else {
+                p_capture_expr(p, &s[0].select.cols[ncols].out, tstart, tend)
+            }
+        }
+        ncols = ncols + 1
+        if p_accept_op(p, ",") == 1 {
+            continue
+        }
+        break
+    }
+    s[0].select.col_count = ncols
+    if p_accept_kw(p, "FROM") == 1 {
+        if p_read_name(p, s[0].select.from.b, 32) == 0 {
+            return 0
+        }
+        s[0].select.has_from = 1
+    }
+    # SELECT * without FROM has nothing to expand (sqlite3: syntax error)
+    if saw_star == 1 and s[0].select.has_from == 0 {
+        p_set_err(p, "syntax error")
+        return 0
+    }
+    if p_accept_kw(p, "WHERE") == 1 {
+        let w: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        s[0].select.where_expr = w
+        s[0].select.has_where = 1
+    }
+    # GROUP BY expr [, expr ...] [HAVING expr]
+    if p_accept_kw(p, "GROUP") == 1 {
+        if p_accept_kw(p, "BY") == 0 {
+            p_set_err(p, "expected BY")
+            return 0
+        }
+        while true {
+            if s[0].select.group_count >= 8 {
+                p_set_err(p, "too many group terms")
+                return 0
+            }
+            let g: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            s[0].select.group_exprs[s[0].select.group_count] = g
+            s[0].select.group_count = s[0].select.group_count + 1
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            break
+        }
+        s[0].select.has_group = 1
+        if p_accept_kw(p, "HAVING") == 1 {
+            let h: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            s[0].select.having_expr = h
+            s[0].select.has_having = 1
+        }
+    }
+    if p_accept_kw(p, "ORDER") == 1 {
+        if p_accept_kw(p, "BY") == 0 {
+            p_set_err(p, "expected BY")
+            return 0
+        }
+        while true {
+            if s[0].select.order_count >= 8 {
+                p_set_err(p, "too many order terms")
+                return 0
+            }
+            let o: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            s[0].select.order_exprs[s[0].select.order_count] = o
+            s[0].select.order_descs[s[0].select.order_count] = 0
+            if p_accept_kw(p, "DESC") == 1 {
+                s[0].select.order_descs[s[0].select.order_count] = 1
+            } else {
+                p_accept_kw(p, "ASC")
+            }
+            s[0].select.order_count = s[0].select.order_count + 1
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            break
+        }
+        s[0].select.has_order = 1
+    }
+    if p_accept_kw(p, "LIMIT") == 1 {
+        let t: Token = p_peek(p)
+        if t.kind == TK_NUMBER {
+            let pnum: ptr<u8> = t.raw
+            s[0].select.limit = parse_i64_span(pnum, 0, t.len)
+            s[0].select.has_limit = 1
+            p_advance(p)
+        } else {
+            p_set_err(p, "expected number after LIMIT")
+            return 0
+        }
+    }
+    # the statement must end here (EOF or ;) — sqlite3 rejects trailing garbage
+    if p_at_end(p) == 0 and p_op(p, ";") == 0 {
+        p_set_err(p, "syntax error")
+        return 0
+    }
+    return 1
+}
+
+# capture the raw SQL text spanning tokens [tstart, tend) as a column header.
+# Slicing the original string between the first and last token's spans keeps
+# inter-token whitespace, so headers match the sqlite3 CLI byte for byte.
+function p_capture_expr(p: ptr<Parser>, out: ptr<NameBuf>, tstart: i32, tend: i32) {
+    if tend <= tstart {
+        buf_set_str(out[0].b, 32, "expr")
+        return
+    }
+    let s0: i32 = p[0].toks[tstart].start
+    let e0: i32 = p[0].toks[tend - 1].start + p[0].toks[tend - 1].len
+    let mut n: i32 = e0 - s0
+    if n > 32 {
+        n = 32
+    }
+    let psrc: ptr<u8> = p[0].sql
+    let mut k: i32 = 0
+    while k < n {
+        out[0].b[k] = psrc[s0 + k]
+        k = k + 1
+    }
+    out[0].b[n] = 0
+}

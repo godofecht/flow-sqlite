@@ -1,0 +1,220 @@
+# bench.flow — tree-walking evaluator vs VDBE stack VM
+# Fills a 200-row table, then for each benchmark query:
+#   1. diff harness: runs both executors on the same parsed statement and
+#      verifies every result row matches (row count + all 8 cells via
+#      v_compare) — any mismatch fails the bench,
+#   2. timing, three ways:
+#        tree      — N full exec_select_tree calls (resolve + evaluate)
+#        vdbe prep — resolve + compile ONCE, then N vdbe_run executions
+#                    (sqlite3_prepare + repeated sqlite3_step semantics),
+#        vdbe 1shot— N full exec_select_vdbe calls (what db_run pays).
+#      Speedup is tree / vdbe-prep (the standard prepared comparison).
+# Timing uses the runtime's flow_rt_monotonic_ns (CLOCK_MONOTONIC).
+
+import sqlite.dbtypes { Database, Row, resolve_select }
+import sqlite.engine { db_open, db_close, db_exec, exec_select_tree, zero_stmt }
+import sqlite.vdbe {
+    exec_select_vdbe, compile_select, vdbe_run, Program, Vm
+}
+import sqlite.parser { Parser, new_parser, parse_statement }
+import sqlite.tokenizer { tokenize }
+import sqlite.ast { Stmt, SelectStmt, ST_SELECT }
+import sqlite.value { v_compare, fmt_i64 }
+
+extern {
+    function printf(fmt: string, val: i64) -> i32
+    function flow_rt_monotonic_ns() -> i64
+}
+
+# build one INSERT statement and run it (bench data is generated, not timed)
+function ins(db: ptr<Database>, item: string, qty: i64, tag: string) -> i32 {
+    let mut buf: array<u8, 64> = []
+    fmt_i64(buf, 64, qty)
+    let qs: string = buf
+    let sql: string = "INSERT INTO t VALUES ('" + item + "', " + qs + ", '" + tag + "');"
+    return db_exec(db, sql)
+}
+
+# diff harness: every result row must match (row count + all 8 cells via
+# v_compare). Returns 0 when identical, 1 when they differ.
+function diff_rows(name: string, r1: ptr<Row>, n1: i32, r2: ptr<Row>, n2: i32) -> i32 {
+    if n1 != n2 {
+        printf("DIFF rows %s tree=%lld vdbe=%lld\n", name, n1 as i64, n2 as i64)
+        return 1
+    }
+    let mut diffs: i32 = 0
+    let mut i: i32 = 0
+    while i < n1 {
+        let mut j: i32 = 0
+        while j < 8 {
+            if v_compare(r1[i].cells[j], r2[i].cells[j]) != 0 {
+                diffs = diffs + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if diffs != 0 {
+        printf("DIFF cells %s rows=%lld diffs=%lld\n", name, n1 as i64, diffs as i64)
+        return 1
+    }
+    return 0
+}
+
+# parse one SELECT and bench both executors on it. Returns 0 if they agree and
+# both ran, 1 otherwise.
+function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> i32 {
+    let mut p: Parser = new_parser()
+    let nt: i32 = tokenize(sql, p.toks, 400)
+    if nt < 0 {
+        printf("TOKENIZE ERR %s\n", name)
+        return 1
+    }
+    p.ntok = nt
+    p.pos = 0
+    p.ok = 1
+    let mut s: Stmt = zero_stmt()
+    if parse_statement(&p, &s) == 0 {
+        printf("PARSE ERR %s\n", name)
+        return 1
+    }
+    if s.kind != ST_SELECT {
+        printf("NOT SELECT %s\n", name)
+        return 1
+    }
+    let sel: SelectStmt = s.select
+
+    # --- diff harness: one-shot full calls must produce identical results ---
+    let mut r1: array<Row, 200> = []
+    let mut n1: i32 = 0
+    let mut r2: array<Row, 200> = []
+    let mut n2: i32 = 0
+    if exec_select_tree(db, &p, sel, r1, 200, &n1) != 0 {
+        printf("TREE ERR %s\n", name)
+        return 1
+    }
+    if exec_select_vdbe(db, &p, sel, r2, 200, &n2) != 0 {
+        printf("VDBE ERR %s\n", name)
+        return 1
+    }
+    if diff_rows(name, r1, n1, r2, n2) != 0 {
+        return 1
+    }
+
+    # prepare the VDBE program + VM state once (columns already resolved by the
+    # diff harness calls above; resolve_select is idempotent)
+    let mut ti: i32 = 0 - 1
+    if resolve_select(db, &p, sel, &ti) != 0 {
+        printf("RESOLVE ERR %s\n", name)
+        return 1
+    }
+    let mut prog: Program = Program {
+        instrs: [], n_instr: 0, lits: [], n_lits: 0,
+        ncols: 0, nkeys: 0, has_order: 0, order_descs: [],
+        has_limit: 0, limit: 0, nagg: 0, aggfnc: [], aggarg: [], aggstar: [],
+        is_grouped: 0
+    }
+    if compile_select(&p, db, sel, ti, &prog) != 0 {
+        printf("COMPILE ERR %s\n", name)
+        return 1
+    }
+    let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0 }
+
+    # --- time the tree-walking evaluator (full calls) ---
+    let t0: i64 = flow_rt_monotonic_ns()
+    let mut k: i32 = 0
+    while k < iters {
+        let mut x: i32 = 0
+        exec_select_tree(db, &p, sel, r1, 200, &x)
+        k = k + 1
+    }
+    let t1: i64 = flow_rt_monotonic_ns()
+    let tree_ns: i64 = t1 - t0
+    # --- time the VDBE prepared (run only) ---
+    let t2: i64 = flow_rt_monotonic_ns()
+    k = 0
+    while k < iters {
+        let mut x2: i32 = 0
+        vdbe_run(db, ti, &prog, &vm, r2, 200, &x2)
+        k = k + 1
+    }
+    let t3: i64 = flow_rt_monotonic_ns()
+    let vdbe_prep_ns: i64 = t3 - t2
+    # --- time the VDBE one-shot (compile + run per call, for context) ---
+    let t4: i64 = flow_rt_monotonic_ns()
+    k = 0
+    while k < iters {
+        let mut x3: i32 = 0
+        exec_select_vdbe(db, &p, sel, r2, 200, &x3)
+        k = k + 1
+    }
+    let t5: i64 = flow_rt_monotonic_ns()
+    let vdbe_full_ns: i64 = t5 - t4
+
+    # --- prepared-mode correctness: the reused VM must still produce the
+    # same results after the timing loops (catches stale-state bugs) ---
+    let mut n1b: i32 = 0
+    let mut n2b: i32 = 0
+    exec_select_tree(db, &p, sel, r1, 200, &n1b)
+    vdbe_run(db, ti, &prog, &vm, r2, 200, &n2b)
+    if diff_rows(name, r1, n1b, r2, n2b) != 0 {
+        printf("PREPARED STALE %s\n", name)
+        return 1
+    }
+
+    let tree_avg: i64 = tree_ns / iters as i64
+    let prep_avg: i64 = vdbe_prep_ns / iters as i64
+    let full_avg: i64 = vdbe_full_ns / iters as i64
+    let mut sp: i64 = 100   # speedup percent: 100 = 1.00x
+    if vdbe_prep_ns > 0 {
+        sp = tree_ns * 100 / vdbe_prep_ns
+    }
+    let whole: i64 = sp / 100
+    let frac: i64 = sp % 100
+    printf("%-22s tree=%8lldns vdbep=%8lldns vdbe1=%9lldns speedup=%lld.%02lldx rows=%lld\n", name, tree_avg, prep_avg, full_avg, whole, frac, n1 as i64)
+    return 0
+}
+
+function main() -> i32 {
+    let mut db: Database = Database { table_count: 0, tables: [], err: [] }
+    let dbp: ptr<Database> = &db
+    db_open(dbp, "bench.db", 1)
+    db_exec(dbp, "CREATE TABLE t(item TEXT, qty INTEGER, tag TEXT);")
+    let mut r: i32 = 0
+    while r < 200 {
+        let mut item: string = "apple"
+        if r % 3 == 1 {
+            item = "banana"
+        }
+        if r % 3 == 2 {
+            item = "cherry"
+        }
+        let mut tag: string = "x"
+        if r % 2 == 0 {
+            tag = "y"
+        }
+        let qty: i64 = (r as i64) * 7 % 100 + 1
+        if ins(dbp, item, qty, tag) != 0 {
+            printf("SETUP FAIL row %lld\n", r as i64)
+            return 1
+        }
+        r = r + 1
+    }
+
+    printf("%-22s %10s %10s %10s %10s\n", "query", "tree ns", "vdbep ns", "vdbe1 ns", "speedup")
+    let mut fail: i32 = 0
+    fail = fail + bench_one(dbp, "SELECT * FROM t", 200, "scan *")
+    fail = fail + bench_one(dbp, "SELECT item, qty FROM t WHERE qty > 50", 200, "where filter")
+    fail = fail + bench_one(dbp, "SELECT item, qty * 3 + 7 FROM t WHERE qty > 30 AND tag = 'y'", 200, "arith + where")
+    fail = fail + bench_one(dbp, "SELECT item FROM t ORDER BY qty DESC, item ASC", 100, "multi-col order")
+    fail = fail + bench_one(dbp, "SELECT COUNT(*), SUM(qty), AVG(qty) FROM t", 1000, "aggregates")
+    fail = fail + bench_one(dbp, "SELECT item, SUM(qty), COUNT(*) FROM t GROUP BY item", 1000, "group by")
+    fail = fail + bench_one(dbp, "SELECT item FROM t GROUP BY item HAVING SUM(qty) > 200 ORDER BY item DESC", 500, "having + order")
+    db_close(dbp)
+    if fail != 0 {
+        printf("BENCH FAILED (%lld mismatches)\n", fail as i64)
+        return 1
+    }
+    printf("BENCH DONE — VDBE and tree-walker agree on all queries\n")
+    return 0
+}

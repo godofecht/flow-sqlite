@@ -1,0 +1,322 @@
+# record.flow — SQLite record serialization (fileformat2.html §2.1)
+# Varints (7 bits per byte, high bit = continuation, up to 9 bytes), the
+# serial-type system (0=NULL, 1-6=int sizes, 7=REAL, 12+2n=blob, 13+2n=text),
+# and encoding/decoding of full records into fixed Value buffers.
+
+import sqlite.value {
+    Value, v_null, v_int, v_real, v_text,
+    TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, TYPE_BLOB
+}
+
+extern {
+    function memcpy(dst: ptr<u8>, src: ptr<u8>, n: i64) -> ptr<u8>
+}
+
+export const MAX_RECORD: i32 = 1024
+export const MAX_TEXT: i32 = 63
+
+# ============================================================================
+# Varints (unsigned 64-bit; signed values cast to u64 for storage)
+# ============================================================================
+
+export function varint_len(v: u64) -> i32 {
+    let mut n: i32 = 1
+    let mut x: u64 = v
+    while x >= 128 {
+        n = n + 1
+        x = x >> 7
+    }
+    return n
+}
+
+export function put_varint(dst: ptr<u8>, v: u64) -> i32 {
+    let mut buf: array<u8, 10> = []
+    let mut i: i32 = 0
+    let mut x: u64 = v
+    while true {
+        buf[i] = (x & 127) as u8
+        i = i + 1
+        x = x >> 7
+        if x == 0 {
+            break
+        }
+    }
+    let n: i32 = i
+    let mut j: i32 = 0
+    while j < n {
+        let mut b: i32 = buf[n - 1 - j] as i32
+        if j < n - 1 {
+            b = b | 128
+        }
+        dst[j] = b as u8
+        j = j + 1
+    }
+    return n
+}
+
+export function get_varint(src: ptr<u8>, out: ptr<u64>) -> i32 {
+    let mut i: i32 = 0
+    let mut v: u64 = 0
+    while i < 8 {
+        let b: u64 = src[i] as u64
+        v = (v << 7) | (b & 127)
+        if (b & 128) == 0 {
+            out[0] = v
+            return i + 1
+        }
+        i = i + 1
+    }
+    v = (v << 8) | (src[8] as u64)
+    out[0] = v
+    return 9
+}
+
+# ============================================================================
+# Big-endian integer / float payloads
+# ============================================================================
+
+# write v as a big-endian two's-complement value of n bytes (n in 1..8)
+export function put_int_be(dst: ptr<u8>, n: i32, v: i64) -> i32 {
+    let mut i: i32 = 0
+    while i < n {
+        let shift: i64 = 8 * (n - 1 - i) as i64
+        let byte: i64 = (v >> shift) & 255
+        dst[i] = byte as u8
+        i = i + 1
+    }
+    return n
+}
+
+# read a big-endian two's-complement value of n bytes (1,2,3,4 or 8)
+export function get_int_be(src: ptr<u8>, n: i32) -> i64 {
+    let mut v: i64 = 0
+    let mut i: i32 = 0
+    while i < n {
+        v = (v << 8) | (src[i] as i64)
+        i = i + 1
+    }
+    if n < 8 {
+        let bits: i32 = 8 * n
+        let signbit: i64 = (v >> (bits - 1)) & 1
+        if signbit == 1 {
+            let mut sub: i64 = 1
+            let mut k: i32 = 0
+            while k < bits {
+                sub = sub * 2
+                k = k + 1
+            }
+            v = v - sub
+        }
+    }
+    return v
+}
+
+export function put_f64_be(dst: ptr<u8>, v: f64) -> i32 {
+    let mut le: array<u8, 8> = []
+    let p: ptr<u8> = &v
+    memcpy(le, p, 8)
+    let mut i: i32 = 0
+    while i < 8 {
+        dst[i] = le[7 - i]
+        i = i + 1
+    }
+    return 8
+}
+
+export function get_f64_be(src: ptr<u8>) -> f64 {
+    let mut le: array<u8, 8> = []
+    let mut i: i32 = 0
+    while i < 8 {
+        le[i] = src[7 - i]
+        i = i + 1
+    }
+    let mut out: f64 = 0.0
+    let p: ptr<u8> = &out
+    memcpy(p, le, 8)
+    return out
+}
+
+# ============================================================================
+# Serial types
+# ============================================================================
+
+export function serial_type_of(v: Value) -> i32 {
+    if v.t == TYPE_NULL {
+        return 0
+    }
+    if v.t == TYPE_INTEGER {
+        let x: i64 = v.i
+        if x >= -128 and x <= 127 {
+            return 1
+        }
+        if x >= -32768 and x <= 32767 {
+            return 2
+        }
+        if x >= -8388608 and x <= 8388607 {
+            return 3
+        }
+        if x >= -2147483648 and x <= 2147483647 {
+            return 4
+        }
+        return 6
+    }
+    if v.t == TYPE_REAL {
+        return 7
+    }
+    if v.t == TYPE_TEXT {
+        return 13 + 2 * v.tlen
+    }
+    return 12 + 2 * v.tlen   # BLOB
+}
+
+export function serial_int_len(st: i32) -> i32 {
+    if st == 1 {
+        return 1
+    }
+    if st == 2 {
+        return 2
+    }
+    if st == 3 {
+        return 3
+    }
+    if st == 4 {
+        return 4
+    }
+    return 8   # st == 6
+}
+
+# payload byte length for serial type st of value v
+function payload_len(st: i32, v: Value) -> i32 {
+    if st >= 13 {
+        return (st - 13) / 2
+    }
+    if st >= 12 {
+        return (st - 12) / 2
+    }
+    if st == 7 {
+        return 8
+    }
+    if st >= 1 and st <= 4 {
+        return serial_int_len(st)
+    }
+    if st == 6 {
+        return 8
+    }
+    return 0
+}
+
+# ============================================================================
+# Record encode / decode
+# ============================================================================
+
+# Serialize n Values into dst (cap bytes). Returns bytes written, or -1.
+export function record_encode(vals: ptr<Value>, n: i32, dst: ptr<u8>, cap: i32) -> i32 {
+    if n > 40 {
+        return 0 - 1
+    }
+    let mut sts: array<i32, 40> = []
+    let mut tbytes: i32 = 0
+    let mut i: i32 = 0
+    while i < n {
+        sts[i] = serial_type_of(vals[i])
+        tbytes = tbytes + varint_len(sts[i] as u64)
+        i = i + 1
+    }
+    # header size H satisfies H = tbytes + varint_len(H); converges in 2 rounds
+    let mut h: i32 = tbytes + 1
+    h = tbytes + varint_len(h as u64)
+    h = tbytes + varint_len(h as u64)
+    let mut total: i32 = h
+    i = 0
+    while i < n {
+        total = total + payload_len(sts[i], vals[i])
+        i = i + 1
+    }
+    if total > cap {
+        return 0 - 1
+    }
+    let mut pos: i32 = 0
+    pos = pos + put_varint(dst, h as u64)
+    i = 0
+    while i < n {
+        pos = pos + put_varint(dst + pos, sts[i] as u64)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let st: i32 = sts[i]
+        if st == 0 {
+            # NULL: no payload
+        } elif st >= 1 and st <= 4 or st == 6 {
+            pos = pos + put_int_be(dst + pos, serial_int_len(st), vals[i].i)
+        } elif st == 7 {
+            pos = pos + put_f64_be(dst + pos, vals[i].r)
+        } else {
+            let mut l: i32 = 0
+            if st >= 13 {
+                l = (st - 13) / 2
+            } else {
+                l = (st - 12) / 2
+            }
+            let mut j: i32 = 0
+            while j < l {
+                dst[pos + j] = vals[i].txt[j]
+                j = j + 1
+            }
+            pos = pos + l
+        }
+        i = i + 1
+    }
+    return pos
+}
+
+# Decode a record at src (len bytes) into up to maxn Values.
+# Returns the number of values decoded, or -1 on a malformed record.
+export function record_decode(src: ptr<u8>, len: i32, vals: ptr<Value>, maxn: i32) -> i32 {
+    let mut hdr: u64 = 0
+    let mut pos: i32 = get_varint(src, &hdr)
+    let hdr_end: i32 = hdr as i32
+    if hdr_end > len {
+        return 0 - 1
+    }
+    let mut sts: array<i32, 40> = []
+    let mut n: i32 = 0
+    while pos < hdr_end and n < maxn {
+        let mut st: u64 = 0
+        pos = pos + get_varint(src + pos, &st)
+        sts[n] = st as i32
+        n = n + 1
+    }
+    let mut vi: i32 = 0
+    while vi < n {
+        let st: i32 = sts[vi]
+        if st == 0 {
+            vals[vi] = v_null()
+        } elif st == 8 {
+            vals[vi] = v_int(0)
+        } elif st == 9 {
+            vals[vi] = v_int(1)
+        } elif st >= 1 and st <= 4 or st == 6 {
+            vals[vi] = v_int(get_int_be(src + pos, serial_int_len(st)))
+            pos = pos + serial_int_len(st)
+        } elif st == 7 {
+            vals[vi] = v_real(get_f64_be(src + pos))
+            pos = pos + 8
+        } elif st >= 13 {
+            let l: i32 = (st - 13) / 2
+            let mut l2: i32 = l
+            if l2 > MAX_TEXT {
+                l2 = MAX_TEXT
+            }
+            vals[vi] = v_text(src + pos, 0, l2)
+            pos = pos + l
+        } else {
+            # BLOB (st >= 12, even) — the engine never stores blobs yet
+            let l: i32 = (st - 12) / 2
+            vals[vi] = v_null()
+            pos = pos + l
+        }
+        vi = vi + 1
+    }
+    return n
+}

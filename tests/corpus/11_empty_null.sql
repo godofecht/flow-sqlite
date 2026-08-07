@@ -1,0 +1,18 @@
+-- 11_empty_null.sql — empty tables, NULLs, aggregates over empty/filtered sets
+CREATE TABLE t(a INTEGER, b TEXT);
+SELECT COUNT(*) FROM t;
+SELECT SUM(a) FROM t;
+SELECT * FROM t;
+INSERT INTO t VALUES (1, NULL);
+INSERT INTO t VALUES (NULL, 'x');
+INSERT INTO t VALUES (2, 'two');
+SELECT * FROM t;
+SELECT COUNT(b) FROM t;
+SELECT SUM(a) FROM t;
+SELECT AVG(a) FROM t;
+SELECT MIN(a) FROM t;
+SELECT MAX(a) FROM t;
+SELECT a FROM t WHERE a > 0;
+SELECT b FROM t WHERE a > 0;
+SELECT a FROM t WHERE a < 0;
+SELECT COUNT(*) FROM t WHERE a > 0;

@@ -1,0 +1,1076 @@
+# vdbe.flow — a SQLite-style virtual database engine for SELECT
+# Compiles a parsed SelectStmt into a flat bytecode program (an array of
+# Instr) and executes it on a value-stack VM. Mirrors SQLite's vdbe.c shape:
+# expressions compile to stack opcodes, WHERE becomes OP_IfNot branches,
+# aggregates become OP_AggStep/OP_AggFinal accumulator slots, and results are
+# emitted with OP_ResultRow. ORDER BY is implemented as a result-buffer sort
+# performed at OP_Halt (the in-memory analog of SQLite's external sorter).
+#
+# Unlike SQLite's per-row aggregate registers, the VM groups by member lists
+# (the same algorithm the tree-walking evaluator uses): the scan records which
+# group each selected row belongs to, then each group's emit phase re-steps
+# the aggregate accumulators over its member rows. This keeps the VM state
+# small (a single 8-slot accumulator bank instead of a per-group bank) so a
+# plain scan/WHERE/ORDER BY query pays nothing for grouping machinery.
+#
+# Execution is split into compile (compile_select) and run (vdbe_run): a
+# prepared program + VM state can be executed many times (like sqlite3_prepare
+# + repeated sqlite3_step), which is what the benchmark measures.
+
+import sqlite.value {
+    Value, v_null, v_int, v_real, v_compare, v_truth,
+    TYPE_NULL, TYPE_INTEGER, TYPE_REAL
+}
+import sqlite.dbtypes {
+    Database, Row, to_number, to_sum_number, num_val, resolve_select
+}
+import sqlite.ast {
+    Expr, SelectStmt,
+    EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
+    OP_AND, OP_OR,
+    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX
+}
+import sqlite.parser { Parser }
+
+# ============================================================================
+# Opcodes (structural opcodes are >= 100; arithmetic/comparison/logic reuse
+# the AST's OP_* codes 1..12 so the VM dispatches on the same values)
+# ============================================================================
+
+export const OP_INIT: i32 = 100
+export const OP_NEXT_ROW: i32 = 101
+export const OP_COLUMN: i32 = 102
+export const OP_LITERAL: i32 = 103
+export const OP_NEG: i32 = 104
+export const OP_IF_NOT: i32 = 105
+export const OP_IF: i32 = 106
+export const OP_JUMP: i32 = 107
+export const OP_AGG_STEP: i32 = 108
+export const OP_AGG_FINAL: i32 = 109
+export const OP_GROUP_MATCH: i32 = 110
+export const OP_GROUP_FIRST: i32 = 111
+export const OP_GROUP_NEXT: i32 = 112
+export const OP_GROUP_COLUMN: i32 = 113
+export const OP_RESULT_ROW: i32 = 114
+export const OP_HALT: i32 = 115
+export const OP_MEMBER_FIRST: i32 = 116
+export const OP_MEMBER_NEXT: i32 = 117
+export const OP_MEMBER_COLUMN: i32 = 118
+export const OP_ACC_RESET: i32 = 119
+
+const MAX_PROG: i32 = 512
+const MAX_LITS: i32 = 64
+const MAX_SLOTS: i32 = 8
+const MAX_STK: i32 = 64
+
+export struct Instr {
+    op: i32,
+    p1: i32,
+    p2: i32,
+    p3: i32
+}
+
+export struct Program {
+    instrs: array<Instr, 512>,
+    n_instr: i32,
+    lits: array<Value, 64>,
+    n_lits: i32,
+    ncols: i32,                # output columns (after * expansion)
+    nkeys: i32,                # number of ORDER BY sort keys
+    has_order: i32,
+    order_descs: array<i32, 8>,
+    has_limit: i32,
+    limit: i64,
+    nagg: i32,                 # aggregate accumulator slots
+    aggfnc: array<i32, 8>,
+    aggarg: array<i32, 8>,     # arena index of each aggregate's argument
+    aggstar: array<i32, 8>,    # 1 if the aggregate is COUNT(*)
+    is_grouped: i32
+}
+
+# per-accumulator state (SUM/AVG track int-vs-real accumulation like SQLite)
+struct AggAcc {
+    count: i64,
+    isum: i64,
+    fsum: f64,
+    all_int: i32,
+    seen: i32,
+    best: Value
+}
+
+# execution state. Kept deliberately small: grouping uses member lists (i32
+# arrays) rather than a per-group accumulator bank, and result rows are
+# written straight into the caller's buffer (sort keys live in a flat array).
+export struct Vm {
+    pc: i32,
+    sp: i32,
+    stk: array<Value, 64>,
+    cur: i32,
+    row_count: i32,
+    cur_group: i32,
+    ngroups: i32,
+    nsel: i32,                 # selected rows encountered in the scan
+    sel: array<i32, 200>,      # table row index of each selected row
+    grep: array<i32, 200>,     # representative row index per group
+    gkeys: array<Row, 200>,    # stored group-key values
+    gidx: array<i32, 200>,     # group id of each selected row
+    gcount: array<i32, 200>,   # member count per group
+    gstart: array<i32, 200>,   # member-list offset per group
+    gfill: array<i32, 200>,    # compaction fill pointer per group
+    gmembers: array<i32, 200>, # group-major member row indices
+    nout: i32,
+    mrow: i32,                 # current member row in the member loop
+    mbase: i32,
+    mcnt: i32,
+    mcur: i32,
+    acc: array<AggAcc, 8>,     # accumulator bank for the group being emitted
+    rows: array<Row, 200>,     # result rows produced during execution
+    sortord: array<i32, 200>,  # ORDER BY permutation (only i32s are swapped)
+    sortkeys: array<Value, 1600>
+}
+
+function emit(prog: ptr<Program>, op: i32, p1: i32, p2: i32, p3: i32) -> i32 {
+    if prog[0].n_instr >= MAX_PROG {
+        return 1
+    }
+    prog[0].instrs[prog[0].n_instr] = Instr { op: op, p1: p1, p2: p2, p3: p3 }
+    prog[0].n_instr = prog[0].n_instr + 1
+    return 0
+}
+
+function add_lit(prog: ptr<Program>, v: Value) -> i32 {
+    let idx: i32 = prog[0].n_lits
+    if idx < MAX_LITS {
+        prog[0].lits[idx] = v
+        prog[0].n_lits = idx + 1
+    }
+    return idx
+}
+
+# ============================================================================
+# Compiler: SelectStmt -> Program
+# ============================================================================
+
+# register an aggregate function node, returning its accumulator slot
+function assign_agg(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i32) -> i32 {
+    let slot: i32 = aggmap[eidx]
+    if slot >= 0 {
+        return slot
+    }
+    let ns: i32 = prog[0].nagg
+    if ns >= MAX_SLOTS {
+        return 0 - 1
+    }
+    let e: Expr = p[0].arena[eidx]
+    prog[0].aggfnc[ns] = e.fnc
+    prog[0].aggarg[ns] = e.right
+    if p[0].arena[e.right].kind == EX_STAR {
+        prog[0].aggstar[ns] = 1
+    }
+    aggmap[eidx] = ns
+    prog[0].nagg = ns + 1
+    return ns
+}
+
+# walk one expression tree, registering every aggregate node (for HAVING and
+# grouped ORDER BY, which may contain aggregates at any depth)
+function collect_aggs(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i32) {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_FUNC {
+        assign_agg(p, prog, aggmap, eidx)
+        return
+    }
+    if e.kind == EX_BINARY {
+        collect_aggs(p, prog, aggmap, e.left)
+        collect_aggs(p, prog, aggmap, e.right)
+        return
+    }
+    if e.kind == EX_UNARY {
+        collect_aggs(p, prog, aggmap, e.right)
+        return
+    }
+}
+
+# emit the bytecode for one expression tree. ctx selects the column source:
+# ctx 0 = scan row (rows[cur]), ctx 1 = group representative row, ctx 2 =
+# current aggregate-member row.
+function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i32, ctx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_LITERAL {
+        let li: i32 = add_lit(prog, e.lit)
+        if emit(prog, OP_LITERAL, li, 0, 0) != 0 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_COLUMN {
+        if ctx == 0 {
+            return emit(prog, OP_COLUMN, e.col, 0, 0)
+        }
+        if ctx == 1 {
+            return emit(prog, OP_GROUP_COLUMN, e.col, 0, 0)
+        }
+        return emit(prog, OP_MEMBER_COLUMN, e.col, 0, 0)
+    }
+    if e.kind == EX_UNARY {
+        if emit_expr(p, prog, aggmap, e.right, ctx) != 0 {
+            return 1
+        }
+        return emit(prog, OP_NEG, 0, 0, 0)
+    }
+    if e.kind == EX_FUNC {
+        # aggregate: finalize from the current group's accumulator bank
+        let slot: i32 = aggmap[eidx]
+        if slot < 0 {
+            return emit(prog, OP_LITERAL, add_lit(prog, v_null()), 0, 0)
+        }
+        return emit(prog, OP_AGG_FINAL, prog[0].aggfnc[slot], slot, 0)
+    }
+    if e.kind == EX_BINARY {
+        if emit_expr(p, prog, aggmap, e.left, ctx) != 0 {
+            return 1
+        }
+        if emit_expr(p, prog, aggmap, e.right, ctx) != 0 {
+            return 1
+        }
+        # arithmetic/comparison/logic opcodes reuse the AST OP_* values
+        return emit(prog, e.op, 0, 0, 0)
+    }
+    if e.kind == EX_STAR {
+        return emit(prog, OP_LITERAL, add_lit(prog, v_null()), 0, 0)
+    }
+    return 0
+}
+
+# emit projection columns (star expands to the table's columns)
+function emit_projection(p: ptr<Parser>, db: ptr<Database>, prog: ptr<Program>, aggmap: ptr<i32>, sel: SelectStmt, ti: i32, ctx: i32) -> i32 {
+    let mut c: i32 = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 1 {
+            let mut k: i32 = 0
+            while k < db[0].tables[ti].col_count {
+                if ctx == 0 {
+                    if emit(prog, OP_COLUMN, k, 0, 0) != 0 {
+                        return 1
+                    }
+                } else {
+                    if emit(prog, OP_GROUP_COLUMN, k, 0, 0) != 0 {
+                        return 1
+                    }
+                }
+                k = k + 1
+            }
+        } else {
+            if emit_expr(p, prog, aggmap, sel.cols[c].expr, ctx) != 0 {
+                return 1
+            }
+        }
+        c = c + 1
+    }
+    return 0
+}
+
+# emit one aggregate-accumulator step per registered aggregate. ctx selects
+# the argument column source: 0 = scan row (inline stepping), 2 = member row
+# (member-loop stepping).
+function emit_agg_steps(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, ctx: i32) -> i32 {
+    let mut s: i32 = 0
+    while s < prog[0].nagg {
+        if prog[0].aggstar[s] == 0 {
+            let arg: i32 = prog[0].aggarg[s]
+            if emit_expr(p, prog, aggmap, arg, ctx) != 0 {
+                return 1
+            }
+            if emit(prog, OP_AGG_STEP, prog[0].aggfnc[s], s, 0) != 0 {
+                return 1
+            }
+        } else {
+            if emit(prog, OP_AGG_STEP, prog[0].aggfnc[s], s, 1) != 0 {
+                return 1
+            }
+        }
+        s = s + 1
+    }
+    return 0
+}
+
+# emit the aggregate-accumulator step loop over the current group's members.
+# The loop body re-evaluates each aggregate's argument against the member row
+# (ctx 2) and steps the shared 8-slot accumulator bank. mloop is the pc of the
+# OP_MEMBER_FIRST opcode; the OP_MEMBER_NEXT exit target is patched by the
+# caller once the exit pc is known.
+function emit_member_steps(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, mloop: i32) -> i32 {
+    if emit_agg_steps(p, prog, aggmap, 2) != 0 {
+        return 1
+    }
+    # loop back to the body start (mloop + 1); exit target patched by caller
+    return emit(prog, OP_MEMBER_NEXT, mloop + 1, 0, 0)
+}
+
+# compile a SELECT statement into a program. Columns must already be resolved
+# (call resolve_select first). Returns 0 on success.
+export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, ti: i32, prog: ptr<Program>) -> i32 {
+    # initialize the program
+    prog[0].n_instr = 0
+    prog[0].n_lits = 0
+    prog[0].ncols = 0
+    prog[0].nkeys = 0
+    prog[0].nagg = 0
+    prog[0].has_order = sel.has_order
+    prog[0].has_limit = sel.has_limit
+    prog[0].limit = sel.limit
+    prog[0].is_grouped = sel.has_group
+    let mut t: i32 = 0
+    while t < sel.order_count {
+        prog[0].order_descs[t] = sel.order_descs[t]
+        prog[0].nkeys = t + 1
+        t = t + 1
+    }
+    # output column count (star expands)
+    let mut oc: i32 = 0
+    let mut cc: i32 = 0
+    while cc < sel.col_count {
+        if sel.cols[cc].is_star == 1 and ti >= 0 {
+            oc = oc + db[0].tables[ti].col_count
+        } else {
+            oc = oc + 1
+        }
+        cc = cc + 1
+    }
+    prog[0].ncols = oc
+    # register aggregates from projection roots, HAVING, and ORDER BY
+    let mut aggmap: array<i32, 400> = []
+    let mut i: i32 = 0
+    while i < 400 {
+        aggmap[i] = 0 - 1
+        i = i + 1
+    }
+    cc = 0
+    while cc < sel.col_count {
+        # an aggregate may sit anywhere in a projection expression
+        # (SUM(a) + 1, -SUM(a), SUM(a) > 2), so register them all
+        if sel.cols[cc].is_star == 0 and sel.cols[cc].is_agg == 1 {
+            collect_aggs(p, prog, aggmap, sel.cols[cc].expr)
+        }
+        cc = cc + 1
+    }
+    if sel.has_having == 1 {
+        collect_aggs(p, prog, aggmap, sel.having_expr)
+    }
+    t = 0
+    while t < sel.order_count {
+        collect_aggs(p, prog, aggmap, sel.order_exprs[t])
+        t = t + 1
+    }
+
+    # ---- scan loop ----
+    # pc 0: jump to the loop (target patched after the loop is emitted)
+    if emit(prog, OP_INIT, 0, 0, 0) != 0 {
+        return 1
+    }
+    # non-grouped aggregates reset the shared bank before the scan steps it.
+    # OP_INIT must land ON the reset so it runs (then falls through into the
+    # loop) — jumping straight to the loop would leave stale accumulators,
+    # compounding across prepared executions.
+    let mut reset_pc: i32 = 0 - 1
+    if sel.is_agg == 1 and sel.has_group == 0 {
+        reset_pc = prog[0].n_instr
+        if emit(prog, OP_ACC_RESET, 0, 0, 0) != 0 {
+            return 1
+        }
+    }
+    let loop_pc: i32 = prog[0].n_instr
+    if emit(prog, OP_NEXT_ROW, 0, 0, 0) != 0 {
+        return 1
+    }
+    if reset_pc >= 0 {
+        prog[0].instrs[0].p1 = reset_pc
+    } else {
+        prog[0].instrs[0].p1 = loop_pc
+    }
+    if sel.has_where == 1 {
+        if emit_expr(p, prog, aggmap, sel.where_expr, 0) != 0 {
+            return 1
+        }
+        if emit(prog, OP_IF_NOT, loop_pc, 0, 0) != 0 {
+            return 1
+        }
+    }
+    if sel.has_group == 1 {
+        # group-key exprs + group assignment (records the member + group id)
+        let mut g: i32 = 0
+        while g < sel.group_count {
+            if emit_expr(p, prog, aggmap, sel.group_exprs[g], 0) != 0 {
+                return 1
+            }
+            g = g + 1
+        }
+        if emit(prog, OP_GROUP_MATCH, sel.group_count, 0, 0) != 0 {
+            return 1
+        }
+    } elif sel.is_agg == 1 {
+        # non-grouped aggregate: step the shared bank inline during the scan
+        # (no per-row grouping state — the single implicit group needs none)
+        if emit_agg_steps(p, prog, aggmap, 0) != 0 {
+            return 1
+        }
+    }
+    # plain (non-grouped, non-aggregate) queries emit their rows here
+    if sel.has_group == 0 and sel.is_agg == 0 {
+        if sel.has_order == 1 {
+            let mut ot: i32 = 0
+            while ot < sel.order_count {
+                if emit_expr(p, prog, aggmap, sel.order_exprs[ot], 0) != 0 {
+                    return 1
+                }
+                ot = ot + 1
+            }
+        }
+        if emit_projection(p, db, prog, aggmap, sel, ti, 0) != 0 {
+            return 1
+        }
+        if emit(prog, OP_RESULT_ROW, prog[0].ncols, prog[0].nkeys, 0) != 0 {
+            return 1
+        }
+    }
+    if emit(prog, OP_JUMP, loop_pc, 0, 0) != 0 {
+        return 1
+    }
+    let done_pc: i32 = prog[0].n_instr
+    prog[0].instrs[loop_pc].p1 = done_pc   # OP_NEXT_ROW exit target
+
+    # ---- post-scan: aggregates / groups emit their rows here ----
+    if sel.has_group == 1 or sel.is_agg == 1 {
+        if emit(prog, OP_GROUP_FIRST, 0, 0, 0) != 0 {
+            return 1
+        }
+        if sel.has_group == 1 {
+            let gloop: i32 = prog[0].n_instr
+            if emit(prog, OP_GROUP_NEXT, 0, 0, 0) != 0 {
+                return 1
+            }
+            # member loop: reset the bank, step each aggregate over the group
+            let mloop: i32 = prog[0].n_instr
+            if emit(prog, OP_MEMBER_FIRST, 0, 0, 0) != 0 {
+                return 1
+            }
+            if emit_member_steps(p, prog, aggmap, mloop) != 0 {
+                return 1
+            }
+            let mdone: i32 = prog[0].n_instr
+            prog[0].instrs[mloop].p3 = mdone
+            prog[0].instrs[mdone - 1].p3 = mdone   # OP_MEMBER_NEXT exit target
+            if sel.has_having == 1 {
+                if emit_expr(p, prog, aggmap, sel.having_expr, 1) != 0 {
+                    return 1
+                }
+                if emit(prog, OP_IF_NOT, gloop, 0, 0) != 0 {
+                    return 1
+                }
+            }
+            if sel.has_order == 1 {
+                let mut ot2: i32 = 0
+                while ot2 < sel.order_count {
+                    if emit_expr(p, prog, aggmap, sel.order_exprs[ot2], 1) != 0 {
+                        return 1
+                    }
+                    ot2 = ot2 + 1
+                }
+            }
+            if emit_projection(p, db, prog, aggmap, sel, ti, 1) != 0 {
+                return 1
+            }
+            if emit(prog, OP_RESULT_ROW, prog[0].ncols, prog[0].nkeys, 0) != 0 {
+                return 1
+            }
+            if emit(prog, OP_JUMP, gloop, 0, 0) != 0 {
+                return 1
+            }
+            let halt_pc: i32 = prog[0].n_instr
+            prog[0].instrs[gloop].p1 = halt_pc   # OP_GROUP_NEXT exit target
+        } else {
+            # non-grouped aggregate query: exactly one result row. The bank
+            # was reset before the scan (OP_ACC_RESET) and stepped inline, so
+            # the projection just finalizes it.
+            if emit_projection(p, db, prog, aggmap, sel, ti, 1) != 0 {
+                return 1
+            }
+            if emit(prog, OP_RESULT_ROW, prog[0].ncols, 0, 0) != 0 {
+                return 1
+            }
+        }
+    }
+    emit(prog, OP_HALT, 0, 0, 0)
+    return 0
+}
+
+# ============================================================================
+# VM helpers
+# ============================================================================
+
+@inline
+function stk_push(vm: ptr<Vm>, v: Value) {
+    if vm[0].sp < MAX_STK {
+        vm[0].stk[vm[0].sp] = v
+        vm[0].sp = vm[0].sp + 1
+    }
+}
+
+@inline
+function stk_pop(vm: ptr<Vm>) -> Value {
+    if vm[0].sp > 0 {
+        vm[0].sp = vm[0].sp - 1
+        return vm[0].stk[vm[0].sp]
+    }
+    return v_null()
+}
+
+# binary op semantics — identical to the tree evaluator's eval_binary
+@inline
+function vm_binary(op: i32, l: Value, r: Value) -> Value {
+    if op == OP_AND or op == OP_OR {
+        # SQLite three-valued logic: NULL AND 1 = NULL, 0 AND NULL = 0,
+        # NULL OR 1 = 1, 0 OR NULL = NULL
+        let lt: i32 = v_truth(l)
+        let rt: i32 = v_truth(r)
+        if op == OP_AND {
+            if lt == 0 and l.t != TYPE_NULL {
+                return v_int(0)
+            }
+            if rt == 0 and r.t != TYPE_NULL {
+                return v_int(0)
+            }
+            if lt == 1 and rt == 1 {
+                return v_int(1)
+            }
+            return v_null()
+        }
+        if lt == 1 and l.t != TYPE_NULL {
+            return v_int(1)
+        }
+        if rt == 1 and r.t != TYPE_NULL {
+            return v_int(1)
+        }
+        if lt == 0 and rt == 0 and l.t != TYPE_NULL and r.t != TYPE_NULL {
+            return v_int(0)
+        }
+        return v_null()
+    }
+    if op == OP_EQ or op == OP_NE or op == OP_LT or op == OP_LE or op == OP_GT or op == OP_GE {
+        if l.t == TYPE_NULL or r.t == TYPE_NULL {
+            return v_null()
+        }
+        let cmp: i32 = v_compare(l, r)
+        let mut res: i32 = 0
+        if op == OP_EQ {
+            if cmp == 0 {
+                res = 1
+            }
+        } elif op == OP_NE {
+            if cmp != 0 {
+                res = 1
+            }
+        } elif op == OP_LT {
+            if cmp < 0 {
+                res = 1
+            }
+        } elif op == OP_LE {
+            if cmp <= 0 {
+                res = 1
+            }
+        } elif op == OP_GT {
+            if cmp > 0 {
+                res = 1
+            }
+        } elif op == OP_GE {
+            if cmp >= 0 {
+                res = 1
+            }
+        }
+        return v_int(res as i64)
+    }
+    # arithmetic
+    if l.t == TYPE_NULL or r.t == TYPE_NULL {
+        return v_null()
+    }
+    let ln: Value = to_number(l)
+    let rn: Value = to_number(r)
+    if ln.t == TYPE_NULL or rn.t == TYPE_NULL {
+        return v_null()
+    }
+    if ln.t == TYPE_INTEGER and rn.t == TYPE_INTEGER {
+        if op == OP_ADD {
+            return v_int(ln.i + rn.i)
+        }
+        if op == OP_SUB {
+            return v_int(ln.i - rn.i)
+        }
+        if op == OP_MUL {
+            return v_int(ln.i * rn.i)
+        }
+        if op == OP_DIV {
+            if rn.i == 0 {
+                return v_null()
+            }
+            return v_int(ln.i / rn.i)
+        }
+    }
+    let lf: f64 = num_val(ln)
+    let rf: f64 = num_val(rn)
+    if op == OP_ADD {
+        return v_real(lf + rf)
+    }
+    if op == OP_SUB {
+        return v_real(lf - rf)
+    }
+    if op == OP_MUL {
+        return v_real(lf * rf)
+    }
+    if op == OP_DIV {
+        if rf == 0.0 {
+            return v_null()
+        }
+        return v_real(lf / rf)
+    }
+    return v_null()
+}
+
+# ============================================================================
+# VM execution
+# ============================================================================
+
+function acc_reset(a: ptr<AggAcc>) {
+    a[0].count = 0
+    a[0].isum = 0
+    a[0].fsum = 0.0
+    a[0].all_int = 1
+    a[0].seen = 0
+    a[0].best = v_null()
+}
+
+@inline
+function acc_step(fnc: i32, a: ptr<AggAcc>, v: Value, star: i32) {
+    if fnc == FN_COUNT {
+        if star == 1 or v.t != TYPE_NULL {
+            a[0].count = a[0].count + 1
+        }
+        return
+    }
+    if fnc == FN_MIN or fnc == FN_MAX {
+        if v.t == TYPE_NULL {
+            return
+        }
+        if a[0].seen == 0 {
+            a[0].best = v
+            a[0].seen = 1
+            return
+        }
+        let cmp: i32 = v_compare(v, a[0].best)
+        if fnc == FN_MIN {
+            if cmp < 0 {
+                a[0].best = v
+            }
+        } else {
+            if cmp > 0 {
+                a[0].best = v
+            }
+        }
+        return
+    }
+    # SUM / AVG: coerce text like SQLite's sumStep (numeric text contributes
+    # as a number, non-numeric text as REAL 0.0 which flips the sum to real).
+    # On the int->real transition the running integer total is carried into
+    # the real total, exactly like sqlite3's sumStep (SUM(1, 2.5) = 3.5).
+    if v.t == TYPE_NULL {
+        return
+    }
+    let n: Value = to_sum_number(v)
+    if n.t == TYPE_REAL {
+        if a[0].all_int == 1 {
+            a[0].fsum = a[0].fsum + (a[0].isum as f64)
+            a[0].isum = 0
+        }
+        a[0].all_int = 0
+        a[0].fsum = a[0].fsum + n.r
+    } elif n.t == TYPE_INTEGER {
+        if a[0].all_int == 1 {
+            a[0].isum = a[0].isum + n.i
+        } else {
+            a[0].fsum = a[0].fsum + (n.i as f64)
+        }
+    }
+    a[0].count = a[0].count + 1
+}
+
+@inline
+function acc_final(fnc: i32, a: ptr<AggAcc>) -> Value {
+    if fnc == FN_COUNT {
+        return v_int(a[0].count)
+    }
+    if fnc == FN_MIN or fnc == FN_MAX {
+        return a[0].best
+    }
+    if a[0].count == 0 {
+        return v_null()
+    }
+    if fnc == FN_SUM {
+        if a[0].all_int == 1 {
+            return v_int(a[0].isum)
+        }
+        return v_real(a[0].fsum)
+    }
+    # AVG
+    if a[0].all_int == 1 {
+        return v_real(a[0].isum as f64 / a[0].count as f64)
+    }
+    return v_real(a[0].fsum / (a[0].count as f64))
+}
+
+# find or create the group whose key values match the top nkeys stack values.
+# Records the current scan row as a member of the group (sel + gidx) and, for
+# a new group, stores its keys and representative row.
+@inline
+function group_match(vm: ptr<Vm>, nkeys: i32) {
+    let mut keys: array<Value, 8> = []
+    let mut i: i32 = nkeys - 1
+    while i >= 0 {
+        keys[i] = stk_pop(vm)
+        i = i - 1
+    }
+    let mut g: i32 = 0
+    while g < vm[0].ngroups {
+        let mut same: i32 = 1
+        let mut k: i32 = 0
+        while k < nkeys {
+            if v_compare(keys[k], vm[0].gkeys[g].cells[k]) != 0 {
+                same = 0
+                break
+            }
+            k = k + 1
+        }
+        if same == 1 {
+            vm[0].cur_group = g
+            vm[0].gidx[vm[0].nsel] = g
+            vm[0].gcount[g] = vm[0].gcount[g] + 1
+            vm[0].sel[vm[0].nsel] = vm[0].cur
+            vm[0].nsel = vm[0].nsel + 1
+            return
+        }
+        g = g + 1
+    }
+    # create a new group
+    let ng: i32 = vm[0].ngroups
+    if ng < 200 {
+        let mut k2: i32 = 0
+        while k2 < nkeys {
+            vm[0].gkeys[ng].cells[k2] = keys[k2]
+            k2 = k2 + 1
+        }
+        vm[0].grep[ng] = vm[0].cur
+        vm[0].gcount[ng] = 1
+        vm[0].gidx[vm[0].nsel] = ng
+        vm[0].sel[vm[0].nsel] = vm[0].cur
+        vm[0].nsel = vm[0].nsel + 1
+        vm[0].ngroups = ng + 1
+        vm[0].cur_group = ng
+    }
+}
+
+# compact the per-row group ids into group-major member lists (prefix sums),
+# the same two-pass layout the tree-walking evaluator uses
+function group_first(vm: ptr<Vm>) {
+    let mut offset: i32 = 0
+    let mut g: i32 = 0
+    while g < vm[0].ngroups {
+        vm[0].gstart[g] = offset
+        offset = offset + vm[0].gcount[g]
+        g = g + 1
+    }
+    g = 0
+    while g < vm[0].ngroups {
+        vm[0].gfill[g] = vm[0].gstart[g]
+        g = g + 1
+    }
+    let mut s: i32 = 0
+    while s < vm[0].nsel {
+        let g2: i32 = vm[0].gidx[s]
+        vm[0].gmembers[vm[0].gfill[g2]] = vm[0].sel[s]
+        vm[0].gfill[g2] = vm[0].gfill[g2] + 1
+        s = s + 1
+    }
+}
+
+# ORDER BY key comparison across multiple keys (same rules as the tree sort).
+# Both sides go through the permutation, so only the sortord array is swapped.
+@inline
+function key_cmp(vm: ptr<Vm>, a: i32, b: i32, descs: ptr<i32>, nkeys: i32) -> i32 {
+    let ra: i32 = vm[0].sortord[a]
+    let rb: i32 = vm[0].sortord[b]
+    let mut t: i32 = 0
+    while t < nkeys {
+        let cmp: i32 = v_compare(vm[0].sortkeys[ra * 8 + t], vm[0].sortkeys[rb * 8 + t])
+        if descs[t] == 1 {
+            cmp = 0 - cmp
+        }
+        if cmp != 0 {
+            return cmp
+        }
+        t = t + 1
+    }
+    return 0
+}
+
+# bubble-sort the ORDER BY permutation by the precomputed sort keys
+function vm_sort(vm: ptr<Vm>, descs: ptr<i32>, nkeys: i32) {
+    let mut i: i32 = 0
+    while i < vm[0].nout {
+        vm[0].sortord[i] = i
+        i = i + 1
+    }
+    let mut a: i32 = 0
+    while a < vm[0].nout {
+        let mut b: i32 = 0
+        while b < vm[0].nout - a - 1 {
+            if key_cmp(vm, b + 1, b, descs, nkeys) < 0 {
+                let t: i32 = vm[0].sortord[b]
+                vm[0].sortord[b] = vm[0].sortord[b + 1]
+                vm[0].sortord[b + 1] = t
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+}
+
+# execute a compiled program against prepared VM state; fills res[0..nres)
+# with result rows. Only scalar fields are reset, so a program + VM can be
+# executed repeatedly (sqlite3_prepare + sqlite3_step semantics).
+export function vdbe_run(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+    nres[0] = 0
+    vm[0].pc = 0
+    vm[0].sp = 0
+    vm[0].cur = 0 - 1
+    vm[0].cur_group = 0
+    vm[0].ngroups = 0
+    vm[0].nsel = 0
+    vm[0].nout = 0
+    vm[0].mrow = 0
+    vm[0].mbase = 0
+    vm[0].mcnt = 0
+    vm[0].mcur = 0
+    if ti >= 0 {
+        vm[0].row_count = db[0].tables[ti].row_count
+    } else {
+        vm[0].row_count = 1   # no FROM: execute the body once
+    }
+    let mut guard: i32 = 0
+    while guard < 100000000 {
+        guard = guard + 1
+        if vm[0].pc < 0 or vm[0].pc >= prog[0].n_instr {
+            break
+        }
+        let ins: Instr = prog[0].instrs[vm[0].pc]
+        let op: i32 = ins.op
+        # arithmetic/comparison/logic share the AST opcode values (1..12);
+        # checked first since expression-heavy queries issue them most
+        if op >= OP_ADD and op <= OP_OR {
+            let r: Value = stk_pop(vm)
+            let l: Value = stk_pop(vm)
+            stk_push(vm, vm_binary(op, l, r))
+            vm[0].pc = vm[0].pc + 1
+            continue
+        }
+        # dispatch ordered by execution frequency: scan/loop opcodes first so
+        # hot instructions pay as few failed checks as possible
+        if op == OP_NEXT_ROW {
+            vm[0].cur = vm[0].cur + 1
+            if vm[0].cur >= vm[0].row_count {
+                vm[0].pc = ins.p1
+            } else {
+                vm[0].pc = vm[0].pc + 1
+            }
+        } elif op == OP_COLUMN {
+            stk_push(vm, db[0].tables[ti].rows[vm[0].cur].cells[ins.p1])
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_JUMP {
+            vm[0].pc = ins.p1
+        } elif op == OP_LITERAL {
+            stk_push(vm, prog[0].lits[ins.p1])
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_RESULT_ROW {
+            if vm[0].nout < 200 {
+                if prog[0].has_order == 1 and prog[0].nkeys > 0 {
+                    # ordered: buffer rows + keys, the sort permutes them and
+                    # a single gather fills the caller's buffer at the end
+                    let mut rr: i32 = ins.p1 - 1
+                    while rr >= 0 {
+                        vm[0].rows[vm[0].nout].cells[rr] = stk_pop(vm)
+                        rr = rr - 1
+                    }
+                    let mut kk: i32 = ins.p2 - 1
+                    while kk >= 0 {
+                        vm[0].sortkeys[vm[0].nout * 8 + kk] = stk_pop(vm)
+                        kk = kk - 1
+                    }
+                } else {
+                    # unordered: write straight into the caller's buffer
+                    let mut rr: i32 = ins.p1 - 1
+                    while rr >= 0 {
+                        res[vm[0].nout].cells[rr] = stk_pop(vm)
+                        rr = rr - 1
+                    }
+                }
+                vm[0].nout = vm[0].nout + 1
+            }
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_IF_NOT {
+            let v: Value = stk_pop(vm)
+            if v_truth(v) == 0 {
+                vm[0].pc = ins.p1
+            } else {
+                vm[0].pc = vm[0].pc + 1
+            }
+        } elif op == OP_IF {
+            let v: Value = stk_pop(vm)
+            if v_truth(v) == 1 {
+                vm[0].pc = ins.p1
+            } else {
+                vm[0].pc = vm[0].pc + 1
+            }
+        } elif op == OP_AGG_STEP {
+            let mut arg: Value = v_null()
+            if ins.p3 == 0 {
+                arg = stk_pop(vm)
+            }
+            acc_step(ins.p1, &vm[0].acc[ins.p2], arg, ins.p3)
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_AGG_FINAL {
+            let v: Value = acc_final(ins.p1, &vm[0].acc[ins.p2])
+            stk_push(vm, v)
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_MEMBER_NEXT {
+            vm[0].mcur = vm[0].mcur + 1
+            if vm[0].mcur >= vm[0].mcnt {
+                vm[0].pc = ins.p3
+            } else {
+                vm[0].mrow = vm[0].gmembers[vm[0].mbase + vm[0].mcur]
+                vm[0].pc = ins.p1   # back to the loop body
+            }
+        } elif op == OP_MEMBER_FIRST {
+            let g: i32 = vm[0].cur_group
+            vm[0].mbase = vm[0].gstart[g]
+            vm[0].mcnt = vm[0].gcount[g]
+            vm[0].mcur = 0
+            let mut as2: i32 = 0
+            while as2 < 8 {
+                acc_reset(&vm[0].acc[as2])
+                as2 = as2 + 1
+            }
+            if vm[0].mcnt == 0 {
+                vm[0].pc = ins.p3
+            } else {
+                vm[0].mrow = vm[0].gmembers[vm[0].mbase]
+                vm[0].pc = vm[0].pc + 1
+            }
+        } elif op == OP_MEMBER_COLUMN {
+            stk_push(vm, db[0].tables[ti].rows[vm[0].mrow].cells[ins.p1])
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_GROUP_COLUMN {
+            let rep: i32 = vm[0].grep[vm[0].cur_group]
+            stk_push(vm, db[0].tables[ti].rows[rep].cells[ins.p1])
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_GROUP_MATCH {
+            group_match(vm, ins.p1)
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_GROUP_NEXT {
+            vm[0].cur_group = vm[0].cur_group + 1
+            if vm[0].cur_group >= vm[0].ngroups {
+                vm[0].pc = ins.p1
+            } else {
+                vm[0].pc = vm[0].pc + 1
+            }
+        } elif op == OP_ACC_RESET {
+            let mut as3: i32 = 0
+            while as3 < 8 {
+                acc_reset(&vm[0].acc[as3])
+                as3 = as3 + 1
+            }
+            vm[0].cur_group = 0
+            vm[0].grep[0] = 0
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_GROUP_FIRST {
+            # grouped: start at -1 so the loop's leading OP_GROUP_NEXT lands on
+            # group 0 (not skipping it). Non-grouped aggregates use the single
+            # implicit group directly.
+            group_first(vm)
+            if prog[0].is_grouped == 1 {
+                vm[0].cur_group = 0 - 1
+            } else {
+                vm[0].cur_group = 0
+                if vm[0].ngroups == 0 {
+                    vm[0].ngroups = 1   # implicit single group (may be empty)
+                    vm[0].grep[0] = 0
+                    vm[0].gstart[0] = 0
+                    vm[0].gcount[0] = 0
+                }
+            }
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_NEG {
+            let v: Value = stk_pop(vm)
+            let n: Value = to_number(v)
+            if n.t == TYPE_NULL {
+                stk_push(vm, v_null())
+            } elif n.t == TYPE_INTEGER {
+                stk_push(vm, v_int(0 - n.i))
+            } elif n.t == TYPE_REAL {
+                stk_push(vm, v_real(0.0 - n.r))
+            } else {
+                stk_push(vm, v_null())
+            }
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_HALT {
+            break
+        } else {
+            vm[0].pc = vm[0].pc + 1
+        }
+    }
+    # post-processing: ORDER BY sorts the permutation, then the limited,
+    # ordered prefix is gathered into the caller's buffer. Unordered queries
+    # wrote their rows straight into res, so nothing more to do.
+    let mut outn: i32 = vm[0].nout
+    if prog[0].has_limit == 1 and prog[0].limit < outn as i64 {
+        outn = prog[0].limit as i32
+    }
+    if prog[0].has_order == 1 and prog[0].nkeys > 0 {
+        vm_sort(vm, prog[0].order_descs, prog[0].nkeys)
+        let mut o: i32 = 0
+        while o < outn and o < res_cap {
+            res[o] = vm[0].rows[vm[0].sortord[o]]
+            o = o + 1
+        }
+    }
+    nres[0] = outn
+    return 0
+}
+
+# entry point: resolve columns, compile, execute (mirrors exec_select_tree's
+# contract: takes the same args, resolves the select's own trees internally)
+export function exec_select_vdbe(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+    nres[0] = 0
+    let mut ti: i32 = 0 - 1
+    if resolve_select(db, p, sel, &ti) != 0 {
+        return 1
+    }
+    let mut prog: Program = Program {
+        instrs: [], n_instr: 0, lits: [], n_lits: 0,
+        ncols: 0, nkeys: 0, has_order: 0, order_descs: [],
+        has_limit: 0, limit: 0, nagg: 0, aggfnc: [], aggarg: [], aggstar: [],
+        is_grouped: 0
+    }
+    if compile_select(p, db, sel, ti, &prog) != 0 {
+        return 1
+    }
+    let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0 }
+    return vdbe_run(db, ti, &prog, &vm, res, res_cap, nres)
+}

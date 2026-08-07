@@ -1,0 +1,667 @@
+# value.flow — SQLite storage classes, type affinity, and value comparison
+# Mirrors the storage-class + affinity model from SQLite's vdbemem.c.
+
+extern {
+    function printf(fmt: string, val: i64) -> i32
+    function snprintf(buf: ptr<u8>, size: i64, fmt: string, val: f64) -> i32
+    function memcmp(a: ptr<u8>, b: ptr<u8>, n: i64) -> i32
+    function strcmp(a: string, b: string) -> i32
+}
+
+# ---- Storage classes (SQLite ordering: NULL < INTEGER/REAL < TEXT < BLOB) ----
+export const TYPE_NULL: i32 = 0
+export const TYPE_INTEGER: i32 = 1
+export const TYPE_REAL: i32 = 2
+export const TYPE_TEXT: i32 = 3
+export const TYPE_BLOB: i32 = 4
+
+# ---- Column affinities ----
+export const AFF_NONE: i32 = 0
+export const AFF_INTEGER: i32 = 1
+export const AFF_REAL: i32 = 2
+export const AFF_TEXT: i32 = 3
+export const AFF_NUMERIC: i32 = 4
+
+# One Value holds any SQLite storage class. Text is stored as a NUL-terminated
+# byte buffer so values are self-contained (no dangling string pointers).
+export struct Value {
+    t: i32,
+    i: i64,
+    r: f64,
+    tlen: i32,
+    txt: array<u8, 64>
+}
+
+# ============================================================================
+# Value constructors
+# ============================================================================
+
+export function v_null() -> Value {
+    return Value { t: TYPE_NULL, i: 0, r: 0.0, tlen: 0, txt: [] }
+}
+
+export function v_int(x: i64) -> Value {
+    return Value { t: TYPE_INTEGER, i: x, r: 0.0, tlen: 0, txt: [] }
+}
+
+export function v_real(x: f64) -> Value {
+    return Value { t: TYPE_REAL, i: 0, r: x, tlen: 0, txt: [] }
+}
+
+# text value from a byte span src[start .. start+len)
+export function v_text(src: ptr<u8>, start: i32, len: i32) -> Value {
+    let mut v: Value = Value { t: TYPE_TEXT, i: 0, r: 0.0, tlen: 0, txt: [] }
+    let mut cap: i32 = 63
+    if len < cap {
+        cap = len
+    }
+    let mut j: i32 = 0
+    while j < cap {
+        v.txt[j] = src[start + j]
+        j = j + 1
+    }
+    v.txt[cap] = 0
+    v.tlen = cap
+    return v
+}
+
+# ============================================================================
+# Byte-buffer helpers (names are stored as fixed buffers, not strings)
+# ============================================================================
+
+# copy a NUL-terminated string into a fixed buffer; returns copied length
+# NOTE: writes dst[cap] = 0, so dst must be at least cap + 1 bytes
+# (callers pass cap = buffer_size - 1).
+export function buf_set_str(dst: ptr<u8>, cap: i32, s: string) -> i32 {
+    let p: ptr<u8> = s
+    let mut i: i32 = 0
+    while i < cap {
+        let c: i32 = p[i] as i32
+        if c == 0 {
+            break
+        }
+        dst[i] = p[i]
+        i = i + 1
+    }
+    dst[i] = 0
+    return i
+}
+
+# copy len bytes from src into dst, NUL-terminating; returns copied length
+# NOTE: writes dst[n] = 0 where n <= cap, so dst must be at least cap + 1 bytes.
+export function buf_copy(dst: ptr<u8>, cap: i32, src: ptr<u8>, len: i32) -> i32 {
+    let mut n: i32 = cap
+    if len < n {
+        n = len
+    }
+    let mut i: i32 = 0
+    while i < n {
+        dst[i] = src[i]
+        i = i + 1
+    }
+    dst[i] = 0
+    return n
+}
+
+# case-insensitive comparison of two NUL-terminated buffers (1 if equal)
+export function buf_eq_ci(a: ptr<u8>, b: ptr<u8>) -> i32 {
+    let mut i: i32 = 0
+    while true {
+        let ca: i32 = a[i] as i32
+        let cb: i32 = b[i] as i32
+        let mut la: i32 = ca
+        let mut lb: i32 = cb
+        if la >= 65 and la <= 90 {
+            la = la + 32
+        }
+        if lb >= 65 and lb <= 90 {
+            lb = lb + 32
+        }
+        if la != lb {
+            return 0
+        }
+        if la == 0 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+export function str_eq(a: string, b: string) -> i32 {
+    if strcmp(a, b) == 0 {
+        return 1
+    }
+    return 0
+}
+
+# NUL-terminated buffer length
+export function buf_len(p: ptr<u8>) -> i32 {
+    let mut i: i32 = 0
+    while true {
+        let c: i32 = p[i] as i32
+        if c == 0 {
+            return i
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+# ============================================================================
+# Number parsing from byte spans
+# ============================================================================
+
+export function span_is_int(src: ptr<u8>, start: i32, len: i32) -> i32 {
+    if len == 0 {
+        return 0
+    }
+    let mut i: i32 = start
+    let mut c: i32 = src[i] as i32
+    if c == 45 or c == 43 {
+        i = i + 1
+    }
+    let mut seen: i32 = 0
+    while i < start + len {
+        let c2: i32 = src[i] as i32
+        if c2 >= 48 and c2 <= 57 {
+            seen = 1
+        } else {
+            return 0
+        }
+        i = i + 1
+    }
+    return seen
+}
+
+export function parse_i64_span(src: ptr<u8>, start: i32, len: i32) -> i64 {
+    let mut i: i32 = start
+    let mut neg: i64 = 0
+    if len > 0 and src[start] == 45 {
+        neg = 1
+        i = i + 1
+    }
+    let mut acc: i64 = 0
+    while i < start + len {
+        let c: i32 = src[i] as i32
+        if c >= 48 and c <= 57 {
+            acc = acc * 10 + (c - 48) as i64
+        }
+        i = i + 1
+    }
+    if neg == 1 {
+        return 0 - acc
+    }
+    return acc
+}
+
+export function parse_f64_span(src: ptr<u8>, start: i32, len: i32) -> f64 {
+    let mut i: i32 = start
+    let mut sign: f64 = 1.0
+    if src[start] == 45 {
+        sign = -1.0
+        i = i + 1
+    }
+    let mut int_part: f64 = 0.0
+    let mut frac_part: f64 = 0.0
+    let mut scale: f64 = 0.1
+    let mut seen_dot: i32 = 0
+    let mut in_exp: i32 = 0
+    let mut exp_neg: i32 = 0
+    let mut exp_val: f64 = 0.0
+    while i < start + len {
+        let c: i32 = src[i] as i32
+        if c >= 48 and c <= 57 {
+            let d: f64 = (c - 48) as f64
+            if in_exp == 1 {
+                exp_val = exp_val * 10.0 + d
+            } elif seen_dot == 1 {
+                frac_part = frac_part + d * scale
+                scale = scale * 0.1
+            } else {
+                int_part = int_part * 10.0 + d
+            }
+        } elif c == 46 {
+            seen_dot = 1
+        } elif c == 101 or c == 69 {
+            in_exp = 1
+        } elif c == 45 {
+            exp_neg = 1
+        }
+        i = i + 1
+    }
+    let mut base: f64 = (int_part + frac_part) * sign
+    if in_exp == 1 {
+        let expi: i32 = exp_val as i32
+        let mut pow: f64 = 1.0
+        let mut e: i32 = 0
+        while e < expi {
+            pow = pow * 10.0
+            e = e + 1
+        }
+        if exp_neg == 1 {
+            pow = 1.0 / pow
+        }
+        base = base * pow
+    }
+    return base
+}
+
+# ============================================================================
+# Column type affinity (SQLite: INTEGER, TEXT, REAL, NUMERIC, BLOB/NONE)
+# ============================================================================
+
+function span_eq_ci(src: ptr<u8>, len: i32, kw: string) -> i32 {
+    let kp: ptr<u8> = kw
+    let mut i: i32 = 0
+    while i < len {
+        let c: i32 = src[i] as i32
+        let k: i32 = kp[i] as i32
+        let mut lc: i32 = c
+        let mut lk: i32 = k
+        if lc >= 65 and lc <= 90 {
+            lc = lc + 32
+        }
+        if lk >= 65 and lk <= 90 {
+            lk = lk + 32
+        }
+        if lc != lk {
+            return 0
+        }
+        i = i + 1
+    }
+    if kp[i] != 0 {
+        return 0
+    }
+    return 1
+}
+
+export function col_affinity(type_name: ptr<u8>, len: i32) -> i32 {
+    if span_eq_ci(type_name, len, "INT") {
+        return AFF_INTEGER
+    }
+    if span_eq_ci(type_name, len, "INTEGER") {
+        return AFF_INTEGER
+    }
+    if span_eq_ci(type_name, len, "TINYINT") {
+        return AFF_INTEGER
+    }
+    if span_eq_ci(type_name, len, "SMALLINT") {
+        return AFF_INTEGER
+    }
+    if span_eq_ci(type_name, len, "MEDIUMINT") {
+        return AFF_INTEGER
+    }
+    if span_eq_ci(type_name, len, "BIGINT") {
+        return AFF_INTEGER
+    }
+    if span_eq_ci(type_name, len, "INT2") {
+        return AFF_INTEGER
+    }
+    if span_eq_ci(type_name, len, "INT8") {
+        return AFF_INTEGER
+    }
+    if span_eq_ci(type_name, len, "TEXT") {
+        return AFF_TEXT
+    }
+    if span_eq_ci(type_name, len, "CLOB") {
+        return AFF_TEXT
+    }
+    if span_eq_ci(type_name, len, "CHAR") {
+        return AFF_TEXT
+    }
+    if span_eq_ci(type_name, len, "VARCHAR") {
+        return AFF_TEXT
+    }
+    if span_eq_ci(type_name, len, "NCHAR") {
+        return AFF_TEXT
+    }
+    if span_eq_ci(type_name, len, "NVARCHAR") {
+        return AFF_TEXT
+    }
+    if span_eq_ci(type_name, len, "CHARACTER") {
+        return AFF_TEXT
+    }
+    if span_eq_ci(type_name, len, "REAL") {
+        return AFF_REAL
+    }
+    if span_eq_ci(type_name, len, "FLOAT") {
+        return AFF_REAL
+    }
+    if span_eq_ci(type_name, len, "DOUBLE") {
+        return AFF_REAL
+    }
+    if span_eq_ci(type_name, len, "BLOB") {
+        return AFF_NONE
+    }
+    return AFF_NUMERIC
+}
+
+# Apply column affinity to a value being stored (SQLite datatype3 rules)
+# convert a double to int64 when the conversion is lossless and in range
+# (SQLite: REAL 42.0 -> INTEGER 42, but 42.9 stays REAL)
+function real_to_int_lossless(r: f64) -> Value {
+    if r >= -9.2233720368547758e18 and r <= 9.2233720368547758e18 {
+        let iv: i64 = r as i64
+        if (iv as f64) == r {
+            return v_int(iv)
+        }
+    }
+    return v_real(r)
+}
+
+export function apply_affinity(v: Value, aff: i32) -> Value {
+    if v.t == TYPE_TEXT {
+        let p: ptr<u8> = v.txt
+        if aff == AFF_INTEGER or aff == AFF_NUMERIC {
+            # INTEGER and NUMERIC affinity are identical on columns (SQLite
+            # docs): try an integer parse, then a real parse (lossless ints
+            # from text like '42.0' or '3.0e2' land as INTEGER)
+            if span_is_int(p, 0, v.tlen) == 1 {
+                return v_int(parse_i64_span(p, 0, v.tlen))
+            }
+            if span_is_num_text(p, 0, v.tlen) == 1 {
+                return real_to_int_lossless(parse_f64_span(p, 0, v.tlen))
+            }
+            return v
+        }
+        if aff == AFF_REAL {
+            if span_is_num_text(p, 0, v.tlen) == 1 {
+                return v_real(parse_f64_span(p, 0, v.tlen))
+            }
+            return v
+        }
+        return v
+    }
+    if v.t == TYPE_REAL {
+        if aff == AFF_INTEGER or aff == AFF_NUMERIC {
+            return real_to_int_lossless(v.r)
+        }
+        return v
+    }
+    if v.t == TYPE_INTEGER {
+        if aff == AFF_REAL {
+            return v_real(v.i as f64)
+        }
+        return v
+    }
+    return v
+}
+
+# like span_is_int but also accepts a fraction/exponent (used by NUMERIC affinity)
+export function span_is_num_text(src: ptr<u8>, start: i32, len: i32) -> i32 {
+    if len == 0 {
+        return 0
+    }
+    let mut i: i32 = start
+    let mut c: i32 = src[i] as i32
+    if c == 45 or c == 43 {
+        i = i + 1
+    }
+    let mut seen_digit: i32 = 0
+    let mut seen_dot: i32 = 0
+    while i < start + len {
+        let c2: i32 = src[i] as i32
+        if c2 >= 48 and c2 <= 57 {
+            seen_digit = 1
+        } elif c2 == 46 {
+            if seen_dot == 1 {
+                return 0
+            }
+            seen_dot = 1
+        } elif c2 == 101 or c2 == 69 {
+            # exponent must be followed by [+-]?digits
+            i = i + 1
+            let c3: i32 = src[i] as i32
+            if c3 == 45 or c3 == 43 {
+                i = i + 1
+            }
+            let mut saw_exp_digit: i32 = 0
+            while i < start + len {
+                let c4: i32 = src[i] as i32
+                if c4 >= 48 and c4 <= 57 {
+                    saw_exp_digit = 1
+                } else {
+                    return 0
+                }
+                i = i + 1
+            }
+            if saw_exp_digit == 0 {
+                return 0
+            }
+            return seen_digit
+        } else {
+            return 0
+        }
+        i = i + 1
+    }
+    return seen_digit
+}
+
+# ============================================================================
+# Comparison (SQLite sorting rules: NULLs first, numeric before text)
+# ============================================================================
+
+function numeric_rank(t: i32) -> i32 {
+    if t == TYPE_INTEGER or t == TYPE_REAL {
+        return 1
+    }
+    return 0
+}
+
+function class_rank(t: i32) -> i32 {
+    if t == TYPE_INTEGER or t == TYPE_REAL {
+        return 1
+    }
+    if t == TYPE_TEXT {
+        return 2
+    }
+    if t == TYPE_BLOB {
+        return 3
+    }
+    return 0
+}
+
+function num_to_real(v: Value) -> f64 {
+    if v.t == TYPE_REAL {
+        return v.r
+    }
+    return v.i as f64
+}
+
+function cmp_span(a: ptr<u8>, alen: i32, b: ptr<u8>, blen: i32) -> i32 {
+    let mut n: i32 = alen
+    if blen < n {
+        n = blen
+    }
+    let r: i32 = memcmp(a, b, n as i64)
+    if r < 0 {
+        return 0 - 1
+    }
+    if r > 0 {
+        return 1
+    }
+    if alen < blen {
+        return 0 - 1
+    }
+    if alen > blen {
+        return 1
+    }
+    return 0
+}
+
+# -1 / 0 / 1
+export function v_compare(a: Value, b: Value) -> i32 {
+    let at: i32 = a.t
+    let bt: i32 = b.t
+    if at == TYPE_NULL and bt == TYPE_NULL {
+        return 0
+    }
+    if at == TYPE_NULL {
+        return 0 - 1
+    }
+    if bt == TYPE_NULL {
+        return 1
+    }
+    if numeric_rank(at) == 1 and numeric_rank(bt) == 1 {
+        if at == TYPE_INTEGER and bt == TYPE_INTEGER {
+            if a.i < b.i {
+                return 0 - 1
+            }
+            if a.i > b.i {
+                return 1
+            }
+            return 0
+        }
+        let ar: f64 = num_to_real(a)
+        let br: f64 = num_to_real(b)
+        if ar < br {
+            return 0 - 1
+        }
+        if ar > br {
+            return 1
+        }
+        return 0
+    }
+    if at == TYPE_TEXT and bt == TYPE_TEXT {
+        return cmp_span(a.txt, a.tlen, b.txt, b.tlen)
+    }
+    let oa: i32 = class_rank(at)
+    let ob: i32 = class_rank(bt)
+    if oa < ob {
+        return 0 - 1
+    }
+    if oa > ob {
+        return 1
+    }
+    return 0
+}
+
+# SQLite truthiness for WHERE: a value is true iff it coerces to a nonzero
+# number. Text is parsed as a number first ('' and 'abc' are false, '2' true),
+# exactly like sqlite3VdbeBooleanValue.
+export function v_truth(v: Value) -> i32 {
+    if v.t == TYPE_NULL {
+        return 0
+    }
+    if v.t == TYPE_INTEGER {
+        if v.i == 0 {
+            return 0
+        }
+        return 1
+    }
+    if v.t == TYPE_REAL {
+        if v.r == 0.0 {
+            return 0
+        }
+        return 1
+    }
+    if v.t == TYPE_TEXT {
+        let p: ptr<u8> = v.txt
+        if span_is_int(p, 0, v.tlen) == 1 {
+            if parse_i64_span(p, 0, v.tlen) == 0 {
+                return 0
+            }
+            return 1
+        }
+        if span_is_num_text(p, 0, v.tlen) == 1 {
+            if parse_f64_span(p, 0, v.tlen) == 0.0 {
+                return 0
+            }
+            return 1
+        }
+        return 0
+    }
+    return 1
+}
+
+# ============================================================================
+# Formatting
+# ============================================================================
+
+# manual decimal conversion (avoids extern i64 formatting clashes)
+export function fmt_i64(dst: ptr<u8>, cap: i32, x: i64) -> i32 {
+    let mut buf: array<u8, 24> = []
+    let mut i: i32 = 0
+    let mut neg: i64 = 0
+    let mut v: i64 = x
+    if v < 0 {
+        neg = 1
+        v = 0 - v
+    }
+    if v == 0 {
+        buf[0] = 48
+        i = 1
+    }
+    while v > 0 and i < 22 {
+        let d: i64 = v % 10
+        buf[i] = (48 + d) as u8
+        v = v / 10
+        i = i + 1
+    }
+    let mut j: i32 = 0
+    if neg == 1 and j < cap - 1 {
+        dst[j] = 45
+        j = j + 1
+    }
+    let mut k: i32 = i - 1
+    while k >= 0 and j < cap - 1 {
+        dst[j] = buf[k]
+        j = j + 1
+        k = k - 1
+    }
+    dst[j] = 0
+    return j
+}
+
+# format a double exactly like the sqlite3 CLI: %.15g, then append ".0" when
+# the result has no '.', 'e' or 'E' (so 42.0 displays "42.0", 0.3333... keeps
+# 15 significant digits)
+export function fmt_f64(dst: ptr<u8>, cap: i32, x: f64) -> i32 {
+    snprintf(dst, cap as i64, "%.15g", x)
+    let n: i32 = buf_len(dst)
+    let mut has_dot: i32 = 0
+    let mut i: i32 = 0
+    while i < n {
+        let c: i32 = dst[i] as i32
+        if c == 46 or c == 101 or c == 69 {   # '.' 'e' 'E'
+            has_dot = 1
+            break
+        }
+        i = i + 1
+    }
+    if has_dot == 0 and n + 2 < cap {
+        dst[n] = 46       # '.'
+        dst[n + 1] = 48   # '0'
+        dst[n + 2] = 0
+        return n + 2
+    }
+    return n
+}
+
+# write the display form of a value into a buffer; returns length
+export function v_format(v: Value, dst: ptr<u8>, cap: i32) -> i32 {
+    if v.t == TYPE_NULL {
+        dst[0] = 0
+        return 0
+    }
+    if v.t == TYPE_INTEGER {
+        return fmt_i64(dst, cap, v.i)
+    }
+    if v.t == TYPE_REAL {
+        return fmt_f64(dst, cap, v.r)
+    }
+    if v.t == TYPE_TEXT {
+        return buf_copy(dst, cap, v.txt, v.tlen)
+    }
+    dst[0] = 0
+    return 0
+}
+
+# print a value to stdout (SQLite ".mode line"-ish, NULL renders empty)
+export function v_print(v: Value) {
+    let mut buf: array<u8, 96> = []
+    v_format(v, buf, 96)
+    let s: string = buf
+    printf("%s", s)
+}

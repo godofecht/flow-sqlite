@@ -1,0 +1,140 @@
+# ast.flow — SQL statement and expression AST
+# Expressions live in a flat arena (array of Expr nodes indexed by i32) to
+# avoid recursive types — the same trick SQLite uses with its VDBE programs.
+
+import sqlite.value { Value, v_null }
+
+# ---- Statement kinds ----
+export const ST_CREATE: i32 = 1
+export const ST_INSERT: i32 = 2
+export const ST_SELECT: i32 = 3
+export const ST_DROP: i32 = 4
+export const ST_UPDATE: i32 = 5
+export const ST_DELETE: i32 = 6
+
+# ---- Expression node kinds ----
+export const EX_LITERAL: i32 = 0
+export const EX_COLUMN: i32 = 1
+export const EX_BINARY: i32 = 2
+export const EX_UNARY: i32 = 3
+export const EX_FUNC: i32 = 4
+export const EX_STAR: i32 = 5
+
+# ---- Binary operator codes ----
+export const OP_ADD: i32 = 1
+export const OP_SUB: i32 = 2
+export const OP_MUL: i32 = 3
+export const OP_DIV: i32 = 4
+export const OP_EQ: i32 = 5
+export const OP_NE: i32 = 6
+export const OP_LT: i32 = 7
+export const OP_LE: i32 = 8
+export const OP_GT: i32 = 9
+export const OP_GE: i32 = 10
+export const OP_AND: i32 = 11
+export const OP_OR: i32 = 12
+
+# ---- Aggregate functions ----
+export const FN_COUNT: i32 = 1
+export const FN_SUM: i32 = 2
+export const FN_AVG: i32 = 3
+export const FN_MIN: i32 = 4
+export const FN_MAX: i32 = 5
+
+# ---- Fixed limits (in-memory engine) ----
+export const MAX_COLS: i32 = 8
+export const MAX_EXPRS: i32 = 400
+
+export struct NameBuf {
+    b: array<u8, 33>
+}
+
+export struct Expr {
+    kind: i32,
+    op: i32,
+    fnc: i32,
+    col: i32,
+    colname: NameBuf,
+    lit: Value,
+    left: i32,
+    right: i32
+}
+
+export struct ColDef {
+    name: NameBuf,
+    aff: i32,
+    pk: i32,
+    notnull: i32
+}
+
+export struct SelCol {
+    is_star: i32,
+    is_agg: i32,
+    expr: i32,
+    out: NameBuf
+}
+
+export struct CreateStmt {
+    table: NameBuf,
+    col_count: i32,
+    cols: array<ColDef, 8>
+}
+
+export struct InsertStmt {
+    table: NameBuf,
+    col_count: i32,
+    colnames: array<NameBuf, 8>,
+    val_count: i32,
+    vals: array<Value, 8>
+}
+
+export struct SelectStmt {
+    col_count: i32,
+    cols: array<SelCol, 8>,
+    from: NameBuf,
+    has_from: i32,
+    has_where: i32,
+    where_expr: i32,
+    has_group: i32,
+    group_count: i32,
+    group_exprs: array<i32, 8>,
+    has_having: i32,
+    having_expr: i32,
+    has_order: i32,
+    order_count: i32,
+    order_exprs: array<i32, 8>,
+    order_descs: array<i32, 8>,
+    has_limit: i32,
+    limit: i64,
+    is_agg: i32
+}
+
+export struct DropStmt {
+    table: NameBuf
+}
+
+export struct UpdateStmt {
+    table: NameBuf,
+    col_count: i32,
+    colnames: array<NameBuf, 8>,
+    exprs: array<i32, 8>,      # SET expression arena indices
+    has_where: i32,
+    where_expr: i32
+}
+
+export struct DeleteStmt {
+    table: NameBuf,
+    has_where: i32,
+    where_expr: i32
+}
+
+# A statement is a tagged union by value (all variants nested).
+export struct Stmt {
+    kind: i32,
+    create: CreateStmt,
+    insert: InsertStmt,
+    select: SelectStmt,
+    drop: DropStmt,
+    update: UpdateStmt,
+    delete: DeleteStmt
+}

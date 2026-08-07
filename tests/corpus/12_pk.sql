@@ -1,0 +1,15 @@
+-- 12_pk.sql — INTEGER PRIMARY KEY: explicit ids, auto ids, PK updates
+CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO t VALUES (5, 'five');
+INSERT INTO t VALUES (2, 'two');
+INSERT INTO t VALUES (9, 'nine');
+SELECT * FROM t;
+SELECT id FROM t ORDER BY id;
+UPDATE t SET id = 7 WHERE id = 2;
+SELECT * FROM t;
+INSERT INTO t VALUES (2, 'again');
+SELECT * FROM t;
+INSERT INTO t (v) VALUES ('auto');
+SELECT * FROM t;
+INSERT INTO t VALUES (2, 'dup');
+SELECT * FROM t;

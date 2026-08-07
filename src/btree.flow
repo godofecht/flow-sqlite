@@ -1,0 +1,890 @@
+# btree.flow — SQLite table b-trees (fileformat2.html §1.6)
+# Table b-trees only: leaf pages (type 13) hold [varint payload][varint rowid]
+# [payload] cells; interior pages (type 5) hold [4-byte child][varint key]
+# cells plus a right-most child pointer.
+#
+# Cell layout matches real SQLite (verified against sqlite3 3.50.x hexdumps):
+# new cells are always placed at the bottom of the content area (which grows
+# downward from the end of the page), and the cell pointer array — in logical
+# key order — maps each index to an arbitrary physical offset. Cells are
+# physically in insertion order, so a cell's byte length is derived by
+# decoding it, never from its neighbor's pointer.
+#
+# Page 1 hosts the 100-byte database header and sqlite_schema's b-tree always
+# has root page 1: when that root splits, page 1 is converted into an interior
+# root (its old content moves to a new child page) rather than replaced.
+#
+# Inserts split full pages half/half; deletes remove pointer entries without
+# rebalancing or freeblock tracking (pages may underflow and dead cell bytes
+# stay untracked — deliberate milestone simplifications).
+
+import sqlite.pager {
+    DbFile, pager_get, pager_dirty, pager_alloc, pager_free, hdr_write,
+    PAGE_SIZE, HEADER_SIZE, rd16, rd32, wr16, wr32
+}
+import sqlite.record { put_varint, get_varint }
+
+extern {
+    function memmove(dst: ptr<u8>, src: ptr<u8>, n: i64) -> ptr<u8>
+}
+
+const TYPE_LEAF_TABLE: i32 = 13
+const TYPE_INT_TABLE: i32 = 5
+
+# b-tree content offset within a raw page (100 on page 1, 0 elsewhere)
+function b_off(pageno: i32) -> i32 {
+    if pageno == 1 {
+        return HEADER_SIZE
+    }
+    return 0
+}
+
+function b_hs(typ: i32) -> i32 {
+    if typ == TYPE_INT_TABLE {
+        return 12
+    }
+    return 8
+}
+
+function b_err(db: ptr<DbFile>, msg: string) {
+    let mut i: i32 = 0
+    let p: ptr<u8> = msg
+    while i < 127 {
+        let c: i32 = p[i] as i32
+        if c == 0 {
+            break
+        }
+        db[0].err[i] = p[i]
+        i = i + 1
+    }
+    db[0].err[i] = 0
+}
+
+# ============================================================================
+# Page header accessors
+# ============================================================================
+
+function b_count(pg: ptr<u8>, off: i32) -> i32 {
+    return rd16(pg, off + 3)
+}
+
+function b_content(pg: ptr<u8>, off: i32) -> i32 {
+    return rd16(pg, off + 5)
+}
+
+function b_right(pg: ptr<u8>, off: i32) -> i32 {
+    return rd32(pg, off + 8)
+}
+
+function b_ptr(pg: ptr<u8>, off: i32, hs: i32, i: i32) -> i32 {
+    return rd16(pg, off + hs + 2 * i)
+}
+
+function b_set_count(pg: ptr<u8>, off: i32, c: i32) {
+    wr16(pg, off + 3, c)
+}
+
+function b_set_content(pg: ptr<u8>, off: i32, c: i32) {
+    wr16(pg, off + 5, c)
+}
+
+function b_set_right(pg: ptr<u8>, off: i32, r: i32) {
+    wr32(pg, off + 8, r)
+}
+
+function b_set_ptr(pg: ptr<u8>, off: i32, hs: i32, i: i32, v: i32) {
+    wr16(pg, off + hs + 2 * i, v)
+}
+
+# reset content-area start to the LOWEST cell address (or page size if
+# empty). Cells are physically stored in insertion order (not logical order),
+# so the lowest-address cell is the most recently inserted one, wherever it
+# sits in the pointer array — take the minimum over all pointers.
+function refresh_content(pg: ptr<u8>, off: i32, hs: i32) {
+    let n: i32 = b_count(pg, off)
+    if n == 0 {
+        b_set_content(pg, off, PAGE_SIZE)
+        return
+    }
+    let mut lo: i32 = b_ptr(pg, off, hs, 0)
+    let mut i: i32 = 1
+    while i < n {
+        let p: i32 = b_ptr(pg, off, hs, i)
+        if p < lo {
+            lo = p
+        }
+        i = i + 1
+    }
+    b_set_content(pg, off, lo)
+}
+
+# ============================================================================
+# Cell build / decode
+# ============================================================================
+
+# leaf table cell: [varint payload_len][varint rowid][payload]
+function leaf_cell_build(dst: ptr<u8>, cap: i32, rowid: i64, rec: ptr<u8>, rec_len: i32) -> i32 {
+    let mut pos: i32 = 0
+    pos = pos + put_varint(dst, (rec_len as i64) as u64)
+    pos = pos + put_varint(dst + pos, rowid as u64)
+    let mut j: i32 = 0
+    while j < rec_len and j + pos < cap {
+        dst[pos + j] = rec[j]
+        j = j + 1
+    }
+    return pos + j
+}
+
+# interior table cell: [4-byte left child][varint key]
+function interior_cell_build(dst: ptr<u8>, child: i32, key: i64) -> i32 {
+    wr32(dst, 0, child)
+    return 4 + put_varint(dst + 4, key as u64)
+}
+
+# leaf cell key (rowid)
+function leaf_cell_key(pg: ptr<u8>, off: i32, i: i32, key: ptr<i64>) {
+    let hs: i32 = 8
+    let oi: i32 = b_ptr(pg, off, hs, i)
+    let mut pl: u64 = 0
+    let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+    let mut k: u64 = 0
+    pos = pos + get_varint(pg + pos, &k)
+    key[0] = k as i64
+}
+
+# interior cell key
+function interior_cell_key(pg: ptr<u8>, off: i32, i: i32, key: ptr<i64>) {
+    let hs: i32 = 12
+    let oi: i32 = b_ptr(pg, off, hs, i)
+    let mut k: u64 = 0
+    get_varint(pg + oi + 4, &k)
+    key[0] = k as i64
+}
+
+# total byte length of a cell, derived by decoding it
+function leaf_cell_len(pg: ptr<u8>, off: i32, i: i32) -> i32 {
+    let oi: i32 = b_ptr(pg, off, 8, i)
+    let mut pl: u64 = 0
+    let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+    let mut k: u64 = 0
+    pos = pos + get_varint(pg + pos, &k)
+    return pos - oi + (pl as i32)
+}
+
+function interior_cell_len(pg: ptr<u8>, off: i32, i: i32) -> i32 {
+    let oi: i32 = b_ptr(pg, off, 12, i)
+    let mut k: u64 = 0
+    return 4 + get_varint(pg + oi + 4, &k)
+}
+
+# ============================================================================
+# Cell insertion / removal
+# ============================================================================
+
+# Insert cell at logical index k: place the bytes at the bottom of the content
+# area and add a pointer entry (existing cell bytes never move). 1 = no room.
+function insert_cell(pg: ptr<u8>, off: i32, hs: i32, k: i32, cell: ptr<u8>, clen: i32, n: i32) -> i32 {
+    let content: i32 = b_content(pg, off)
+    if content - clen < off + hs + 2 * (n + 1) + 2 {
+        return 1
+    }
+    let mut i: i32 = n - 1
+    while i >= k {
+        b_set_ptr(pg, off, hs, i + 1, b_ptr(pg, off, hs, i))
+        i = i - 1
+    }
+    let mut j: i32 = 0
+    while j < clen {
+        pg[content - clen + j] = cell[j]
+        j = j + 1
+    }
+    b_set_ptr(pg, off, hs, k, content - clen)
+    b_set_count(pg, off, n + 1)
+    refresh_content(pg, off, hs)
+    return 0
+}
+
+# Remove the cell at logical index k (pointer entry only; the bytes become
+# untracked dead space — no freeblock tracking in this milestone).
+function remove_cell(pg: ptr<u8>, off: i32, hs: i32, k: i32, n: i32) {
+    let mut i: i32 = k
+    while i < n - 1 {
+        b_set_ptr(pg, off, hs, i, b_ptr(pg, off, hs, i + 1))
+        i = i + 1
+    }
+    b_set_count(pg, off, n - 1)
+    refresh_content(pg, off, hs)
+}
+
+# copy cells [a..b) from src into dst page (dst gets indices 0..b-a); cells
+# are appended in logical order, so the new page's pointers equal its content
+# layout. Returns the new content-area start.
+function copy_cells(dst_pg: ptr<u8>, off_dst: i32, src_pg: ptr<u8>, off_src: i32, hs: i32, is_leaf: i32, a: i32, b: i32) -> i32 {
+    if a >= b {
+        b_set_count(dst_pg, off_dst, 0)
+        return PAGE_SIZE
+    }
+    let mut pos: i32 = PAGE_SIZE
+    let mut idx: i32 = 0
+    let mut i: i32 = a
+    while i < b {
+        let oi: i32 = b_ptr(src_pg, off_src, hs, i)
+        let mut sl: i32 = 0
+        if is_leaf == 1 {
+            sl = leaf_cell_len(src_pg, off_src, i)
+        } else {
+            sl = interior_cell_len(src_pg, off_src, i)
+        }
+        pos = pos - sl
+        let mut j: i32 = 0
+        while j < sl {
+            dst_pg[pos + j] = src_pg[oi + j]
+            j = j + 1
+        }
+        b_set_ptr(dst_pg, off_dst, hs, idx, pos)
+        idx = idx + 1
+        i = i + 1
+    }
+    b_set_count(dst_pg, off_dst, b - a)
+    return pos
+}
+
+# Rebuild an interior page from the replacement sequence of a parent whose
+# middle child just split. The sequence is [0..k) old-cells + cellA + cellB +
+# [k+1..n) old-cells (already removed from pg). Copies sequence cells [a..b)
+# compactly into dstp and returns the new content-area start.
+function build_seq(dstp: ptr<u8>, offd: i32, pg: ptr<u8>, off: i32, hs: i32, k: i32, a: i32, b: i32, cellA: ptr<u8>, clenA: i32, cellB: ptr<u8>, clenB: i32) -> i32 {
+    let mut pos: i32 = PAGE_SIZE
+    let mut idx: i32 = 0
+    let mut i: i32 = a
+    while i < b {
+        let mut sl: i32 = 0
+        let mut srcp: i32 = 0
+        let mut is_new: i32 = 0
+        if i < k {
+            srcp = b_ptr(pg, off, hs, i)
+            sl = interior_cell_len(pg, off, i)
+        } elif i == k {
+            srcp = 0
+            sl = clenA
+            is_new = 1
+        } elif i == k + 1 {
+            srcp = 0
+            sl = clenB
+            is_new = 2
+        } else {
+            srcp = b_ptr(pg, off, hs, i - 1)
+            sl = interior_cell_len(pg, off, i - 1)
+        }
+        pos = pos - sl
+        let mut j2: i32 = 0
+        if is_new == 0 {
+            while j2 < sl {
+                dstp[pos + j2] = pg[srcp + j2]
+                j2 = j2 + 1
+            }
+        } elif is_new == 1 {
+            while j2 < sl {
+                dstp[pos + j2] = cellA[j2]
+                j2 = j2 + 1
+            }
+        } else {
+            while j2 < sl {
+                dstp[pos + j2] = cellB[j2]
+                j2 = j2 + 1
+            }
+        }
+        b_set_ptr(dstp, offd, hs, idx, pos)
+        idx = idx + 1
+        i = i + 1
+    }
+    b_set_count(dstp, offd, b - a)
+    return pos
+}
+
+# ============================================================================
+# Insert (splits propagate upward; root split handled by btree_insert)
+# ============================================================================
+
+struct Split {
+    did: i32,
+    pg: i32,
+    key: i64
+}
+
+function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_len: i32, sp: ptr<Split>) -> i32 {
+    let mut pg: ptr<u8> = pager_get(db, pageno)
+    let off: i32 = b_off(pageno)
+    let mut typ: i32 = pg[off]
+    if typ != TYPE_LEAF_TABLE and typ != TYPE_INT_TABLE {
+        # a freshly allocated page: initialize it as an empty table leaf
+        pg[off] = TYPE_LEAF_TABLE
+        b_set_count(pg, off, 0)
+        b_set_content(pg, off, PAGE_SIZE)
+        pager_dirty(db, pageno)
+        typ = TYPE_LEAF_TABLE
+    }
+    if typ == TYPE_LEAF_TABLE {
+        let hs: i32 = 8
+        let n: i32 = b_count(pg, off)
+        let mut k: i32 = 0
+        let mut dup: i32 = 0
+        while k < n {
+            let mut kk: i64 = 0
+            leaf_cell_key(pg, off, k, &kk)
+            if kk == rowid {
+                dup = 1
+            }
+            if kk >= rowid {
+                break
+            }
+            k = k + 1
+        }
+        if dup == 1 {
+            b_err(db, "UNIQUE constraint failed: rowid")
+            return 1
+        }
+        let mut cell: array<u8, 1100> = []
+        let clen: i32 = leaf_cell_build(cell, 1100, rowid, rec, rec_len)
+        let content: i32 = b_content(pg, off)
+        if content - clen >= off + hs + 2 * (n + 1) + 2 {
+            let r: i32 = insert_cell(pg, off, hs, k, cell, clen, n)
+            if r != 0 {
+                b_err(db, "page overflow")
+                return 1
+            }
+            pager_dirty(db, pageno)
+            return 0
+        }
+        # ---- split the leaf ----
+        let mut mid: i32 = n / 2
+        if mid < 1 {
+            mid = 1
+        }
+        let np: i32 = pager_alloc(db)
+        pg = pager_get(db, pageno)
+        let mut npg: ptr<u8> = pager_get(db, np)
+        # npg's load may have evicted pg's cache slot — re-fetch before use
+        pg = pager_get(db, pageno)
+        let noff: i32 = b_off(np)
+        npg[noff] = TYPE_LEAF_TABLE
+        let content2: i32 = copy_cells(npg, noff, pg, off, hs, 1, mid, n)
+        b_set_content(npg, noff, content2)
+        pager_dirty(db, np)
+        # old page keeps cells [0..mid); content start drops to the lowest
+        # surviving cell so future inserts reclaim the dead region
+        pg = pager_get(db, pageno)
+        b_set_count(pg, off, mid)
+        refresh_content(pg, off, hs)
+        # separator = largest key in the lower half (cell mid - 1), so the
+        # invariant "left child keys <= sep < right child keys" holds
+        let mut sepk: i64 = 0
+        leaf_cell_key(pg, off, mid - 1, &sepk)
+        sp[0].did = 1
+        sp[0].pg = np
+        sp[0].key = sepk
+        # insert the pending cell into the left (old) or right (new) page
+        if rowid < sepk {
+            let n2: i32 = mid
+            let mut k2: i32 = 0
+            while k2 < n2 {
+                let mut kk: i64 = 0
+                leaf_cell_key(pg, off, k2, &kk)
+                if kk >= rowid {
+                    break
+                }
+                k2 = k2 + 1
+            }
+            let r: i32 = insert_cell(pg, off, hs, k2, cell, clen, n2)
+            if r != 0 {
+                b_err(db, "page overflow")
+                return 1
+            }
+            pager_dirty(db, pageno)
+        } else {
+            npg = pager_get(db, np)
+            let n3: i32 = n - mid
+            let mut k3: i32 = 0
+            while k3 < n3 {
+                let mut kk: i64 = 0
+                leaf_cell_key(npg, noff, k3, &kk)
+                if kk >= rowid {
+                    break
+                }
+                k3 = k3 + 1
+            }
+            let r: i32 = insert_cell(npg, noff, hs, k3, cell, clen, n3)
+            if r != 0 {
+                b_err(db, "page overflow")
+                return 1
+            }
+            pager_dirty(db, np)
+        }
+        return 0
+    }
+    # ---- interior ----
+    let hs: i32 = 12
+    let n: i32 = b_count(pg, off)
+    let mut child: i32 = -1
+    let mut k: i32 = 0
+    let mut went_right: i32 = 0
+    while k < n {
+        let mut kk: i64 = 0
+        interior_cell_key(pg, off, k, &kk)
+        if rowid <= kk {
+            break
+        }
+        k = k + 1
+    }
+    if k >= n {
+        # fell through: the row goes in the right-most child subtree
+        child = b_right(pg, off)
+        went_right = 1
+    } else {
+        child = rd32(pg, b_ptr(pg, off, hs, k))
+    }
+    sp[0].did = 0
+    sp[0].pg = 0
+    sp[0].key = 0
+    let rc: i32 = btree_ins(db, child, rowid, rec, rec_len, sp)
+    if rc != 0 {
+        return 1
+    }
+    if sp[0].did == 0 {
+        return 0
+    }
+    # A child split: the child page X (this child) keeps its lower half,
+    # sp.pg is the new upper sibling N, sp.key is max(X) after the split.
+    let ppg: i32 = sp[0].pg
+    let pkey: i64 = sp[0].key
+    sp[0].did = 0
+    sp[0].pg = 0
+    sp[0].key = 0
+    pg = pager_get(db, pageno)
+    let n2: i32 = b_count(pg, off)
+    if went_right == 0 {
+        # The child was the left child of cell k: cell k's key drops to pkey
+        # and a new cell (N, old_key_k) is inserted right after it.
+        let mut old_key_k: i64 = 0
+        interior_cell_key(pg, off, k, &old_key_k)
+        let mut cellA: array<u8, 16> = []
+        let clenA: i32 = interior_cell_build(cellA, child, pkey)
+        let mut cellB: array<u8, 16> = []
+        let clenB: i32 = interior_cell_build(cellB, ppg, old_key_k)
+        remove_cell(pg, off, hs, k, n2)
+        let n3: i32 = n2 - 1
+        let content: i32 = b_content(pg, off)
+        if content - clenA - clenB < off + hs + 2 * (n3 + 2) + 2 {
+            # ---- the parent is full: split it by rebuilding both halves
+            # around the replacement sequence [0..k) + A + B + [k+1..n2).
+            # The cell at sequence position m is consumed as the separator
+            # (its left child becomes the left half's right-most pointer).
+            let nseq: i32 = n3 + 2
+            let mut m: i32 = nseq / 2
+            if m < 1 {
+                m = 1
+            }
+            if m > nseq - 2 {
+                m = nseq - 2
+            }
+            let mut m_child: i32 = 0
+            let mut m_key: i64 = 0
+            if m < k {
+                m_child = rd32(pg, b_ptr(pg, off, hs, m))
+                interior_cell_key(pg, off, m, &m_key)
+            } elif m == k {
+                m_child = child
+                m_key = pkey
+            } elif m == k + 1 {
+                m_child = ppg
+                m_key = old_key_k
+            } else {
+                m_child = rd32(pg, b_ptr(pg, off, hs, m - 1))
+                interior_cell_key(pg, off, m - 1, &m_key)
+            }
+            let old_right: i32 = b_right(pg, off)
+            # scratch page R mirrors the old page's layout (same b_off) so
+            # its content region can be copied straight into the old page
+            let rp: i32 = pager_alloc(db)
+            pg = pager_get(db, pageno)
+            let mut rpg: ptr<u8> = pager_get(db, rp)
+            pg = pager_get(db, pageno)
+            rpg[off] = TYPE_INT_TABLE
+            let rpos: i32 = build_seq(rpg, off, pg, off, hs, k, 0, m, cellA, clenA, cellB, clenB)
+            b_set_content(rpg, off, rpos)
+            pager_dirty(db, rp)
+            # install the lower half into the old page, then recycle R
+            memmove(pg + off, rpg + off, (PAGE_SIZE - off) as i64)
+            pager_dirty(db, pageno)
+            b_set_right(pg, off, m_child)
+            pager_free(db, rp)
+            # upper half in a fresh page
+            let np: i32 = pager_alloc(db)
+            pg = pager_get(db, pageno)
+            let mut npg: ptr<u8> = pager_get(db, np)
+            pg = pager_get(db, pageno)
+            let noff: i32 = b_off(np)
+            npg[noff] = TYPE_INT_TABLE
+            let npos: i32 = build_seq(npg, noff, pg, off, hs, k, m + 1, nseq, cellA, clenA, cellB, clenB)
+            b_set_content(npg, noff, npos)
+            b_set_right(npg, noff, old_right)
+            pager_dirty(db, np)
+            sp[0].did = 1
+            sp[0].pg = np
+            sp[0].key = m_key
+            return 0
+        }
+        let r: i32 = insert_cell(pg, off, hs, k, cellA, clenA, n3)
+        if r != 0 {
+            b_err(db, "page overflow")
+            return 1
+        }
+        let r2: i32 = insert_cell(pg, off, hs, k + 1, cellB, clenB, n3 + 1)
+        if r2 != 0 {
+            b_err(db, "page overflow")
+            return 1
+        }
+        pager_dirty(db, pageno)
+        return 0
+    }
+    # The child was the right-most child: append cell (child, pkey) and make
+    # N the new right-most child (matches SQLite's balance algorithm).
+    let mut cell: array<u8, 16> = []
+    let clen: i32 = interior_cell_build(cell, child, pkey)
+    let content: i32 = b_content(pg, off)
+    if content - clen < off + hs + 2 * (n2 + 1) + 2 {
+        # ---- split this interior page ----
+        let mut mid: i32 = n2 / 2
+        if mid < 1 {
+            mid = 1
+        }
+        let oi: i32 = b_ptr(pg, off, hs, mid)
+        let sep_child: i32 = rd32(pg, oi)
+        let mut sepk: i64 = 0
+        interior_cell_key(pg, off, mid, &sepk)
+        let np: i32 = pager_alloc(db)
+        pg = pager_get(db, pageno)
+        let mut npg: ptr<u8> = pager_get(db, np)
+        # npg's load may have evicted pg's cache slot — re-fetch before use
+        pg = pager_get(db, pageno)
+        let noff: i32 = b_off(np)
+        npg[noff] = TYPE_INT_TABLE
+        let right: i32 = b_right(pg, off)
+        let content2: i32 = copy_cells(npg, noff, pg, off, hs, 0, mid + 1, n2)
+        b_set_content(npg, noff, content2)
+        b_set_right(npg, noff, right)
+        pager_dirty(db, np)
+        # left page keeps cells [0..mid), right-most child = separator's child
+        pg = pager_get(db, pageno)
+        b_set_count(pg, off, mid)
+        b_set_right(pg, off, sep_child)
+        refresh_content(pg, off, hs)
+        sp[0].did = 1
+        sp[0].pg = np
+        sp[0].key = sepk
+        # the pending cell (child, pkey) has the largest key of this node,
+        # so it goes at the end of the right half
+        npg = pager_get(db, np)
+        let nn: i32 = n2 - mid - 1
+        let r: i32 = insert_cell(npg, noff, hs, nn, cell, clen, nn)
+        if r != 0 {
+            b_err(db, "page overflow")
+            return 1
+        }
+        pager_dirty(db, np)
+        return 0
+    }
+    let r: i32 = insert_cell(pg, off, hs, n2, cell, clen, n2)
+    if r != 0 {
+        b_err(db, "page overflow")
+        return 1
+    }
+    b_set_right(pg, off, ppg)
+    pager_dirty(db, pageno)
+    return 0
+}
+
+# Insert a row into the b-tree rooted at `root`. Returns the (possibly new)
+# root page number, or a negative value on error.
+export function btree_insert(db: ptr<DbFile>, root: i32, rowid: i64, rec: ptr<u8>, rec_len: i32) -> i32 {
+    let mut sp: Split = Split { did: 0, pg: 0, key: 0 }
+    let rc: i32 = btree_ins(db, root, rowid, rec, rec_len, &sp)
+    if rc != 0 {
+        return 0 - 1
+    }
+    if sp.did == 1 {
+        if root == 1 {
+            # sqlite_schema always keeps root page 1: move the surviving cells
+            # to a new child page and convert page 1 into an interior root.
+            let lp: i32 = pager_alloc(db)
+            let mut lpg: ptr<u8> = pager_get(db, lp)
+            let loff: i32 = b_off(lp)
+            let mut pg1: ptr<u8> = pager_get(db, 1)
+            let off1: i32 = b_off(1)
+            let typ1: i32 = pg1[off1]
+            let hs1: i32 = b_hs(typ1)
+            let mut is_leaf: i32 = 1
+            if typ1 == TYPE_INT_TABLE {
+                is_leaf = 0
+            }
+            let n1: i32 = b_count(pg1, off1)
+            lpg[loff] = typ1
+            let content2: i32 = copy_cells(lpg, loff, pg1, off1, hs1, is_leaf, 0, n1)
+            b_set_content(lpg, loff, content2)
+            if typ1 == TYPE_INT_TABLE {
+                b_set_right(lpg, loff, b_right(pg1, off1))
+            }
+            pager_dirty(db, lp)
+            # page 1 -> interior root: one cell (lp, sp.key), right = sp.pg
+            pg1 = pager_get(db, 1)
+            pg1[off1] = TYPE_INT_TABLE
+            let mut cell: array<u8, 16> = []
+            let clen: i32 = interior_cell_build(cell, lp, sp.key)
+            let content: i32 = PAGE_SIZE - clen
+            let mut j: i32 = 0
+            while j < clen {
+                pg1[content + j] = cell[j]
+                j = j + 1
+            }
+            b_set_count(pg1, off1, 1)
+            b_set_content(pg1, off1, content)
+            b_set_ptr(pg1, off1, 12, 0, content)
+            b_set_right(pg1, off1, sp.pg)
+            pager_dirty(db, 1)
+            if lp > db[0].largest {
+                db[0].largest = lp
+                hdr_write(db)
+            }
+            return 1
+        }
+        # ordinary root split: new interior root with two children
+        let np: i32 = pager_alloc(db)
+        let mut npg: ptr<u8> = pager_get(db, np)
+        let noff: i32 = b_off(np)
+        npg[noff] = TYPE_INT_TABLE
+        let mut cell: array<u8, 16> = []
+        let clen: i32 = interior_cell_build(cell, root, sp.key)
+        let content: i32 = PAGE_SIZE - clen
+        let mut j: i32 = 0
+        while j < clen {
+            npg[content + j] = cell[j]
+            j = j + 1
+        }
+        b_set_count(npg, noff, 1)
+        b_set_content(npg, noff, content)
+        b_set_ptr(npg, noff, 12, 0, content)
+        b_set_right(npg, noff, sp.pg)
+        pager_dirty(db, np)
+        if np > db[0].largest {
+            db[0].largest = np
+            hdr_write(db)
+        }
+        return np
+    }
+    return root
+}
+
+# ============================================================================
+# Delete (leaf-only; no rebalance)
+# ============================================================================
+
+export function btree_delete(db: ptr<DbFile>, root: i32, rowid: i64) -> i32 {
+    let mut pageno: i32 = root
+    while true {
+        let mut pg: ptr<u8> = pager_get(db, pageno)
+        let off: i32 = b_off(pageno)
+        let typ: i32 = pg[off]
+        if typ == TYPE_INT_TABLE {
+            let hs: i32 = 12
+            let n: i32 = b_count(pg, off)
+            let mut child: i32 = -1
+            let mut k: i32 = 0
+            while k < n {
+                let mut kk: i64 = 0
+                interior_cell_key(pg, off, k, &kk)
+                if rowid <= kk {
+                    child = rd32(pg, b_ptr(pg, off, hs, k))
+                    break
+                }
+                k = k + 1
+            }
+            if child < 0 {
+                child = b_right(pg, off)
+            }
+            pageno = child
+        } else {
+            let hs: i32 = 8
+            let n: i32 = b_count(pg, off)
+            let mut k: i32 = -1
+            let mut i: i32 = 0
+            while i < n {
+                let mut kk: i64 = 0
+                leaf_cell_key(pg, off, i, &kk)
+                if kk == rowid {
+                    k = i
+                    break
+                }
+                if kk > rowid {
+                    break
+                }
+                i = i + 1
+            }
+            if k < 0 {
+                b_err(db, "no such row")
+                return 1
+            }
+            remove_cell(pg, off, hs, k, n)
+            pager_dirty(db, pageno)
+            return 0
+        }
+    }
+    return 1
+}
+
+# Free every page of the tree (used by DROP TABLE).
+export function btree_free_pages(db: ptr<DbFile>, pageno: i32) {
+    let pg: ptr<u8> = pager_get(db, pageno)
+    let off: i32 = b_off(pageno)
+    let typ: i32 = pg[off]
+    if typ == TYPE_INT_TABLE {
+        let hs: i32 = 12
+        let n: i32 = b_count(pg, off)
+        let mut i: i32 = 0
+        while i < n {
+            let child: i32 = rd32(pg, b_ptr(pg, off, hs, i))
+            btree_free_pages(db, child)
+            i = i + 1
+        }
+        btree_free_pages(db, b_right(pg, off))
+    }
+    pager_free(db, pageno)
+}
+
+# ============================================================================
+# Cursor (in-order traversal)
+# ============================================================================
+
+export struct CFrame {
+    pg: i32,
+    cell: i32
+}
+
+export struct BtreeCursor {
+    stk: array<CFrame, 16>,
+    depth: i32
+}
+
+function cur_push(cur: ptr<BtreeCursor>, pageno: i32, cell: i32) {
+    cur[0].stk[cur[0].depth].pg = pageno
+    cur[0].stk[cur[0].depth].cell = cell
+    cur[0].depth = cur[0].depth + 1
+}
+
+# push the path to the leftmost leaf of the subtree rooted at p. Each
+# interior frame's cell is the NEXT child index to enter (child 0 entered now).
+function descend_leftmost(db: ptr<DbFile>, cur: ptr<BtreeCursor>, p0: i32) {
+    let mut p: i32 = p0
+    while true {
+        let pg: ptr<u8> = pager_get(db, p)
+        let off: i32 = b_off(p)
+        if pg[off] == TYPE_INT_TABLE {
+            let n: i32 = b_count(pg, off)
+            if n > 0 {
+                cur_push(cur, p, 1)
+                p = rd32(pg, b_ptr(pg, off, 12, 0))
+            } else {
+                # degenerate interior (no cells): only child is the right one
+                cur_push(cur, p, 1)
+                p = b_right(pg, off)
+            }
+        } else {
+            if b_count(pg, off) > 0 {
+                cur_push(cur, p, 0)
+            }
+            break
+        }
+    }
+}
+
+export function btree_first(db: ptr<DbFile>, root: i32, cur: ptr<BtreeCursor>) {
+    cur[0].depth = 0
+    descend_leftmost(db, cur, root)
+}
+
+export function btree_cur_valid(cur: ptr<BtreeCursor>) -> i32 {
+    if cur[0].depth > 0 {
+        return 1
+    }
+    return 0
+}
+
+# advance to the next row in key order; returns 0 when exhausted
+export function btree_next(db: ptr<DbFile>, cur: ptr<BtreeCursor>) -> i32 {
+    while true {
+        let f: CFrame = cur[0].stk[cur[0].depth - 1]
+        let pg: ptr<u8> = pager_get(db, f.pg)
+        let off: i32 = b_off(f.pg)
+        if pg[off] == TYPE_LEAF_TABLE {
+            let n: i32 = b_count(pg, off)
+            if f.cell < n - 1 {
+                cur[0].stk[cur[0].depth - 1].cell = f.cell + 1
+                return 1
+            }
+            cur[0].depth = cur[0].depth - 1
+            if cur[0].depth == 0 {
+                return 0
+            }
+        } else {
+            let n: i32 = b_count(pg, off)
+            if f.cell <= n {
+                let mut child: i32 = 0
+                if f.cell < n {
+                    child = rd32(pg, b_ptr(pg, off, 12, f.cell))
+                } else {
+                    child = b_right(pg, off)
+                }
+                cur[0].stk[cur[0].depth - 1].cell = f.cell + 1
+                descend_leftmost(db, cur, child)
+                return 1
+            }
+            cur[0].depth = cur[0].depth - 1
+            if cur[0].depth == 0 {
+                return 0
+            }
+        }
+    }
+    return 0
+}
+
+export function btree_cur_key(db: ptr<DbFile>, cur: ptr<BtreeCursor>, key: ptr<i64>) {
+    let f: CFrame = cur[0].stk[cur[0].depth - 1]
+    let pg: ptr<u8> = pager_get(db, f.pg)
+    let off: i32 = b_off(f.pg)
+    let oi: i32 = b_ptr(pg, off, 8, f.cell)
+    let mut pl: u64 = 0
+    let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+    let mut k: u64 = 0
+    pos = pos + get_varint(pg + pos, &k)
+    key[0] = k as i64
+}
+
+export function btree_cur_payload(db: ptr<DbFile>, cur: ptr<BtreeCursor>, dst: ptr<u8>, cap: i32, len: ptr<i32>) {
+    let f: CFrame = cur[0].stk[cur[0].depth - 1]
+    let pg: ptr<u8> = pager_get(db, f.pg)
+    let off: i32 = b_off(f.pg)
+    let oi: i32 = b_ptr(pg, off, 8, f.cell)
+    let mut pl: u64 = 0
+    let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+    let mut k: u64 = 0
+    pos = pos + get_varint(pg + pos, &k)
+    let mut l: i32 = pl as i32
+    if l > cap {
+        l = cap
+    }
+    let mut j: i32 = 0
+    while j < l {
+        dst[j] = pg[pos + j]
+        j = j + 1
+    }
+    len[0] = pl as i32
+}

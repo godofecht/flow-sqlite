@@ -1,0 +1,247 @@
+# flow-sqlite
+
+**SQLite rewritten in Flow** — a pure-Flow SQL database engine, built from the
+ground up in the [Flow programming language](https://github.com/flooooooooooow/flow).
+
+Milestones 2+3: the **on-disk SQLite format** — a pager with 4096-byte pages,
+the SQLite table B-tree (page-1 header, interior/leaf pages, cell layout),
+varint record serialization, and a page cache over the `FILE*` APIs — so
+tables and rows **persist across runs** — plus the **full DML surface**
+(UPDATE, DELETE, GROUP BY, HAVING, multi-column ORDER BY). Milestone 4: the
+SELECT executor is a **VDBE-style bytecode program** — the AST compiles to a
+flat `OP_Column`/`OP_ResultRow`/... instruction stream executed by a stack
+VM, the way real SQLite compiles SQL — benchmarked 1.0–9.4× faster than the
+tree-walking evaluator it replaced. Nothing binds to the C `sqlite3` library:
+every token, AST node, instruction, record byte, and page is Flow code.
+
+## Status
+
+| Piece | Status |
+|-------|--------|
+| SQL lexer (`src/tokenizer.flow`) | ✅ words, numbers, strings (`''` escapes), operators (`<>`), `--` and `/* */` comments |
+| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, expressions, WHERE, GROUP BY + HAVING, multi-column ORDER BY, LIMIT, aggregates, `AS` aliases, `table.col` qualifiers |
+| Value system (`src/value.flow`) | ✅ 5 storage classes, type affinity, comparison rules |
+| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE |
+| **VDBE (`src/vdbe.flow`)** | ✅ AST → bytecode compiler + stack VM (`OP_Column`, `OP_IfNot`, `OP_AggStep`, `OP_ResultRow`, …), prepared execution, result-buffer sorter |
+| **Bench (`src/bench.flow`)** | ✅ diff harness (VDBE ≡ tree-walker on every query) + timing; 1.0–9.4× speedup |
+| **Pager (`src/pager.flow`)** | ✅ 4096-byte pages, 32-slot page cache with dirty write-back, 100-byte page-1 header, freelist |
+| **Record format (`src/record.flow`)** | ✅ varints, SQLite serial types, record encode/decode |
+| **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
+| **Persistence** | ✅ tables/rows survive close/reopen and separate processes |
+| Self-test demo (`src/main.flow`) | ✅ **47/47 checks pass**, exit code 0 |
+| Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
+| **Differential tests (`tests/`)** | ✅ 20 SQL scripts, output-identical to the system `sqlite3` CLI |
+
+## Running
+
+Requires the Flow compiler (tested with 0.9.0). The module system used here
+ships in the full-language surface, so use the python host:
+
+```bash
+# self-verifying demo (exit 0 == all checks passed); writes flow_test.db
+FLOW_HOST=python flow run src/main.flow
+
+# interactive shell — persists into repl.db, reopen it any time
+FLOW_HOST=python flow run src/repl.flow
+sqlite> CREATE TABLE t(a INTEGER, b TEXT);
+sqlite> INSERT INTO t VALUES (1, 'one');
+sqlite> SELECT * FROM t;
+a|b
+1|one
+
+# cross-run persistence demo (two separate processes)
+FLOW_HOST=python flow run src/persist_write.flow   # writes scratch.db
+FLOW_HOST=python flow run src/persist_read.flow    # verifies the data survived
+
+# differential tests: every corpus script must produce output byte-identical
+# (after normalization) to the system sqlite3 CLI
+python3 tests/difftest.py   # 20 scripts, 0 mismatches
+python3 tests/difftest.py 03_where.sql   # run one script
+```
+
+## Architecture
+
+```
+src/
+├── value.flow     # storage classes + affinity + comparison (vdbemem.c analog)
+├── tokenizer.flow # SQL lexer → token stream
+├── ast.flow       # statement/expression types; expressions in a flat arena
+├── parser.flow    # recursive-descent parser → Stmt + Expr arena
+├── dbtypes.flow   # shared Row/Table/Database types + expression resolvers
+│                  # (imported by engine + vdbe to avoid a module cycle)
+├── pager.flow     # 4096-byte pages, page cache, page-1 header, freelist
+├── record.flow    # varints, serial types, record encode/decode
+├── btree.flow     # SQLite table b-trees: cells, split insert, delete, cursor
+├── engine.flow    # catalog on page 1, DML, persistence; SELECT → VDBE.
+│                  # exec_select_tree keeps the old tree-walker as bench baseline
+├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
+│                  # stack VM (vdbe_run), accumulator slots, result-buffer sort
+├── main.flow      # self-testing demo (47 checks)
+├── repl.flow      # persistent interactive shell
+├── bench.flow     # VDBE vs tree-walker: result-diff harness + timing table
+├── persist_write.flow / persist_read.flow  # cross-run persistence demo
+└── compile_check2.flow  # storage-stack driver (insert storm, reopen, delete)
+```
+
+```
+tests/
+├── difftest.py    # differential harness: flow REPL binary vs system sqlite3
+└── corpus/*.sql   # 20 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
+                   # grouping, NULLs, type ordering, arithmetic, strings,
+                   # affinity, errors, PKs, aliases, qualified names
+```
+
+### Differential testing (milestone 5)
+
+`tests/difftest.py` runs every script in `tests/corpus/` through both the
+compiled flow REPL binary (`~/flow/build/repl`, fresh `repl.db` per script)
+and the system `sqlite3 -header :memory:`, then diffs the normalized output
+streams. Errors map to canonical tokens ("no such table", "unique",
+"parse error"...) so wording differences don't count. This harness found and
+fixed a batch of real semantic bugs:
+
+- **TEXT in arithmetic coerces to 0, not NULL** — `'abc' + 1` is `1` in
+  SQLite (non-numeric text becomes INTEGER 0); SUM/AVG coerce text per
+  `sumStep` semantics so `SUM('x')` is `0.0` (REAL), and `SUM(a)+1` works
+  with aggregates nested anywhere in an expression.
+- **Three-valued AND/OR** — `NULL AND 1` is NULL, `0 AND NULL` is 0,
+  `NULL OR 1` is 1, `0 OR NULL` is NULL (previously all were plain 0/1).
+- **Parser gaps** — `AS` aliases, `table.column` qualified references,
+  `<>`, and `--`/`/* */` comments; parse errors now abort the statement
+  instead of being silently swallowed.
+- **SELECT ·** returns rows in rowid order (insert order had been used),
+  empty result sets print no header (like sqlite3), and column headers match
+  sqlite3 byte-for-byte (aliases, qualifier-stripped bare columns, raw SQL
+  text for expressions).
+
+Modules are wired through `flow.toml` `[paths] sqlite = "src"`, so
+`import sqlite.parser { ... }` etc.
+
+### The on-disk format (SQLite `fileformat2.html`)
+
+- **Pager.** Fixed-size cache of 4096-byte pages over `FILE*` (`fopen/fread/
+  fwrite/fseek/fflush`). Pages are numbered from 1; page 1 carries the
+  100-byte database header *and* the catalog b-tree, exactly like SQLite.
+  Dirty pages are written back on eviction and on close. A singly-linked
+  freelist recycles dropped pages (trunk-page format is a later milestone).
+- **Records.** Rows are SQLite records: a varint header (serial-type array
+  following the header-length varint) followed by big-endian two's-complement
+  integers, IEEE-754 doubles, and text blobs. `INTEGER PRIMARY KEY` values are
+  the b-tree key (rowid); the column is still stored in the record, matching
+  SQLite.
+- **B-tree.** Table b-trees only: leaf pages (type 13) hold `[varint
+  payload][varint rowid][record]` cells; interior pages (type 5) hold
+  `[4-byte child][varint key]` cells plus a right-most child pointer. New
+  cells are placed at the bottom of the content area (which grows downward),
+  and the cell pointer array — in logical key order — maps to arbitrary
+  physical offsets, exactly how real SQLite lays out pages (verified against
+  `sqlite3` hexdumps). Inserts split full pages half/half, propagating upward;
+  a root split for the catalog keeps root page 1 by demoting its old content
+  to a child. When a table's root moves, the catalog row is rewritten so the
+  root page is always correct on reopen.
+- **Catalog.** `sqlite_schema` lives in the b-tree rooted at page 1. Its
+  records follow SQLite's `(type, name, tbl_name, rootpage, sql)` shape, but
+  since text values are capped at 63 bytes here, the 5th field is a compact
+  column table (`[name, affinity, pk, notnull]` × n) rather than the original
+  SQL text — a documented simplification.
+
+### DML and grouping
+
+- **UPDATE / DELETE** rewrite the b-tree: matching rows are deleted by rowid
+  and re-inserted with the new record (or dropped), so every change is
+  persisted like an INSERT. SET expressions and WHERE clauses see the old row
+  and are affinity-converted per column; updating an `INTEGER PRIMARY KEY`
+  moves the row to the new rowid.
+- **GROUP BY / HAVING** partition the filtered rows into groups (comparing
+  the group expressions' values), apply HAVING per group (aggregates allowed),
+  then project each group. Aggregate queries without GROUP BY produce one
+  row. Aggregates may sit anywhere in an expression (`SUM(a) + 1`, `-SUM(a)`)
+  and bare columns beside aggregates read the representative row, exactly
+  like SQLite. Aggregate functions in WHERE / ORDER BY without GROUP BY are
+  rejected ("misuse of aggregate function").
+- **ORDER BY** is a multi-column, per-term-direction stable-enough bubble sort
+  over the row/group permutation, with LIMIT applied after sorting. Column
+  references inside ORDER BY / GROUP BY / HAVING / SET / WHERE are resolved
+  by walking each statement's own expression trees — the shared expression
+  arena across statements in one batch can't leak stale column indices.
+
+### The VDBE (milestone 4)
+
+`exec_select` is gone; `db_run` now sends every SELECT through
+`vdbe.flow`. Resolution is shared (`resolve_select` in `dbtypes.flow`), then
+`compile_select` lowers the AST to a flat `Program` of `Instr{op,p1,p2,p3}`
+rows and `vdbe_run` executes it on a value-stack VM — the SQLite `vdbe.c`
+shape: expressions compile to stack opcodes, WHERE becomes `OP_IfNot`
+branches back to `OP_NextRow`, aggregates become `OP_AggStep`/`OP_AggFinal`
+accumulator slots, results are emitted with `OP_ResultRow`, and ORDER BY is a
+result-buffer sort at `OP_Halt` (the in-memory analog of SQLite's external
+sorter).
+
+Two implementation notes:
+
+- **Lean VM state.** Instead of SQLite's per-row aggregate registers, the VM
+  groups by member lists (same two-pass algorithm as the tree-walker): the
+  scan records each selected row's group, and each group's emit phase re-steps
+  one shared 8-slot accumulator bank over its members. Non-grouped aggregates
+  step the bank inline during the scan. Plain scans/WHERE/ORDER BY queries
+  therefore touch none of the grouping machinery.
+- **Prepared execution.** `compile_select` (prepare) is separate from
+  `vdbe_run` (step); a program + `Vm` can be re-executed with only scalar
+  state reset — `sqlite3_prepare` + repeated `sqlite3_step` semantics.
+
+**Benchmark** (`src/bench.flow`, run with `FLOW_CFLAGS=-O2`, 200-row table,
+CLOCK_MONOTONIC, `flow_rt_monotonic_ns`):
+
+| Query | tree ns | vdbe ns | speedup |
+|-------|--------:|--------:|--------:|
+| `SELECT * FROM t` (scan) | ~9.2µs | ~8.9µs | 1.0× |
+| `... WHERE qty > 50` (filter) | ~28µs | ~12µs | 2.4× |
+| arithmetic + WHERE | ~54µs | ~20µs | 2.7× |
+| multi-column ORDER BY | ~720µs | ~77µs | **9.4×** |
+| aggregates (COUNT/SUM/AVG) | ~6.0µs | ~3.0µs | 2.0× |
+| GROUP BY | ~16µs | ~7.2µs | 2.2× |
+| GROUP BY + HAVING + ORDER BY | ~16µs | ~6.9µs | 2.3× |
+
+The VDBE wins wherever expression evaluation dominates (flat stack ops beat
+recursive tree walking — 2.0–2.7×) and is dramatically faster on ORDER BY
+(9.4×): it precomputes sort keys once per row in the scan, then sorts an i32
+permutation, where the tree-walker re-evaluates the sort expressions on every
+comparison. Plain full-table scans are parity — both are bounded by the
+per-row projection. The harness verifies every result row (all cells via
+`v_compare`) matches the tree-walker before timing.
+
+### Design notes
+
+- **No string pointers in stored data.** Names and TEXT values are copied into
+  fixed byte buffers (`NameBuf`, `Value.txt`) so values survive parse/execute
+  and encode/decode round-trips.
+- **Expressions use an arena, not recursion.** `Expr` nodes are flat
+  `i32`-indexed entries in a `Parser` arena — the same trick SQLite's VDBE
+  program arrays play.
+- **Fixed limits:** 8 tables, 8 columns, 200 rows per table, 63-byte text
+  values, 1024-byte records. These are milestone simplifications, not
+  architecture.
+
+## Roadmap
+
+- **Milestone 5 — transactions.** A rollback journal (or journal-mode
+  semantics) over the pager, `BEGIN`/`COMMIT`/`ROLLBACK`, and the VDBE
+  extended to multi-statement programs.
+- **Milestone 5 — indexes.** Index b-trees (unique + non-unique), index
+  lookups in WHERE, then joins (nested-loop and hash), and `GROUP BY`
+  index-ordered plans.
+- **Depth.** The trunk-page freelist format, overflow pages for large
+  records, `sqlite_sequence` autoincrement, a `sqlite_master` view, WASM
+  build, and the upstream `tests/` corpus.
+
+## Toolchain notes
+
+- The default `flowc` host doesn't support module imports yet; the python
+  host (`FLOW_HOST=python`) does — this project uses it.
+- One launcher bug was fixed to make the python host runnable:
+  `~/flow/flow` referenced `"${FLOW_RUNTIME_FLOW_SOURCES[@]}"` under `set -u`
+  on macOS bash 3.2, which aborts on an empty array
+  (`unbound variable`). It now uses the `"${arr[@]+...}"` guard in all 11
+  call sites.
+- `flow fmt` in 0.9.0 is destructive (it rewrote code bodies as `<expr>`
+  placeholders) — avoid it.

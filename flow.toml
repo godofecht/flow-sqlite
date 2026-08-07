@@ -1,0 +1,14 @@
+[package]
+name = "flow-sqlite"
+version = "0.1.0"
+description = "SQLite rewritten in Flow — a pure-Flow SQL database engine (milestone 1: SQL front-end + in-memory engine)"
+author = "Abhishek Shivakumar"
+license = "MIT"
+entry = "src/main.flow"
+
+[paths]
+sqlite = "src"
+
+[dependencies]
+
+[dev-dependencies]

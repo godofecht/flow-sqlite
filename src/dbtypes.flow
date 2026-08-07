@@ -1,0 +1,300 @@
+# dbtypes.flow — shared database types and SELECT resolution helpers
+# Row/Table/Database live here (not engine.flow) so that both the tree-walking
+# executor (engine.flow) and the VDBE bytecode compiler/VM (vdbe.flow) can
+# import them without a module cycle. Also hosts the expression-tree column
+# resolvers shared by both executors.
+
+import sqlite.value {
+    Value, v_null, v_int, v_real, buf_eq_ci, buf_set_str, span_is_int,
+    span_is_num_text, parse_i64_span, parse_f64_span,
+    TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT
+}
+import sqlite.pager { DbFile, pager_init }
+import sqlite.ast { NameBuf, ColDef, Expr, SelectStmt, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR }
+import sqlite.parser { Parser }
+
+export const MAX_TABLES: i32 = 8
+export const MAX_ROWS: i32 = 200
+
+export struct Row {
+    cells: array<Value, 8>,
+    rowid: i64
+}
+
+export struct Table {
+    name: NameBuf,
+    col_count: i32,
+    cols: array<ColDef, 8>,
+    row_count: i32,
+    rows: array<Row, 200>,
+    next_rowid: i64,
+    rootpage: i32,      # root page of this table's b-tree
+    schema_rowid: i64   # rowid of this table's row in the page-1 catalog
+}
+
+export struct Database {
+    table_count: i32,
+    tables: array<Table, 8>,
+    seq: i64,           # next catalog rowid
+    file: DbFile,       # the pager (on-disk pages)
+    err: array<u8, 128>
+}
+
+export function db_init(db: ptr<Database>) {
+    # tables/err arrays are zero-initialized by the struct literal; only
+    # reset the mutable counters here (C cannot reassign whole arrays).
+    db[0].table_count = 0
+    db[0].seq = 1
+    db[0].err[0] = 0
+    pager_init(&db[0].file)
+}
+
+export function db_set_err(db: ptr<Database>, msg: string) {
+    buf_set_str(db[0].err, 127, msg)
+}
+
+export function find_table(db: ptr<Database>, name: ptr<u8>) -> i32 {
+    let mut i: i32 = 0
+    while i < db[0].table_count {
+        if buf_eq_ci(name, db[0].tables[i].name.b) == 1 {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+# ============================================================================
+# Numeric coercion (shared by tree evaluator and VDBE arithmetic ops)
+# ============================================================================
+
+export function to_number(v: Value) -> Value {
+    if v.t == TYPE_INTEGER or v.t == TYPE_REAL {
+        return v
+    }
+    if v.t == TYPE_TEXT {
+        let pv: ptr<u8> = v.txt
+        if span_is_int(pv, 0, v.tlen) == 1 {
+            return v_int(parse_i64_span(pv, 0, v.tlen))
+        }
+        if span_is_num_text(pv, 0, v.tlen) == 1 {
+            return v_real(parse_f64_span(pv, 0, v.tlen))
+        }
+        # SQLite arithmetic coerces non-numeric text to 0 (INTEGER when the
+        # other operand is integer, real otherwise — sqlite3VdbeMemNumerify)
+        return v_int(0)
+    }
+    return v_null()
+}
+
+# SUM/AVG accumulator coercion (SQLite's sumStep): text parses to int -> int
+# contribution, to real -> real contribution, and non-numeric text -> REAL
+# 0.0 (which forces the running sum to real, so SUM('x') is 0.0 not 0).
+export function to_sum_number(v: Value) -> Value {
+    if v.t == TYPE_INTEGER or v.t == TYPE_REAL {
+        return v
+    }
+    if v.t == TYPE_TEXT {
+        let pv: ptr<u8> = v.txt
+        if span_is_int(pv, 0, v.tlen) == 1 {
+            return v_int(parse_i64_span(pv, 0, v.tlen))
+        }
+        if span_is_num_text(pv, 0, v.tlen) == 1 {
+            return v_real(parse_f64_span(pv, 0, v.tlen))
+        }
+    }
+    return v_real(0.0)
+}
+
+export function num_val(v: Value) -> f64 {
+    if v.t == TYPE_REAL {
+        return v.r
+    }
+    return v.i as f64
+}
+
+# ============================================================================
+# Expression-tree helpers (shared by both executors)
+# ============================================================================
+
+# does this expression tree contain a column reference?
+export function expr_has_col(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_COLUMN {
+        return 1
+    }
+    if e.kind == EX_BINARY {
+        if expr_has_col(p, e.left) == 1 {
+            return 1
+        }
+        return expr_has_col(p, e.right)
+    }
+    if e.kind == EX_UNARY or e.kind == EX_FUNC {
+        return expr_has_col(p, e.right)
+    }
+    return 0
+}
+
+# does this expression tree contain an aggregate function node?
+export function expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_FUNC {
+        return 1
+    }
+    if e.kind == EX_BINARY {
+        if expr_has_func(p, e.left) == 1 {
+            return 1
+        }
+        return expr_has_func(p, e.right)
+    }
+    if e.kind == EX_UNARY {
+        return expr_has_func(p, e.right)
+    }
+    return 0
+}
+
+# resolve every column reference in one expression tree to its column index
+# (recursive). Returns 1 and sets db.err on an unknown column.
+export function resolve_expr_cols(p: ptr<Parser>, db: ptr<Database>, ti: i32, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_COLUMN {
+        let mut ci: i32 = 0 - 1
+        let mut k: i32 = 0
+        while k < db[0].tables[ti].col_count {
+            if buf_eq_ci(e.colname.b, db[0].tables[ti].cols[k].name.b) == 1 {
+                ci = k
+                break
+            }
+            k = k + 1
+        }
+        if ci < 0 {
+            db_set_err(db, "no such column")
+            return 1
+        }
+        p[0].arena[eidx].col = ci
+        return 0
+    }
+    if e.kind == EX_BINARY {
+        if resolve_expr_cols(p, db, ti, e.left) != 0 {
+            return 1
+        }
+        return resolve_expr_cols(p, db, ti, e.right)
+    }
+    if e.kind == EX_UNARY or e.kind == EX_FUNC {
+        return resolve_expr_cols(p, db, ti, e.right)
+    }
+    return 0
+}
+
+# Resolve the FROM table and every column reference in this select's own
+# expression trees (projection, WHERE, GROUP BY, HAVING, ORDER BY), then run
+# the aggregate-misuse checks. Resolving only the select's trees keeps the
+# arena shared across statements safe. Sets *ti_out (or -1 for no FROM) and
+# returns 0 on success, 1 with db.err set on failure.
+export function resolve_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti_out: ptr<i32>) -> i32 {
+    let mut ti: i32 = 0 - 1
+    if sel.has_from == 1 {
+        ti = find_table(db, sel.from.b)
+        if ti < 0 {
+            db_set_err(db, "no such table")
+            return 1
+        }
+    }
+    let mut cc: i32 = 0
+    while cc < sel.col_count {
+        if sel.cols[cc].is_star == 0 {
+            if ti < 0 {
+                if expr_has_col(p, sel.cols[cc].expr) == 1 {
+                    db_set_err(db, "column reference without FROM")
+                    return 1
+                }
+            } else {
+                if resolve_expr_cols(p, db, ti, sel.cols[cc].expr) != 0 {
+                    return 1
+                }
+            }
+        }
+        cc = cc + 1
+    }
+    if sel.has_where == 1 {
+        if ti < 0 {
+            if expr_has_col(p, sel.where_expr) == 1 {
+                db_set_err(db, "column reference without FROM")
+                return 1
+            }
+        } else {
+            if resolve_expr_cols(p, db, ti, sel.where_expr) != 0 {
+                return 1
+            }
+        }
+    }
+    let mut gi: i32 = 0
+    while gi < sel.group_count {
+        if ti < 0 {
+            if expr_has_col(p, sel.group_exprs[gi]) == 1 {
+                db_set_err(db, "column reference without FROM")
+                return 1
+            }
+        } else {
+            if resolve_expr_cols(p, db, ti, sel.group_exprs[gi]) != 0 {
+                return 1
+            }
+        }
+        gi = gi + 1
+    }
+    if sel.has_having == 1 {
+        if ti < 0 {
+            if expr_has_col(p, sel.having_expr) == 1 {
+                db_set_err(db, "column reference without FROM")
+                return 1
+            }
+        } else {
+            if resolve_expr_cols(p, db, ti, sel.having_expr) != 0 {
+                return 1
+            }
+        }
+    }
+    let mut oe: i32 = 0
+    while oe < sel.order_count {
+        if ti < 0 {
+            if expr_has_col(p, sel.order_exprs[oe]) == 1 {
+                db_set_err(db, "column reference without FROM")
+                return 1
+            }
+        } else {
+            if resolve_expr_cols(p, db, ti, sel.order_exprs[oe]) != 0 {
+                return 1
+            }
+        }
+        oe = oe + 1
+    }
+    # aggregate functions may only appear as the root of an aggregate
+    # projection column (SQLite: "misuse of aggregate function"). Without
+    # GROUP BY they are also banned from WHERE / ORDER BY.
+    if sel.has_group == 0 {
+        let mut c2: i32 = 0
+        while c2 < sel.col_count {
+            if sel.cols[c2].is_star == 0 and sel.cols[c2].is_agg == 0 and expr_has_func(p, sel.cols[c2].expr) == 1 {
+                db_set_err(db, "misuse of aggregate function")
+                return 1
+            }
+            c2 = c2 + 1
+        }
+        if sel.has_where == 1 and expr_has_func(p, sel.where_expr) == 1 {
+            db_set_err(db, "misuse of aggregate function")
+            return 1
+        }
+        let mut o2: i32 = 0
+        while o2 < sel.order_count {
+            if expr_has_func(p, sel.order_exprs[o2]) == 1 {
+                db_set_err(db, "misuse of aggregate function")
+                return 1
+            }
+            o2 = o2 + 1
+        }
+    }
+    # SQLite allows bare columns beside aggregates in a non-grouped aggregate
+    # query (evaluated against the representative row), so no mixing ban.
+    ti_out[0] = ti
+    return 0
+}

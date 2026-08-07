@@ -1,0 +1,307 @@
+# tokenizer.flow — SQL lexer
+# Splits SQL text into a token stream. Each word token carries both the
+# original spelling (raw) and an uppercased copy (up) so the parser can do
+# case-insensitive keyword matching without allocating strings.
+
+export const TK_EOF: i32 = 0
+export const TK_WORD: i32 = 1
+export const TK_NUMBER: i32 = 2
+export const TK_STRING: i32 = 3
+export const TK_OPERATOR: i32 = 4
+export const TK_BAD: i32 = 5
+
+export const MAX_TOKENS: i32 = 400
+
+export struct Token {
+    kind: i32,
+    start: i32,
+    len: i32,
+    raw: array<u8, 65>,
+    up: array<u8, 65>
+}
+
+function empty_token() -> Token {
+    return Token { kind: 0, start: 0, len: 0, raw: [], up: [] }
+}
+
+function is_word_start(c: i32) -> i32 {
+    if c >= 65 and c <= 90 {
+        return 1
+    }
+    if c >= 97 and c <= 122 {
+        return 1
+    }
+    if c == 95 {
+        return 1
+    }
+    return 0
+}
+
+function is_word_char(c: i32) -> i32 {
+    if is_word_start(c) == 1 {
+        return 1
+    }
+    if c >= 48 and c <= 57 {
+        return 1
+    }
+    return 0
+}
+
+function is_digit(c: i32) -> i32 {
+    if c >= 48 and c <= 57 {
+        return 1
+    }
+    return 0
+}
+
+function copy_raw(p: ptr<u8>, start: i32, len: i32, t: ptr<Token>) {
+    let mut cap: i32 = 64
+    if len < cap {
+        cap = len
+    }
+    let mut i: i32 = 0
+    while i < cap {
+        t[0].raw[i] = p[start + i]
+        t[0].up[i] = p[start + i]
+        i = i + 1
+    }
+    t[0].raw[cap] = 0
+    t[0].up[cap] = 0
+}
+
+function copy_raw_up(p: ptr<u8>, start: i32, len: i32, t: ptr<Token>) {
+    let mut cap: i32 = 64
+    if len < cap {
+        cap = len
+    }
+    let mut i: i32 = 0
+    while i < cap {
+        let c: i32 = p[start + i] as i32
+        let mut u: i32 = c
+        if u >= 97 and u <= 122 {
+            u = u - 32
+        }
+        t[0].raw[i] = p[start + i]
+        t[0].up[i] = u as u8
+        i = i + 1
+    }
+    t[0].raw[cap] = 0
+    t[0].up[cap] = 0
+}
+
+# Tokenize sql into toks (max max_toks). Returns token count, or a negative
+# error code. A TK_EOF token is always appended.
+export function tokenize(sql: string, toks: ptr<Token>, max_toks: i32) -> i32 {
+    let p: ptr<u8> = sql
+    let mut i: i32 = 0
+    let mut n: i32 = 0
+    while true {
+        # skip whitespace and comments (-- line, /* block */)
+        while true {
+            let c: i32 = p[i] as i32
+            if c == 32 or c == 9 or c == 10 or c == 13 {
+                i = i + 1
+            } elif c == 45 and (p[i + 1] as i32) == 45 {
+                # -- line comment: skip to end of line
+                while true {
+                    let c2: i32 = p[i] as i32
+                    if c2 == 0 or c2 == 10 {
+                        break
+                    }
+                    i = i + 1
+                }
+            } elif c == 47 and (p[i + 1] as i32) == 42 {
+                # /* block comment */
+                i = i + 2
+                while true {
+                    let c2: i32 = p[i] as i32
+                    if c2 == 0 {
+                        break
+                    }
+                    if c2 == 42 and (p[i + 1] as i32) == 47 {
+                        i = i + 2
+                        break
+                    }
+                    i = i + 1
+                }
+            } else {
+                break
+            }
+        }
+        let c: i32 = p[i] as i32
+        if c == 0 {
+            if n < max_toks {
+                let mut t: Token = empty_token()
+                t.kind = TK_EOF
+                t.start = i
+                t.len = 0
+                toks[n] = t
+                n = n + 1
+            }
+            return n
+        }
+        if n >= max_toks {
+            return 0 - 1
+        }
+        if is_word_start(c) == 1 {
+            let mut len: i32 = 0
+            while true {
+                let c2: i32 = p[i + len] as i32
+                if is_word_char(c2) == 1 {
+                    len = len + 1
+                } else {
+                    break
+                }
+            }
+            let mut t: Token = empty_token()
+            t.kind = TK_WORD
+            t.start = i
+            t.len = len
+            copy_raw_up(p, i, len, &t)
+            toks[n] = t
+            n = n + 1
+            i = i + len
+        } elif is_digit(c) == 1 or (c == 46 and is_digit(p[i + 1] as i32) == 1) {
+            let mut len: i32 = 0
+            while true {
+                let c2: i32 = p[i + len] as i32
+                if is_digit(c2) == 1 or c2 == 46 {
+                    len = len + 1
+                } elif c2 == 101 or c2 == 69 {
+                    len = len + 1
+                    let nxt: i32 = p[i + len] as i32
+                    if nxt == 43 or nxt == 45 {
+                        len = len + 1
+                    }
+                } else {
+                    break
+                }
+            }
+            let mut t: Token = empty_token()
+            t.kind = TK_NUMBER
+            t.start = i
+            t.len = len
+            copy_raw(p, i, len, &t)
+            toks[n] = t
+            n = n + 1
+            i = i + len
+        } elif c == 39 {
+            # 'string literal' with '' escape
+            let mut len: i32 = 1
+            let mut unterminated: i32 = 0
+            while true {
+                let c2: i32 = p[i + len] as i32
+                if c2 == 39 {
+                    let nxt: i32 = p[i + len + 1] as i32
+                    if nxt == 39 {
+                        len = len + 2
+                    } else {
+                        len = len + 1
+                        break
+                    }
+                } elif c2 == 0 {
+                    unterminated = 1
+                    break
+                } else {
+                    len = len + 1
+                }
+            }
+            let mut t: Token = empty_token()
+            if unterminated == 1 {
+                t.kind = TK_BAD
+            } else {
+                t.kind = TK_STRING
+            }
+            t.start = i
+            t.len = len
+            copy_raw(p, i, len, &t)
+            toks[n] = t
+            n = n + 1
+            i = i + len
+        } else {
+            # operator / punctuation
+            let mut len: i32 = 1
+            if c == 60 or c == 62 or c == 33 or c == 61 {
+                let nxt: i32 = p[i + 1] as i32
+                if nxt == 61 {
+                    len = 2
+                } elif c == 60 and nxt == 62 {
+                    # <> is a single not-equal operator
+                    len = 2
+                }
+            }
+            let mut t: Token = empty_token()
+            t.kind = TK_OPERATOR
+            t.start = i
+            t.len = len
+            copy_raw(p, i, len, &t)
+            toks[n] = t
+            n = n + 1
+            i = i + len
+        }
+    }
+    return 0
+}
+
+export function tok_kind(toks: ptr<Token>, i: i32) -> i32 {
+    return toks[i].kind
+}
+
+# is token i a WORD equal (case-insensitive) to keyword kw?
+export function tok_is_kw(toks: ptr<Token>, i: i32, kw: string) -> i32 {
+    if toks[i].kind != TK_WORD {
+        return 0
+    }
+    let up: ptr<u8> = toks[i].up
+    let kp: ptr<u8> = kw
+    let mut j: i32 = 0
+    while true {
+        let a: i32 = up[j] as i32
+        let b: i32 = kp[j] as i32
+        if a != b {
+            return 0
+        }
+        if a == 0 {
+            return 1
+        }
+        j = j + 1
+    }
+    return 0
+}
+
+# is token i an operator with the exact text op?
+export function tok_is_op(toks: ptr<Token>, i: i32, op: string) -> i32 {
+    if toks[i].kind != TK_OPERATOR {
+        return 0
+    }
+    let raw: ptr<u8> = toks[i].raw
+    let opc: ptr<u8> = op
+    let mut j: i32 = 0
+    while true {
+        let a: i32 = raw[j] as i32
+        let b: i32 = opc[j] as i32
+        if a != b {
+            return 0
+        }
+        if a == 0 {
+            return 1
+        }
+        j = j + 1
+    }
+    return 0
+}
+
+# copy a token's raw text into a destination buffer; returns length
+export function tok_raw_copy(toks: ptr<Token>, i: i32, dst: ptr<u8>, cap: i32) -> i32 {
+    let mut n: i32 = toks[i].len
+    if cap < n {
+        n = cap
+    }
+    let mut j: i32 = 0
+    while j < n {
+        dst[j] = toks[i].raw[j]
+        j = j + 1
+    }
+    dst[n] = 0
+    return n
+}

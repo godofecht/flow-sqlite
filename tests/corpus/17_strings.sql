@@ -1,0 +1,24 @@
+-- 17_strings.sql — string literals, quoting, TEXT comparison and affinity
+CREATE TABLE t(s TEXT);
+INSERT INTO t VALUES ('hello');
+INSERT INTO t VALUES ('world');
+INSERT INTO t VALUES ('');
+INSERT INTO t VALUES ('it''s');
+INSERT INTO t VALUES ('HELLO');
+INSERT INTO t VALUES ('z');
+SELECT s FROM t ORDER BY s;
+SELECT s FROM t WHERE s = 'hello';
+SELECT s FROM t WHERE s = 'HELLO';
+SELECT s FROM t WHERE s < 'm';
+SELECT s FROM t WHERE s <> 'world';
+SELECT COUNT(*) FROM t WHERE s > '';
+SELECT s FROM t WHERE s = 'it''s';
+SELECT s FROM t ORDER BY s DESC;
+CREATE TABLE n(x INTEGER);
+INSERT INTO n VALUES ('42');
+INSERT INTO n VALUES ('3.9');
+INSERT INTO n VALUES ('abc');
+INSERT INTO n VALUES ('');
+SELECT x FROM n ORDER BY x;
+SELECT x + 1 FROM n;
+SELECT x FROM n WHERE x > 10;

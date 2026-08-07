@@ -1,0 +1,334 @@
+# pager.flow — on-disk page manager (SQLite file format, milestone 2)
+# A fixed-size page cache over the FILE* APIs: 4096-byte pages, dirty
+# writeback on eviction/flush/close, the 100-byte database header on page 1,
+# and a simple singly-linked free-page list (a simplification of SQLite's
+# trunk-page freelist; trunk format is a later milestone).
+#
+# Pages are numbered from 1. Page 1 is special: its first 100 bytes are the
+# database header and the sqlite_schema b-tree lives there too (like SQLite).
+# All multibyte fields are big-endian.
+
+extern {
+    function fopen(path: string, mode: string) -> ptr<u8>
+    function fclose(fp: ptr<u8>) -> i32
+    function fread(buf: ptr<u8>, size: i64, nmemb: i64, fp: ptr<u8>) -> i64
+    function fwrite(buf: ptr<u8>, size: i64, nmemb: i64, fp: ptr<u8>) -> i64
+    function fseek(fp: ptr<u8>, off: i64, whence: i32) -> i32
+    function fflush(fp: ptr<u8>) -> i32
+    function memset(dst: ptr<u8>, c: i32, n: i64) -> ptr<u8>
+}
+
+export const PAGE_SIZE: i32 = 4096
+export const HEADER_SIZE: i32 = 100
+export const NCACHE: i32 = 32
+
+export struct Page {
+    valid: i32,
+    dirty: i32,
+    pageno: i32,
+    data: array<u8, 4096>
+}
+
+export struct DbFile {
+    fp: ptr<u8>,
+    ok: i32,
+    ncache: i32,
+    next_slot: i32,
+    page_count: i32,   # size of the database in pages (header offset 28)
+    freelist: i32,     # head of the free-page chain (header offset 32)
+    nfree: i32,        # free page count (header offset 36)
+    cookie: i32,       # schema cookie (header offset 40)
+    largest: i32,      # largest root b-tree page (header offset 52)
+    change: i32,       # file change counter (header offset 24)
+    seq: i64,          # next sqlite_schema rowid (recomputed on open)
+    err: array<u8, 128>,
+    pages: array<Page, 32>
+}
+
+# ============================================================================
+# Big-endian accessors
+# ============================================================================
+
+export function rd16(p: ptr<u8>, o: i32) -> i32 {
+    let mut v: i32 = p[o] as i32
+    v = v * 256 + (p[o + 1] as i32)
+    return v
+}
+
+export function rd32(p: ptr<u8>, o: i32) -> i32 {
+    let mut v: i32 = p[o] as i32
+    v = v * 256 + (p[o + 1] as i32)
+    v = v * 256 + (p[o + 2] as i32)
+    v = v * 256 + (p[o + 3] as i32)
+    return v
+}
+
+export function rd64(p: ptr<u8>, o: i32) -> i64 {
+    let mut v: i64 = 0
+    let mut i: i32 = 0
+    while i < 8 {
+        v = v * 256 + (p[o + i] as i64)
+        i = i + 1
+    }
+    return v
+}
+
+export function wr16(p: ptr<u8>, o: i32, v: i32) {
+    p[o] = (v / 256) as u8
+    p[o + 1] = (v % 256) as u8
+}
+
+export function wr32(p: ptr<u8>, o: i32, v: i32) {
+    p[o] = ((v / 16777216) % 256) as u8
+    p[o + 1] = ((v / 65536) % 256) as u8
+    p[o + 2] = ((v / 256) % 256) as u8
+    p[o + 3] = (v % 256) as u8
+}
+
+# ============================================================================
+# Pager lifecycle
+# ============================================================================
+
+export function pager_init(db: ptr<DbFile>) {
+    db[0].fp = null
+    db[0].ok = 0
+    db[0].ncache = NCACHE
+    db[0].next_slot = 0
+    db[0].page_count = 0
+    db[0].freelist = 0
+    db[0].nfree = 0
+    db[0].cookie = 0
+    db[0].largest = 0
+    db[0].change = 0
+    db[0].seq = 1
+    db[0].err[0] = 0
+}
+
+function pager_set_err(db: ptr<DbFile>, msg: string) {
+    let mut i: i32 = 0
+    let p: ptr<u8> = msg
+    while i < 127 {
+        let c: i32 = p[i] as i32
+        if c == 0 {
+            break
+        }
+        db[0].err[i] = p[i]
+        i = i + 1
+    }
+    db[0].err[i] = 0
+}
+
+export function pager_ok(db: ptr<DbFile>) -> i32 {
+    return db[0].ok
+}
+
+# Open (or create) a database file. fresh == 1 truncates/creates a new file.
+export function pager_open(db: ptr<DbFile>, path: string, fresh: i32) -> i32 {
+    let mut fp: ptr<u8> = null
+    let mut is_new: i32 = 0
+    if fresh == 1 {
+        fp = fopen(path, "w+b")
+        if fp == null {
+            pager_set_err(db, "cannot open database file")
+            return 1
+        }
+        is_new = 1
+    } else {
+        fp = fopen(path, "r+b")
+        if fp == null {
+            fp = fopen(path, "w+b")
+            if fp == null {
+                pager_set_err(db, "cannot open database file")
+                return 1
+            }
+            is_new = 1
+        }
+    }
+    db[0].fp = fp
+    db[0].ok = 1
+    db[0].ncache = NCACHE
+    db[0].next_slot = 0
+    db[0].freelist = 0
+    db[0].nfree = 0
+    db[0].cookie = 0
+    db[0].largest = 0
+    db[0].change = 1
+    db[0].err[0] = 0
+    if is_new == 1 {
+        # fresh database: page 1 = header + empty catalog b-tree leaf
+        # (page_count 1: the first pager_alloc returns page 2)
+        db[0].page_count = 1
+        db[0].largest = 1
+        let mut pg1: ptr<u8> = pager_get(db, 1)
+        pg1[100] = 13
+        wr16(pg1, 103, 0)      # no cells
+        wr16(pg1, 105, PAGE_SIZE)  # content area start = page size
+        pager_dirty(db, 1)
+        hdr_write(db)
+        return 0
+    }
+    # existing file: parse the header
+    let mut pg1: ptr<u8> = pager_get(db, 1)
+    let magic: array<u8, 17> = [
+        83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0
+    ]
+    let mut m: i32 = 0
+    while m < 16 {
+        if pg1[m] != magic[m] {
+            pager_set_err(db, "file is not a database")
+            return 1
+        }
+        m = m + 1
+    }
+    db[0].page_count = rd32(pg1, 28)
+    db[0].freelist = rd32(pg1, 32)
+    db[0].nfree = rd32(pg1, 36)
+    db[0].cookie = rd32(pg1, 40)
+    db[0].largest = rd32(pg1, 52)
+    db[0].change = rd32(pg1, 24)
+    return 0
+}
+
+# Write the 100-byte database header into page 1 (marks it dirty).
+export function hdr_write(db: ptr<DbFile>) {
+    let mut pg1: ptr<u8> = pager_get(db, 1)
+    let magic: array<u8, 17> = [
+        83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0
+    ]
+    let mut m: i32 = 0
+    while m < 16 {
+        pg1[m] = magic[m]
+        m = m + 1
+    }
+    wr16(pg1, 16, PAGE_SIZE)
+    pg1[18] = 1
+    pg1[19] = 1
+    pg1[20] = 0
+    pg1[21] = 64
+    pg1[22] = 32
+    pg1[23] = 32
+    db[0].change = db[0].change + 1
+    wr32(pg1, 24, db[0].change)
+    wr32(pg1, 28, db[0].page_count)
+    wr32(pg1, 32, db[0].freelist)
+    wr32(pg1, 36, db[0].nfree)
+    wr32(pg1, 40, db[0].cookie)
+    wr32(pg1, 44, 4)          # schema format number
+    wr32(pg1, 48, 0)          # suggested cache size
+    wr32(pg1, 52, db[0].largest)
+    wr32(pg1, 56, 1)          # text encoding: UTF-8
+    wr32(pg1, 60, 0)          # user version
+    wr32(pg1, 64, 0)          # incremental vacuum
+    wr32(pg1, 68, 0)          # application id
+    wr32(pg1, 92, db[0].change)  # version-valid-for matches change counter
+    wr32(pg1, 96, 0)          # write library version
+    pager_dirty(db, 1)
+}
+
+# ============================================================================
+# Page cache
+# ============================================================================
+
+# Return a pointer to the cached buffer for pageno, reading it from disk if
+# needed (evicting the next slot first, writing it back if dirty).
+# NOTE: the returned pointer is only valid until the next pager call that
+# loads a different page — re-fetch after nested pager operations.
+export function pager_get(db: ptr<DbFile>, pageno: i32) -> ptr<u8> {
+    let mut i: i32 = 0
+    while i < db[0].ncache {
+        if db[0].pages[i].valid == 1 and db[0].pages[i].pageno == pageno {
+            return db[0].pages[i].data
+        }
+        i = i + 1
+    }
+    let slot: i32 = db[0].next_slot
+    db[0].next_slot = db[0].next_slot + 1
+    if db[0].next_slot >= db[0].ncache {
+        db[0].next_slot = 0
+    }
+    let mut p: Page = db[0].pages[slot]
+    if p.valid == 1 and p.dirty == 1 {
+        # write back the evicted page
+        let off: i64 = (p.pageno - 1) * PAGE_SIZE
+        fseek(db[0].fp, off, 0)
+        fwrite(p.data, PAGE_SIZE, 1, db[0].fp)
+    }
+    db[0].pages[slot].valid = 1
+    db[0].pages[slot].dirty = 0
+    db[0].pages[slot].pageno = pageno
+    memset(db[0].pages[slot].data, 0, PAGE_SIZE)
+    let off2: i64 = (pageno - 1) * PAGE_SIZE
+    fseek(db[0].fp, off2, 0)
+    let rd: i64 = fread(db[0].pages[slot].data, 1, PAGE_SIZE, db[0].fp)
+    return db[0].pages[slot].data
+}
+
+export function pager_dirty(db: ptr<DbFile>, pageno: i32) {
+    let mut i: i32 = 0
+    while i < db[0].ncache {
+        if db[0].pages[i].valid == 1 and db[0].pages[i].pageno == pageno {
+            db[0].pages[i].dirty = 1
+            return
+        }
+        i = i + 1
+    }
+}
+
+# Allocate a page: pop from the free list or extend the file. Never page 1.
+export function pager_alloc(db: ptr<DbFile>) -> i32 {
+    if db[0].nfree > 0 and db[0].freelist > 0 {
+        let head: i32 = db[0].freelist
+        let mut pg: ptr<u8> = pager_get(db, head)
+        db[0].freelist = rd32(pg, 0)
+        db[0].nfree = db[0].nfree - 1
+        # zero the recycled page so the b-tree's fresh-page check never
+        # misreads stale bytes (e.g. a chain link whose low byte is 5/13)
+        memset(pg, 0, PAGE_SIZE)
+        pager_dirty(db, head)
+        hdr_write(db)
+        return head
+    }
+    db[0].page_count = db[0].page_count + 1
+    if db[0].page_count > db[0].largest {
+        db[0].largest = db[0].page_count
+    }
+    hdr_write(db)
+    return db[0].page_count
+}
+
+# Return a page to the free list (its first 4 bytes become the chain link).
+export function pager_free(db: ptr<DbFile>, pageno: i32) {
+    if pageno <= 1 {
+        return
+    }
+    let mut pg: ptr<u8> = pager_get(db, pageno)
+    wr32(pg, 0, db[0].freelist)
+    pager_dirty(db, pageno)
+    db[0].freelist = pageno
+    db[0].nfree = db[0].nfree + 1
+    hdr_write(db)
+}
+
+export function pager_flush(db: ptr<DbFile>) {
+    let mut i: i32 = 0
+    while i < db[0].ncache {
+        let mut p: Page = db[0].pages[i]
+        if p.valid == 1 and p.dirty == 1 {
+            let off: i64 = (p.pageno - 1) * PAGE_SIZE
+            fseek(db[0].fp, off, 0)
+            fwrite(p.data, PAGE_SIZE, 1, db[0].fp)
+            db[0].pages[i].dirty = 0
+        }
+        i = i + 1
+    }
+    fflush(db[0].fp)
+}
+
+export function pager_close(db: ptr<DbFile>) {
+    if db[0].ok == 1 {
+        pager_flush(db)
+        fclose(db[0].fp)
+        db[0].fp = null
+        db[0].ok = 0
+    }
+}
