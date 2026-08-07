@@ -127,7 +127,10 @@ export struct Vm {
     acc: array<AggAcc, 8>,     # accumulator bank for the group being emitted
     rows: array<Row, 200>,     # result rows produced during execution
     sortord: array<i32, 200>,  # ORDER BY permutation (only i32s are swapped)
-    sortkeys: array<Value, 1600>
+    sortkeys: array<Value, 1600>,
+    nrestrict: i32,            # length of the index-restricted scan list
+    rpos: i32,                 # position in the restricted scan
+    restrict: array<i32, 200>  # row indices the scan visits (index lookup)
 }
 
 function emit(prog: ptr<Program>, op: i32, p1: i32, p2: i32, p3: i32) -> i32 {
@@ -845,8 +848,10 @@ function vm_sort(vm: ptr<Vm>, descs: ptr<i32>, nkeys: i32) {
 
 # execute a compiled program against prepared VM state; fills res[0..nres)
 # with result rows. Only scalar fields are reset, so a program + VM can be
-# executed repeatedly (sqlite3_prepare + sqlite3_step semantics).
-export function vdbe_run(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+# executed repeatedly (sqlite3_prepare + sqlite3_step semantics). restr is an
+# optional list of row indices (from an index lookup) that the scan visits
+# instead of the whole table — NULL/0 for a full scan.
+export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32) -> i32 {
     nres[0] = 0
     vm[0].pc = 0
     vm[0].sp = 0
@@ -859,6 +864,13 @@ export function vdbe_run(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr
     vm[0].mbase = 0
     vm[0].mcnt = 0
     vm[0].mcur = 0
+    vm[0].rpos = 0 - 1
+    vm[0].nrestrict = nrestr
+    let mut ri: i32 = 0
+    while ri < nrestr and ri < 200 {
+        vm[0].restrict[ri] = restr[ri]
+        ri = ri + 1
+    }
     if ti >= 0 {
         vm[0].row_count = db[0].tables[ti].row_count
     } else {
@@ -884,11 +896,24 @@ export function vdbe_run(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr
         # dispatch ordered by execution frequency: scan/loop opcodes first so
         # hot instructions pay as few failed checks as possible
         if op == OP_NEXT_ROW {
-            vm[0].cur = vm[0].cur + 1
-            if vm[0].cur >= vm[0].row_count {
-                vm[0].pc = ins.p1
+            if vm[0].nrestrict > 0 {
+                # index-restricted scan: walk the row-index list instead of
+                # the whole table (cur stays a true row index, so OP_COLUMN
+                # and the group machinery are untouched)
+                vm[0].rpos = vm[0].rpos + 1
+                if vm[0].rpos >= vm[0].nrestrict {
+                    vm[0].pc = ins.p1
+                } else {
+                    vm[0].cur = vm[0].restrict[vm[0].rpos]
+                    vm[0].pc = vm[0].pc + 1
+                }
             } else {
-                vm[0].pc = vm[0].pc + 1
+                vm[0].cur = vm[0].cur + 1
+                if vm[0].cur >= vm[0].row_count {
+                    vm[0].pc = ins.p1
+                } else {
+                    vm[0].pc = vm[0].pc + 1
+                }
             }
         } elif op == OP_COLUMN {
             stk_push(vm, db[0].tables[ti].rows[vm[0].cur].cells[ins.p1])
@@ -1055,8 +1080,9 @@ export function vdbe_run(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr
 }
 
 # entry point: resolve columns, compile, execute (mirrors exec_select_tree's
-# contract: takes the same args, resolves the select's own trees internally)
-export function exec_select_vdbe(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+# contract: takes the same args, resolves the select's own trees internally).
+# restr/nrestr optionally restrict the scan to an index lookup's row indices.
+export function exec_select_vdbe_r(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<Row>, res_cap: i32, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32) -> i32 {
     nres[0] = 0
     let mut ti: i32 = 0 - 1
     if resolve_select(db, p, sel, &ti) != 0 {
@@ -1072,5 +1098,15 @@ export function exec_select_vdbe(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
         return 1
     }
     let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0 }
-    return vdbe_run(db, ti, &prog, &vm, res, res_cap, nres)
+    return vdbe_run_r(db, ti, &prog, &vm, res, res_cap, nres, restr, nrestr)
+}
+
+# plain (full-scan) entry point, kept for the benchmark and older callers
+export function exec_select_vdbe(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+    return exec_select_vdbe_r(db, p, sel, res, res_cap, nres, null, 0)
+}
+
+# plain (full-scan) run, kept for the benchmark and older callers
+export function vdbe_run(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+    return vdbe_run_r(db, ti, prog, vm, res, res_cap, nres, null, 0)
 }

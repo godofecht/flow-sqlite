@@ -14,6 +14,8 @@ export const ST_DELETE: i32 = 6
 export const ST_BEGIN: i32 = 7
 export const ST_COMMIT: i32 = 8
 export const ST_ROLLBACK: i32 = 9
+export const ST_CREATE_INDEX: i32 = 10
+export const ST_DROP_INDEX: i32 = 11
 
 # ---- Expression node kinds ----
 export const EX_LITERAL: i32 = 0
@@ -116,6 +118,18 @@ export struct DropStmt {
     table: NameBuf
 }
 
+export struct CreateIndexStmt {
+    name: NameBuf,
+    table: NameBuf,
+    col_count: i32,
+    cols: array<NameBuf, 8>,   # indexed column names
+    unique: i32
+}
+
+export struct DropIndexStmt {
+    name: NameBuf
+}
+
 export struct UpdateStmt {
     table: NameBuf,
     col_count: i32,
@@ -139,5 +153,7 @@ export struct Stmt {
     select: SelectStmt,
     drop: DropStmt,
     update: UpdateStmt,
-    delete: DeleteStmt
+    delete: DeleteStmt,
+    create_index: CreateIndexStmt,
+    drop_index: DropIndexStmt
 }

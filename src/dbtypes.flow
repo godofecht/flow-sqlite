@@ -14,6 +14,7 @@ import sqlite.ast { NameBuf, ColDef, Expr, SelectStmt, EX_COLUMN, EX_BINARY, EX_
 import sqlite.parser { Parser }
 
 export const MAX_TABLES: i32 = 8
+export const MAX_INDEXES: i32 = 8
 export const MAX_ROWS: i32 = 200
 
 export struct Row {
@@ -32,9 +33,23 @@ export struct Table {
     schema_rowid: i64   # rowid of this table's row in the page-1 catalog
 }
 
+# A secondary index: a separate b-tree (see idxtree.flow) keyed by the
+# sort-order-preserving encoding of the indexed columns plus the rowid.
+export struct Index {
+    name: NameBuf,
+    table: NameBuf,         # the table this index is on
+    col_count: i32,
+    cols: array<i32, 8>,    # column indices into the table
+    unique: i32,
+    rootpage: i32,          # root page of the index b-tree
+    schema_rowid: i64       # rowid of this index's row in the page-1 catalog
+}
+
 export struct Database {
     table_count: i32,
     tables: array<Table, 8>,
+    index_count: i32,
+    indexes: array<Index, 8>,
     seq: i64,           # next catalog rowid
     file: DbFile,       # the pager (on-disk pages)
     txn: i32,           # 1 while an explicit BEGIN..COMMIT transaction is open
@@ -45,6 +60,7 @@ export function db_init(db: ptr<Database>) {
     # tables/err arrays are zero-initialized by the struct literal; only
     # reset the mutable counters here (C cannot reassign whole arrays).
     db[0].table_count = 0
+    db[0].index_count = 0
     db[0].seq = 1
     db[0].txn = 0
     db[0].err[0] = 0
@@ -59,6 +75,17 @@ export function find_table(db: ptr<Database>, name: ptr<u8>) -> i32 {
     let mut i: i32 = 0
     while i < db[0].table_count {
         if buf_eq_ci(name, db[0].tables[i].name.b) == 1 {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+export function find_index(db: ptr<Database>, name: ptr<u8>) -> i32 {
+    let mut i: i32 = 0
+    while i < db[0].index_count {
+        if buf_eq_ci(name, db[0].indexes[i].name.b) == 1 {
             return i
         }
         i = i + 1

@@ -1,0 +1,1058 @@
+# idxtree.flow — index b-trees keyed by sort-order-preserving key records
+# SQLite-style index b-trees (fileformat2.html §1.5): leaf pages (type 10)
+# hold [varint payload_len][payload] cells where the payload IS the full
+# index key (encoded index columns + rowid); interior pages (type 2) hold
+# [4-byte child][varint key_len][key bytes] cells plus a right-most child
+# pointer. Ordering is memcmp on the encoded keys, so the tree's logical
+# order matches SQLite's index key order.
+#
+# Key encoding (sort-order preserving — memcmp(enc(a), enc(b)) < 0 iff a < b):
+#   NULL  -> 0x00
+#   INT   -> 0x01 + 8-byte two's-complement BE with the high bit flipped
+#   REAL  -> 0x02 + IEEE-754 BE with the standard float-to-sortable transform
+#   TEXT  -> 0x03 + varint(len) + bytes + 0x00   (trailing 0x00 so no key is
+#            a prefix of another)
+#   BLOB  -> 0x04 + varint(len) + bytes + 0x00   (engine stores none yet)
+# The rowid is appended as a final INT column, so every entry key is unique
+# and entries with equal index-column values sort by rowid (like SQLite).
+#
+# The tree structure mirrors btree.flow (the table b-tree): cells are placed
+# at the bottom of the content area, splits are half/half, interior cells
+# carry the largest key of their left subtree as separator, deletes remove
+# pointer entries without rebalancing.
+
+import sqlite.pager {
+    DbFile, pager_get, pager_dirty, pager_alloc, pager_free,
+    PAGE_SIZE, rd16, rd32, wr16, wr32
+}
+import sqlite.record { put_varint, get_varint }
+import sqlite.value { Value, TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, TYPE_BLOB }
+
+extern {
+    function memmove(dst: ptr<u8>, src: ptr<u8>, n: i64) -> ptr<u8>
+    function memcmp(a: ptr<u8>, b: ptr<u8>, n: i64) -> i32
+    function memcpy(dst: ptr<u8>, src: ptr<u8>, n: i64) -> ptr<u8>
+}
+
+export const ITYPE_LEAF: i32 = 10
+export const ITYPE_INT: i32 = 2
+export const MAX_KEY: i32 = 700
+
+# ============================================================================
+# Page header accessors (index pages are never page 1, so b_off is always 0)
+# ============================================================================
+
+function i_count(pg: ptr<u8>, off: i32) -> i32 {
+    return rd16(pg, off + 3)
+}
+
+function i_content(pg: ptr<u8>, off: i32) -> i32 {
+    return rd16(pg, off + 5)
+}
+
+function i_right(pg: ptr<u8>, off: i32) -> i32 {
+    return rd32(pg, off + 8)
+}
+
+function i_ptr(pg: ptr<u8>, off: i32, hs: i32, i: i32) -> i32 {
+    return rd16(pg, off + hs + 2 * i)
+}
+
+function i_set_count(pg: ptr<u8>, off: i32, c: i32) {
+    wr16(pg, off + 3, c)
+}
+
+function i_set_content(pg: ptr<u8>, off: i32, c: i32) {
+    wr16(pg, off + 5, c)
+}
+
+function i_set_right(pg: ptr<u8>, off: i32, r: i32) {
+    wr32(pg, off + 8, r)
+}
+
+function i_set_ptr(pg: ptr<u8>, off: i32, hs: i32, i: i32, v: i32) {
+    wr16(pg, off + hs + 2 * i, v)
+}
+
+function i_err(db: ptr<DbFile>, msg: string) {
+    let mut i: i32 = 0
+    let p: ptr<u8> = msg
+    while i < 127 {
+        let c: i32 = p[i] as i32
+        if c == 0 {
+            break
+        }
+        db[0].err[i] = p[i]
+        i = i + 1
+    }
+    db[0].err[i] = 0
+}
+
+# reset content-area start to the LOWEST cell address (or page size if empty)
+function i_refresh_content(pg: ptr<u8>, off: i32, hs: i32) {
+    let n: i32 = i_count(pg, off)
+    if n == 0 {
+        i_set_content(pg, off, PAGE_SIZE)
+        return
+    }
+    let mut lo: i32 = i_ptr(pg, off, hs, 0)
+    let mut i: i32 = 1
+    while i < n {
+        let p: i32 = i_ptr(pg, off, hs, i)
+        if p < lo {
+            lo = p
+        }
+        i = i + 1
+    }
+    i_set_content(pg, off, lo)
+}
+
+# ============================================================================
+# Key encoding (sort-order preserving)
+# ============================================================================
+
+export function ikey_put_int(dst: ptr<u8>, cap: i32, pos: i32, v: i64) -> i32 {
+    if pos + 9 > cap {
+        return pos
+    }
+    dst[pos] = 1
+    let mut i: i32 = 0
+    while i < 8 {
+        let shift: i64 = 8 * (7 - i) as i64
+        let byte: i64 = (v >> shift) & 255
+        dst[pos + 1 + i] = byte as u8
+        i = i + 1
+    }
+    # flip the high bit of the first payload byte (order-preserving)
+    let b: i32 = dst[pos + 1] as i32
+    if b < 128 {
+        dst[pos + 1] = (b + 128) as u8
+    } else {
+        dst[pos + 1] = (b - 128) as u8
+    }
+    return pos + 9
+}
+
+export function ikey_put_real(dst: ptr<u8>, cap: i32, pos: i32, v: f64) -> i32 {
+    if pos + 9 > cap {
+        return pos
+    }
+    dst[pos] = 2
+    let mut le: array<u8, 8> = []
+    let p: ptr<u8> = &v
+    memcpy(le, p, 8)
+    # interpret the 8 bytes as a little-endian u64
+    let mut bits: u64 = 0
+    let mut i: i32 = 7
+    while i >= 0 {
+        bits = bits * 256 + (le[i] as u64)
+        i = i - 1
+    }
+    # float-to-sortable transform: positives get the sign bit set, negatives
+    # get every bit flipped (NOT x == MAX - x in u64 arithmetic)
+    let mut tb: u64 = 0
+    if (bits & 0x8000000000000000) == 0 {
+        tb = bits | 0x8000000000000000
+    } else {
+        tb = 0xFFFFFFFFFFFFFFFF - bits
+    }
+    # write big-endian
+    i = 7
+    while i >= 0 {
+        dst[pos + 1 + i] = (tb % 256) as u8
+        tb = tb / 256
+        i = i - 1
+    }
+    return pos + 9
+}
+
+export function ikey_put_text(dst: ptr<u8>, cap: i32, pos: i32, txt: ptr<u8>, len: i32) -> i32 {
+    # capacity first, like ikey_put_int/ikey_put_real: on overflow return pos
+    # unchanged so the caller's key isn't silently corrupted
+    if pos + 1 + 10 + len > cap {
+        return pos
+    }
+    dst[pos] = 3
+    let mut p: i32 = pos + 1
+    p = p + put_varint(dst + p, len as u64)
+    let mut j: i32 = 0
+    while j < len {
+        dst[p + j] = txt[j]
+        j = j + 1
+    }
+    dst[p + len] = 0   # terminator: no key is a prefix of another
+    return p + len + 1
+}
+
+export function ikey_put_value(dst: ptr<u8>, cap: i32, pos: i32, v: Value) -> i32 {
+    if v.t == TYPE_NULL {
+        if pos + 1 <= cap {
+            dst[pos] = 0
+            return pos + 1
+        }
+        return pos
+    }
+    if v.t == TYPE_INTEGER {
+        return ikey_put_int(dst, cap, pos, v.i)
+    }
+    if v.t == TYPE_REAL {
+        return ikey_put_real(dst, cap, pos, v.r)
+    }
+    if v.t == TYPE_TEXT {
+        return ikey_put_text(dst, cap, pos, v.txt, v.tlen)
+    }
+    if v.t == TYPE_BLOB {
+        dst[pos] = 4
+        return pos + 1
+    }
+    return pos
+}
+
+# does entry (elen bytes) start with prefix (plen bytes)?
+export function ikey_prefix(entry: ptr<u8>, elen: i32, prefix: ptr<u8>, plen: i32) -> i32 {
+    if elen < plen {
+        return 0
+    }
+    if memcmp(entry, prefix, plen as i64) == 0 {
+        return 1
+    }
+    return 0
+}
+
+# decode the rowid stored at the END of an index entry. The entry is the
+# encoded index columns followed by the rowid as a final INT column
+# [0x01][8 payload bytes with the high bit flipped]; the rowid is located at
+# elen - 9 regardless of how many index columns precede it.
+export function ikey_rowid_of_entry(entry: ptr<u8>, elen: i32) -> i64 {
+    if elen < 9 or entry[elen - 9] != 1 {
+        return 0
+    }
+    let mut v: i64 = 0
+    let mut i: i32 = 0
+    while i < 8 {
+        v = (v << 8) | (entry[elen - 8 + i] as i64)
+        i = i + 1
+    }
+    # flip the high bit back
+    let b: i32 = entry[elen - 8] as i32
+    if b < 128 {
+        v = v - 0x8000000000000000
+    } else {
+        v = v + 0x8000000000000000
+    }
+    return v
+}
+
+# ============================================================================
+# Cell build / decode
+# ============================================================================
+
+# leaf index cell: [varint payload_len][payload (the key itself)]
+function ileaf_cell_build(dst: ptr<u8>, cap: i32, key: ptr<u8>, klen: i32) -> i32 {
+    let mut pos: i32 = put_varint(dst, klen as u64)
+    let mut j: i32 = 0
+    while j < klen and j + pos < cap {
+        dst[pos + j] = key[j]
+        j = j + 1
+    }
+    return pos + j
+}
+
+# interior index cell: [4-byte left child][varint key_len][key bytes]
+function iint_cell_build(dst: ptr<u8>, cap: i32, child: i32, key: ptr<u8>, klen: i32) -> i32 {
+    if 4 + klen + 10 > cap {
+        return 4
+    }
+    wr32(dst, 0, child)
+    let mut pos: i32 = 4 + put_varint(dst + 4, klen as u64)
+    let mut j: i32 = 0
+    while j < klen {
+        dst[pos + j] = key[j]
+        j = j + 1
+    }
+    return pos + klen
+}
+
+# copy an interior cell's key bytes into dst; returns the key length
+function iint_key_copy(pg: ptr<u8>, off: i32, i: i32, dst: ptr<u8>, cap: i32) -> i32 {
+    let oi: i32 = i_ptr(pg, off, 12, i)
+    let mut kl: u64 = 0
+    let vlen: i32 = get_varint(pg + oi + 4, &kl)
+    let l: i32 = kl as i32
+    let mut n: i32 = l
+    if n > cap {
+        n = cap
+    }
+    let mut j: i32 = 0
+    while j < n {
+        dst[j] = pg[oi + 4 + vlen + j]
+        j = j + 1
+    }
+    return l
+}
+
+# memcmp-style compare of leaf cell i's key against (key, klen)
+function ileaf_key_cmp(pg: ptr<u8>, off: i32, i: i32, key: ptr<u8>, klen: i32) -> i32 {
+    let oi: i32 = i_ptr(pg, off, 8, i)
+    let mut pl: u64 = 0
+    let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+    let l: i32 = pl as i32
+    let mut n: i32 = l
+    if klen < n {
+        n = klen
+    }
+    let r: i32 = memcmp(pg + pos, key, n as i64)
+    if r < 0 {
+        return 0 - 1
+    }
+    if r > 0 {
+        return 1
+    }
+    if l < klen {
+        return 0 - 1
+    }
+    if l > klen {
+        return 1
+    }
+    return 0
+}
+
+function iint_key_cmp(pg: ptr<u8>, off: i32, i: i32, key: ptr<u8>, klen: i32) -> i32 {
+    let oi: i32 = i_ptr(pg, off, 12, i)
+    let mut kl: u64 = 0
+    let vlen: i32 = get_varint(pg + oi + 4, &kl)
+    let l: i32 = kl as i32
+    let mut n: i32 = l
+    if klen < n {
+        n = klen
+    }
+    let r: i32 = memcmp(pg + oi + 4 + vlen, key, n as i64)
+    if r < 0 {
+        return 0 - 1
+    }
+    if r > 0 {
+        return 1
+    }
+    if l < klen {
+        return 0 - 1
+    }
+    if l > klen {
+        return 1
+    }
+    return 0
+}
+
+function iint_child(pg: ptr<u8>, off: i32, i: i32) -> i32 {
+    return rd32(pg, i_ptr(pg, off, 12, i))
+}
+
+# total byte length of a cell, derived by decoding it
+function ileaf_cell_len(pg: ptr<u8>, off: i32, i: i32) -> i32 {
+    let oi: i32 = i_ptr(pg, off, 8, i)
+    let mut pl: u64 = 0
+    let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+    return pos - oi + (pl as i32)
+}
+
+function iint_cell_len(pg: ptr<u8>, off: i32, i: i32) -> i32 {
+    let oi: i32 = i_ptr(pg, off, 12, i)
+    let mut kl: u64 = 0
+    let vlen: i32 = get_varint(pg + oi + 4, &kl)
+    return 4 + vlen + (kl as i32)
+}
+
+# ============================================================================
+# Cell insertion / removal (mirror btree.flow)
+# ============================================================================
+
+function i_insert_cell(pg: ptr<u8>, off: i32, hs: i32, k: i32, cell: ptr<u8>, clen: i32, n: i32) -> i32 {
+    let content: i32 = i_content(pg, off)
+    if content - clen < off + hs + 2 * (n + 1) + 2 {
+        return 1
+    }
+    let mut i: i32 = n - 1
+    while i >= k {
+        i_set_ptr(pg, off, hs, i + 1, i_ptr(pg, off, hs, i))
+        i = i - 1
+    }
+    let mut j: i32 = 0
+    while j < clen {
+        pg[content - clen + j] = cell[j]
+        j = j + 1
+    }
+    i_set_ptr(pg, off, hs, k, content - clen)
+    i_set_count(pg, off, n + 1)
+    i_refresh_content(pg, off, hs)
+    return 0
+}
+
+# copy n bytes (C arrays cannot be assigned directly)
+function i_key_copy(dst: ptr<u8>, src: ptr<u8>, n: i32) {
+    let mut j: i32 = 0
+    while j < n {
+        dst[j] = src[j]
+        j = j + 1
+    }
+}
+
+function i_remove_cell(pg: ptr<u8>, off: i32, hs: i32, k: i32, n: i32) {
+    let mut i: i32 = k
+    while i < n - 1 {
+        i_set_ptr(pg, off, hs, i, i_ptr(pg, off, hs, i + 1))
+        i = i + 1
+    }
+    i_set_count(pg, off, n - 1)
+    i_refresh_content(pg, off, hs)
+}
+
+# copy cells [a..b) from src into dst page in logical order
+function i_copy_cells(dst_pg: ptr<u8>, off_dst: i32, src_pg: ptr<u8>, off_src: i32, hs: i32, is_leaf: i32, a: i32, b: i32) -> i32 {
+    if a >= b {
+        i_set_count(dst_pg, off_dst, 0)
+        return PAGE_SIZE
+    }
+    let mut pos: i32 = PAGE_SIZE
+    let mut idx: i32 = 0
+    let mut i: i32 = a
+    while i < b {
+        let oi: i32 = i_ptr(src_pg, off_src, hs, i)
+        let mut sl: i32 = 0
+        if is_leaf == 1 {
+            sl = ileaf_cell_len(src_pg, off_src, i)
+        } else {
+            sl = iint_cell_len(src_pg, off_src, i)
+        }
+        pos = pos - sl
+        let mut j: i32 = 0
+        while j < sl {
+            dst_pg[pos + j] = src_pg[oi + j]
+            j = j + 1
+        }
+        i_set_ptr(dst_pg, off_dst, hs, idx, pos)
+        idx = idx + 1
+        i = i + 1
+    }
+    i_set_count(dst_pg, off_dst, b - a)
+    return pos
+}
+
+# Rebuild an interior page from the replacement sequence of a parent whose
+# middle child just split: [0..k) old-cells + cellA + cellB + [k+1..n2) old.
+function i_build_seq(dstp: ptr<u8>, offd: i32, pg: ptr<u8>, off: i32, hs: i32, k: i32, a: i32, b: i32, cellA: ptr<u8>, clenA: i32, cellB: ptr<u8>, clenB: i32) -> i32 {
+    let mut pos: i32 = PAGE_SIZE
+    let mut idx: i32 = 0
+    let mut i: i32 = a
+    while i < b {
+        let mut sl: i32 = 0
+        let mut srcp: i32 = 0
+        let mut is_new: i32 = 0
+        if i < k {
+            srcp = i_ptr(pg, off, hs, i)
+            sl = iint_cell_len(pg, off, i)
+        } elif i == k {
+            srcp = 0
+            sl = clenA
+            is_new = 1
+        } elif i == k + 1 {
+            srcp = 0
+            sl = clenB
+            is_new = 2
+        } else {
+            srcp = i_ptr(pg, off, hs, i - 1)
+            sl = iint_cell_len(pg, off, i - 1)
+        }
+        pos = pos - sl
+        let mut j2: i32 = 0
+        if is_new == 0 {
+            while j2 < sl {
+                dstp[pos + j2] = pg[srcp + j2]
+                j2 = j2 + 1
+            }
+        } elif is_new == 1 {
+            while j2 < sl {
+                dstp[pos + j2] = cellA[j2]
+                j2 = j2 + 1
+            }
+        } else {
+            while j2 < sl {
+                dstp[pos + j2] = cellB[j2]
+                j2 = j2 + 1
+            }
+        }
+        i_set_ptr(dstp, offd, hs, idx, pos)
+        idx = idx + 1
+        i = i + 1
+    }
+    i_set_count(dstp, offd, b - a)
+    return pos
+}
+
+# ============================================================================
+# Insert (splits propagate upward; root split handled by idx_insert)
+# ============================================================================
+
+struct ISplit {
+    did: i32,
+    pg: i32,
+    key: array<u8, 700>,
+    klen: i32
+}
+
+function idx_ins(db: ptr<DbFile>, pageno: i32, key: ptr<u8>, klen: i32, sp: ptr<ISplit>) -> i32 {
+    let mut pg: ptr<u8> = pager_get(db, pageno)
+    let off: i32 = 0
+    let mut typ: i32 = pg[off]
+    if typ != ITYPE_LEAF and typ != ITYPE_INT {
+        # a freshly allocated page: initialize it as an empty index leaf
+        pg[off] = ITYPE_LEAF
+        i_set_count(pg, off, 0)
+        i_set_content(pg, off, PAGE_SIZE)
+        pager_dirty(db, pageno)
+        typ = ITYPE_LEAF
+    }
+    if typ == ITYPE_LEAF {
+        let hs: i32 = 8
+        let n: i32 = i_count(pg, off)
+        let mut k: i32 = 0
+        while k < n {
+            if ileaf_key_cmp(pg, off, k, key, klen) >= 0 {
+                break
+            }
+            k = k + 1
+        }
+        let mut cell: array<u8, 800> = []
+        let clen: i32 = ileaf_cell_build(cell, 800, key, klen)
+        let content: i32 = i_content(pg, off)
+        if content - clen >= off + hs + 2 * (n + 1) + 2 {
+            let r: i32 = i_insert_cell(pg, off, hs, k, cell, clen, n)
+            if r != 0 {
+                i_err(db, "index page overflow")
+                return 1
+            }
+            pager_dirty(db, pageno)
+            return 0
+        }
+        # ---- split the leaf ----
+        let mut mid: i32 = n / 2
+        if mid < 1 {
+            mid = 1
+        }
+        let np: i32 = pager_alloc(db)
+        pg = pager_get(db, pageno)
+        let mut npg: ptr<u8> = pager_get(db, np)
+        pg = pager_get(db, pageno)
+        let noff: i32 = 0
+        npg[noff] = ITYPE_LEAF
+        let content2: i32 = i_copy_cells(npg, noff, pg, off, hs, 1, mid, n)
+        i_set_content(npg, noff, content2)
+        pager_dirty(db, np)
+        # old page keeps cells [0..mid); truncation must be marked dirty (the
+        # page may have been flushed clean at a statement boundary)
+        pg = pager_get(db, pageno)
+        i_set_count(pg, off, mid)
+        i_refresh_content(pg, off, hs)
+        pager_dirty(db, pageno)
+        # separator = largest key in the lower half (cell mid - 1). The key
+        # of a LEAF cell is its payload, read past the varint length prefix.
+        let mut sep: array<u8, 700> = []
+        let mut oi: i32 = i_ptr(pg, off, 8, mid - 1)
+        let mut pl: u64 = 0
+        let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+        let mut n2c: i32 = 0
+        while n2c < (pl as i32) and n2c < 700 {
+            sep[n2c] = pg[pos + n2c]
+            n2c = n2c + 1
+        }
+        sp[0].did = 1
+        sp[0].pg = np
+        i_key_copy(sp[0].key, sep, 700)
+        sp[0].klen = pl as i32
+        # insert the pending cell into the left (old) or right (new) page
+        let cmpsep: i32 = keycmp_raw(key, klen, sp[0].key, sp[0].klen)
+        if cmpsep < 0 {
+            let n2: i32 = mid
+            let mut k2: i32 = 0
+            while k2 < n2 {
+                if ileaf_key_cmp(pg, off, k2, key, klen) >= 0 {
+                    break
+                }
+                k2 = k2 + 1
+            }
+            let r: i32 = i_insert_cell(pg, off, hs, k2, cell, clen, n2)
+            if r != 0 {
+                i_err(db, "index page overflow")
+                return 1
+            }
+            pager_dirty(db, pageno)
+        } else {
+            npg = pager_get(db, np)
+            let n3: i32 = n - mid
+            let mut k3: i32 = 0
+            while k3 < n3 {
+                if ileaf_key_cmp(npg, noff, k3, key, klen) >= 0 {
+                    break
+                }
+                k3 = k3 + 1
+            }
+            let r: i32 = i_insert_cell(npg, noff, hs, k3, cell, clen, n3)
+            if r != 0 {
+                i_err(db, "index page overflow")
+                return 1
+            }
+            pager_dirty(db, np)
+        }
+        return 0
+    }
+    # ---- interior ----
+    let hs: i32 = 12
+    let n: i32 = i_count(pg, off)
+    let mut child: i32 = -1
+    let mut k: i32 = 0
+    let mut went_right: i32 = 0
+    while k < n {
+        if iint_key_cmp(pg, off, k, key, klen) >= 0 {
+            break
+        }
+        k = k + 1
+    }
+    if k >= n {
+        child = i_right(pg, off)
+        went_right = 1
+    } else {
+        child = iint_child(pg, off, k)
+    }
+    sp[0].did = 0
+    sp[0].pg = 0
+    sp[0].klen = 0
+    let rc: i32 = idx_ins(db, child, key, klen, sp)
+    if rc != 0 {
+        return 1
+    }
+    if sp[0].did == 0 {
+        return 0
+    }
+    # A child split: the child page X keeps its lower half, sp.pg is the new
+    # upper sibling N, sp.key is max(X) after the split.
+    let mut pkey: array<u8, 700> = []
+    i_key_copy(pkey, sp[0].key, 700)
+        let pklen: i32 = sp[0].klen
+    let ppg: i32 = sp[0].pg
+    sp[0].did = 0
+    sp[0].pg = 0
+    sp[0].klen = 0
+    pg = pager_get(db, pageno)
+    let n2: i32 = i_count(pg, off)
+    if went_right == 0 {
+        # cell k's key drops to pkey and a new cell (N, old_key_k) is
+        # inserted right after it
+        let mut oldkey: array<u8, 700> = []
+        let oldklen: i32 = iint_key_copy(pg, off, k, oldkey, 700)
+        let mut cellA: array<u8, 800> = []
+        let clenA: i32 = iint_cell_build(cellA, 800, child, pkey, pklen)
+        let mut cellB: array<u8, 800> = []
+        let clenB: i32 = iint_cell_build(cellB, 800, ppg, oldkey, oldklen)
+        i_remove_cell(pg, off, hs, k, n2)
+        let n3: i32 = n2 - 1
+        let content: i32 = i_content(pg, off)
+        if content - clenA - clenB < off + hs + 2 * (n3 + 2) + 2 {
+            # ---- the parent is full: split it by rebuilding both halves
+            # around the replacement sequence [0..k) + A + B + [k+1..n2)
+            let nseq: i32 = n3 + 2
+            let mut m: i32 = nseq / 2
+            if m < 1 {
+                m = 1
+            }
+            if m > nseq - 2 {
+                m = nseq - 2
+            }
+            let mut m_child: i32 = 0
+            let mut m_key: array<u8, 700> = []
+            let mut m_klen: i32 = 0
+            if m < k {
+                m_child = iint_child(pg, off, m)
+                m_klen = iint_key_copy(pg, off, m, m_key, 700)
+            } elif m == k {
+                m_child = child
+                i_key_copy(m_key, pkey, 700)
+                m_klen = pklen
+            } elif m == k + 1 {
+                m_child = ppg
+                i_key_copy(m_key, oldkey, 700)
+                m_klen = oldklen
+            } else {
+                m_child = iint_child(pg, off, m - 1)
+                m_klen = iint_key_copy(pg, off, m - 1, m_key, 700)
+            }
+            let old_right: i32 = i_right(pg, off)
+            # scratch page R mirrors the old page's layout so its content
+            # region can be copied straight into the old page
+            let rp: i32 = pager_alloc(db)
+            pg = pager_get(db, pageno)
+            let mut rpg: ptr<u8> = pager_get(db, rp)
+            pg = pager_get(db, pageno)
+            rpg[off] = ITYPE_INT
+            let rpos: i32 = i_build_seq(rpg, off, pg, off, hs, k, 0, m, cellA, clenA, cellB, clenB)
+            i_set_content(rpg, off, rpos)
+            pager_dirty(db, rp)
+            # install the lower half into the old page, then recycle R
+            memmove(pg + off, rpg + off, (PAGE_SIZE - off) as i64)
+            pager_dirty(db, pageno)
+            i_set_right(pg, off, m_child)
+            pager_free(db, rp)
+            # upper half in a fresh page
+            let np: i32 = pager_alloc(db)
+            pg = pager_get(db, pageno)
+            let mut npg: ptr<u8> = pager_get(db, np)
+            pg = pager_get(db, pageno)
+            let noff: i32 = 0
+            npg[noff] = ITYPE_INT
+            let npos: i32 = i_build_seq(npg, noff, pg, off, hs, k, m + 1, nseq, cellA, clenA, cellB, clenB)
+            i_set_content(npg, noff, npos)
+            i_set_right(npg, noff, old_right)
+            pager_dirty(db, np)
+            sp[0].did = 1
+            sp[0].pg = np
+            i_key_copy(sp[0].key, m_key, 700)
+            sp[0].klen = m_klen
+            return 0
+        }
+        let r: i32 = i_insert_cell(pg, off, hs, k, cellA, clenA, n3)
+        if r != 0 {
+            i_err(db, "index page overflow")
+            return 1
+        }
+        let r2: i32 = i_insert_cell(pg, off, hs, k + 1, cellB, clenB, n3 + 1)
+        if r2 != 0 {
+            i_err(db, "index page overflow")
+            return 1
+        }
+        pager_dirty(db, pageno)
+        return 0
+    }
+    # The child was the right-most child: append cell (child, pkey) and make
+    # N the new right-most child
+    let mut cell: array<u8, 800> = []
+    let clen: i32 = iint_cell_build(cell, 800, child, pkey, pklen)
+    let content: i32 = i_content(pg, off)
+    if content - clen < off + hs + 2 * (n2 + 1) + 2 {
+        # ---- split this interior page ----
+        let mut mid: i32 = n2 / 2
+        if mid < 1 {
+            mid = 1
+        }
+        let sep_child: i32 = iint_child(pg, off, mid)
+        let mut sep: array<u8, 700> = []
+        let seplen: i32 = iint_key_copy(pg, off, mid, sep, 700)
+        let np: i32 = pager_alloc(db)
+        pg = pager_get(db, pageno)
+        let mut npg: ptr<u8> = pager_get(db, np)
+        pg = pager_get(db, pageno)
+        let noff: i32 = 0
+        npg[noff] = ITYPE_INT
+        let right: i32 = i_right(pg, off)
+        let content2: i32 = i_copy_cells(npg, noff, pg, off, hs, 0, mid + 1, n2)
+        i_set_content(npg, noff, content2)
+        i_set_right(npg, noff, right)
+        pager_dirty(db, np)
+        # left page keeps cells [0..mid), right-most child = separator's child
+        pg = pager_get(db, pageno)
+        i_set_count(pg, off, mid)
+        i_set_right(pg, off, sep_child)
+        i_refresh_content(pg, off, hs)
+        pager_dirty(db, pageno)
+        sp[0].did = 1
+        sp[0].pg = np
+        i_key_copy(sp[0].key, sep, 700)
+        sp[0].klen = seplen
+        # the pending cell (child, pkey) has the largest key of this node, so
+        # it goes at the end of the right half
+        npg = pager_get(db, np)
+        let nn: i32 = n2 - mid - 1
+        let r: i32 = i_insert_cell(npg, noff, hs, nn, cell, clen, nn)
+        if r != 0 {
+            i_err(db, "index page overflow")
+            return 1
+        }
+        pager_dirty(db, np)
+        return 0
+    }
+    let r: i32 = i_insert_cell(pg, off, hs, n2, cell, clen, n2)
+    if r != 0 {
+        i_err(db, "index page overflow")
+        return 1
+    }
+    i_set_right(pg, off, ppg)
+    pager_dirty(db, pageno)
+    return 0
+}
+
+# memcmp-style compare of two raw key byte spans
+function keycmp_raw(a: ptr<u8>, alen: i32, b: ptr<u8>, blen: i32) -> i32 {
+    let mut n: i32 = alen
+    if blen < n {
+        n = blen
+    }
+    let r: i32 = memcmp(a, b, n as i64)
+    if r < 0 {
+        return 0 - 1
+    }
+    if r > 0 {
+        return 1
+    }
+    if alen < blen {
+        return 0 - 1
+    }
+    if alen > blen {
+        return 1
+    }
+    return 0
+}
+
+# Insert a key into the index tree rooted at `root`. Returns the (possibly
+# new) root page number, or a negative value on error.
+export function idx_insert(db: ptr<DbFile>, root: i32, key: ptr<u8>, klen: i32) -> i32 {
+    let mut sp: ISplit = ISplit { did: 0, pg: 0, key: [], klen: 0 }
+    let rc: i32 = idx_ins(db, root, key, klen, &sp)
+    if rc != 0 {
+        return 0 - 1
+    }
+    if sp.did == 1 {
+        # ordinary root split: new interior root with two children
+        let np: i32 = pager_alloc(db)
+        let mut npg: ptr<u8> = pager_get(db, np)
+        npg[0] = ITYPE_INT
+        let mut cell: array<u8, 800> = []
+        let clen: i32 = iint_cell_build(cell, 800, root, sp.key, sp.klen)
+        let content: i32 = PAGE_SIZE - clen
+        let mut j: i32 = 0
+        while j < clen {
+            npg[content + j] = cell[j]
+            j = j + 1
+        }
+        i_set_count(npg, 0, 1)
+        i_set_content(npg, 0, content)
+        i_set_ptr(npg, 0, 12, 0, content)
+        i_set_right(npg, 0, sp.pg)
+        pager_dirty(db, np)
+        return np
+    }
+    return root
+}
+
+# ============================================================================
+# Delete (leaf-only; no rebalance — key must match exactly, and every entry
+# key is unique thanks to the rowid suffix)
+# ============================================================================
+
+export function idx_delete(db: ptr<DbFile>, root: i32, key: ptr<u8>, klen: i32) -> i32 {
+    let mut pageno: i32 = root
+    while true {
+        let mut pg: ptr<u8> = pager_get(db, pageno)
+        if pg[0] == ITYPE_INT {
+            let n: i32 = i_count(pg, 0)
+            let mut child: i32 = -1
+            let mut k: i32 = 0
+            while k < n {
+                if iint_key_cmp(pg, 0, k, key, klen) >= 0 {
+                    child = iint_child(pg, 0, k)
+                    break
+                }
+                k = k + 1
+            }
+            if child < 0 {
+                child = i_right(pg, 0)
+            }
+            pageno = child
+        } else {
+            let n: i32 = i_count(pg, 0)
+            let mut k: i32 = -1
+            let mut i: i32 = 0
+            while i < n {
+                let c: i32 = ileaf_key_cmp(pg, 0, i, key, klen)
+                if c == 0 {
+                    k = i
+                    break
+                }
+                if c > 0 {
+                    break
+                }
+                i = i + 1
+            }
+            if k < 0 {
+                return 0   # not found: idempotent delete
+            }
+            remove_cell(pg, 0, 8, k, n)
+            pager_dirty(db, pageno)
+            return 0
+        }
+    }
+    return 0
+}
+
+# Free every page of the tree (used by DROP INDEX / DROP TABLE).
+export function idx_free_pages(db: ptr<DbFile>, pageno: i32) {
+    let pg: ptr<u8> = pager_get(db, pageno)
+    let typ: i32 = pg[0]
+    if typ == ITYPE_INT {
+        let n: i32 = i_count(pg, 0)
+        let mut i: i32 = 0
+        while i < n {
+            let child: i32 = iint_child(pg, 0, i)
+            idx_free_pages(db, child)
+            i = i + 1
+        }
+        idx_free_pages(db, i_right(pg, 0))
+    }
+    pager_free(db, pageno)
+}
+
+# ============================================================================
+# Cursor (in-order traversal + seek)
+# ============================================================================
+
+export struct IFrame {
+    pg: i32,
+    cell: i32
+}
+
+export struct IdxCursor {
+    stk: array<IFrame, 16>,
+    depth: i32
+}
+
+function icur_push(cur: ptr<IdxCursor>, pageno: i32, cell: i32) {
+    cur[0].stk[cur[0].depth].pg = pageno
+    cur[0].stk[cur[0].depth].cell = cell
+    cur[0].depth = cur[0].depth + 1
+}
+
+# push the path to the leftmost leaf of the subtree rooted at p
+function idx_descend_leftmost(db: ptr<DbFile>, cur: ptr<IdxCursor>, p0: i32) {
+    let mut p: i32 = p0
+    while true {
+        let pg: ptr<u8> = pager_get(db, p)
+        if pg[0] == ITYPE_INT {
+            let n: i32 = i_count(pg, 0)
+            if n > 0 {
+                icur_push(cur, p, 1)
+                p = iint_child(pg, 0, 0)
+            } else {
+                icur_push(cur, p, 1)
+                p = i_right(pg, 0)
+            }
+        } else {
+            if i_count(pg, 0) > 0 {
+                icur_push(cur, p, 0)
+            }
+            break
+        }
+    }
+}
+
+export function idx_first(db: ptr<DbFile>, root: i32, cur: ptr<IdxCursor>) {
+    cur[0].depth = 0
+    idx_descend_leftmost(db, cur, root)
+}
+
+# position the cursor at the first entry whose key is >= (key, klen). An
+# empty tree (or a key past the end) leaves the cursor invalid.
+export function idx_seek(db: ptr<DbFile>, root: i32, key: ptr<u8>, klen: i32, cur: ptr<IdxCursor>) {
+    cur[0].depth = 0
+    let mut p: i32 = root
+    while true {
+        let pg: ptr<u8> = pager_get(db, p)
+        if pg[0] == ITYPE_INT {
+            let n: i32 = i_count(pg, 0)
+            let mut k: i32 = 0
+            while k < n {
+                if iint_key_cmp(pg, 0, k, key, klen) >= 0 {
+                    break
+                }
+                k = k + 1
+            }
+            if k < n {
+                icur_push(cur, p, k + 1)
+                p = iint_child(pg, 0, k)
+            } else {
+                icur_push(cur, p, n + 1)
+                p = i_right(pg, 0)
+            }
+        } else {
+            let n: i32 = i_count(pg, 0)
+            let mut k: i32 = 0
+            while k < n {
+                if ileaf_key_cmp(pg, 0, k, key, klen) >= 0 {
+                    break
+                }
+                k = k + 1
+            }
+            if k < n {
+                icur_push(cur, p, k)
+            }
+            break
+        }
+    }
+}
+
+export function idx_cur_valid(cur: ptr<IdxCursor>) -> i32 {
+    if cur[0].depth > 0 {
+        return 1
+    }
+    return 0
+}
+
+# advance to the next entry in key order; returns 0 when exhausted
+export function idx_next(db: ptr<DbFile>, cur: ptr<IdxCursor>) -> i32 {
+    while true {
+        let f: IFrame = cur[0].stk[cur[0].depth - 1]
+        let pg: ptr<u8> = pager_get(db, f.pg)
+        if pg[0] == ITYPE_LEAF {
+            let n: i32 = i_count(pg, 0)
+            if f.cell < n - 1 {
+                cur[0].stk[cur[0].depth - 1].cell = f.cell + 1
+                return 1
+            }
+            cur[0].depth = cur[0].depth - 1
+            if cur[0].depth == 0 {
+                return 0
+            }
+        } else {
+            let n: i32 = i_count(pg, 0)
+            if f.cell <= n {
+                let mut child: i32 = 0
+                if f.cell < n {
+                    child = iint_child(pg, 0, f.cell)
+                } else {
+                    child = i_right(pg, 0)
+                }
+                cur[0].stk[cur[0].depth - 1].cell = f.cell + 1
+                idx_descend_leftmost(db, cur, child)
+                return 1
+            }
+            cur[0].depth = cur[0].depth - 1
+            if cur[0].depth == 0 {
+                return 0
+            }
+        }
+    }
+    return 0
+}
+
+# copy the current entry's full key into dst; len receives its length
+export function idx_cur_key(db: ptr<DbFile>, cur: ptr<IdxCursor>, dst: ptr<u8>, cap: i32, len: ptr<i32>) {
+    let f: IFrame = cur[0].stk[cur[0].depth - 1]
+    let pg: ptr<u8> = pager_get(db, f.pg)
+    let oi: i32 = i_ptr(pg, 0, 8, f.cell)
+    let mut pl: u64 = 0
+    let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+    let mut l: i32 = pl as i32
+    if l > cap {
+        l = cap
+    }
+    let mut j: i32 = 0
+    while j < l {
+        dst[j] = pg[pos + j]
+        j = j + 1
+    }
+    len[0] = pl as i32
+}

@@ -14,9 +14,9 @@ import sqlite.tokenizer {
 }
 import sqlite.ast {
     NameBuf, Expr, ColDef, SelCol, CreateStmt, InsertStmt, SelectStmt,
-    DropStmt, Stmt, MAX_COLS, MAX_EXPRS,
+    DropStmt, CreateIndexStmt, DropIndexStmt, Stmt, MAX_COLS, MAX_EXPRS,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
-    ST_BEGIN, ST_COMMIT, ST_ROLLBACK,
+    ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
     OP_AND, OP_OR,
@@ -536,6 +536,10 @@ function parse_txn(p: ptr<Parser>, s: ptr<Stmt>, kind: i32) -> i32 {
 
 function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     p_advance(p)   # CREATE
+    # CREATE [UNIQUE] INDEX name ON table (col, ...)
+    if p_kw(p, "INDEX") == 1 or p_kw(p, "UNIQUE") == 1 {
+        return parse_create_index(p, s)
+    }
     if p_accept_kw(p, "TABLE") == 0 {
         p_set_err(p, "expected TABLE")
         return 0
@@ -607,8 +611,71 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     return 1
 }
 
+# CREATE [UNIQUE] INDEX name ON table (col, ...)  — no IF NOT EXISTS
+# (mirrors CREATE TABLE's unsupported-IF-NOT-EXISTS limitation).
+function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    s[0].kind = ST_CREATE_INDEX
+    if p_accept_kw(p, "UNIQUE") == 1 {
+        s[0].create_index.unique = 1
+    }
+    if p_accept_kw(p, "INDEX") == 0 {
+        p_set_err(p, "expected INDEX")
+        return 0
+    }
+    if p_read_name(p, s[0].create_index.name.b, 32) == 0 {
+        return 0
+    }
+    if p_accept_kw(p, "ON") == 0 {
+        p_set_err(p, "expected ON")
+        return 0
+    }
+    if p_read_name(p, s[0].create_index.table.b, 32) == 0 {
+        return 0
+    }
+    if p_accept_op(p, "(") == 0 {
+        p_set_err(p, "expected (")
+        return 0
+    }
+    let mut ncols: i32 = 0
+    while true {
+        if ncols >= MAX_COLS {
+            p_set_err(p, "too many index columns")
+            return 0
+        }
+        if p_read_name(p, s[0].create_index.cols[ncols].b, 32) == 0 {
+            return 0
+        }
+        ncols = ncols + 1
+        if p_accept_op(p, ",") == 1 {
+            continue
+        }
+        break
+    }
+    s[0].create_index.col_count = ncols
+    if p_accept_op(p, ")") == 0 {
+        p_set_err(p, "expected )")
+        return 0
+    }
+    if p_at_end(p) == 0 and p_op(p, ";") == 0 {
+        p_set_err(p, "syntax error")
+        return 0
+    }
+    return 1
+}
+
 function parse_drop(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     p_advance(p)   # DROP
+    if p_accept_kw(p, "INDEX") == 1 {
+        s[0].kind = ST_DROP_INDEX
+        if p_read_name(p, s[0].drop_index.name.b, 32) == 0 {
+            return 0
+        }
+        if p_at_end(p) == 0 and p_op(p, ";") == 0 {
+            p_set_err(p, "syntax error")
+            return 0
+        }
+        return 1
+    }
     if p_accept_kw(p, "TABLE") == 0 {
         p_set_err(p, "expected TABLE")
         return 0

@@ -13,9 +13,10 @@ flat `OP_Column`/`OP_ResultRow`/... instruction stream executed by a stack
 VM, the way real SQLite compiles SQL — benchmarked 1.0–9.4× faster than the
 tree-walking evaluator it replaced. Milestone 6: **transactions** — a rollback
 journal over the pager (`BEGIN`/`COMMIT`/`ROLLBACK`, statement-level
-savepoints, crash recovery at open). Nothing binds to the C `sqlite3`
-library: every token, AST node, instruction, record byte, journal record, and
-page is Flow code.
+savepoints, crash recovery at open). Milestone 3 tag: **indexes** — SQLite
+style index b-trees (unique + non-unique) with WHERE lookups. Nothing binds
+to the C `sqlite3` library: every token, AST node, instruction, record byte,
+journal record, index key, and page is Flow code.
 
 ## Status
 
@@ -31,10 +32,11 @@ page is Flow code.
 | **Transactions (`src/pager.flow`)** | ✅ rollback journal, BEGIN/COMMIT/ROLLBACK, statement savepoints, hot-journal crash recovery at open |
 | **Record format (`src/record.flow`)** | ✅ varints, SQLite serial types, record encode/decode |
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
-| **Persistence** | ✅ tables/rows survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **65/65 checks pass**, exit code 0 |
+| **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
+| **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
+| Self-test demo (`src/main.flow`) | ✅ **91/91 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
-| **Differential tests (`tests/`)** | ✅ 21 SQL scripts (incl. transactions), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 22 SQL scripts (incl. transactions + indexes), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -83,6 +85,8 @@ src/
 │                  # statement savepoints, hot-journal crash recovery
 ├── record.flow    # varints, serial types, record encode/decode
 ├── btree.flow     # SQLite table b-trees: cells, split insert, delete, cursor
+├── idxtree.flow   # SQLite index b-trees: sort-order-preserving key encoding,
+│                  # unique + non-unique, prefix seeks (index lookups)
 ├── engine.flow    # catalog on page 1, DML, persistence; SELECT → VDBE.
 │                  # exec_select_tree keeps the old tree-walker as bench baseline
 ├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
@@ -98,9 +102,10 @@ src/
 ```
 tests/
 ├── difftest.py    # differential harness: flow REPL binary vs system sqlite3
-└── corpus/*.sql   # 21 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
+└── corpus/*.sql   # 22 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
                    # grouping, NULLs, type ordering, arithmetic, strings,
-                   # affinity, errors, PKs, aliases, qualified names, transactions
+                   # affinity, errors, PKs, aliases, qualified names,
+                   # transactions, indexes
 ```
 
 ### Differential testing (milestone 5)
@@ -153,6 +158,44 @@ final page flush and the journal deletion would, on reopen, roll back a
 committed transaction. Real SQLite closes this window by cross-checking the
 database change counter against the journal before considering it hot; ours
 does not yet — documented, not silently relied upon.
+
+### Indexes (milestone 3 tag: index b-trees)
+
+`CREATE [UNIQUE] INDEX name ON table (col, ...)` / `DROP INDEX` persist an
+index as its own b-tree (`src/idxtree.flow`) whose cells are
+**sort-order-preserving key records**: NULL→0x00, INT→0x01 + 8-byte
+two's-complement BE with the high bit flipped, REAL→0x02 + IEEE-754 BE with
+the float-to-sortable transform, TEXT→0x03 + varint(len) + bytes + 0x00 (the
+trailing terminator means no key is a prefix of another), with the rowid
+appended as a final INT column so entries with equal key values sort by rowid
+— the same key order SQLite's `sqlite_master` indexes use. The tree reuses
+the table b-tree's page layout (leaf type 10 / interior type 2, half/half
+splits, separator = max key of the left subtree).
+
+- **Unique enforcement** happens on every INSERT/UPDATE and during CREATE
+  INDEX backfill: a seek to the first entry ≥ the column-values prefix, then a
+  prefix match — with the SQLite rule that multiple NULLs are allowed (the
+  check skips rows with any NULL index column).
+- **WHERE lookups** (`src/engine.flow` `idx_restrict`): for a top-level
+  `col = literal` where an index's leading column is `col`, the engine seeks
+  the index to the first entry ≥ the affinity-applied prefix, walks all
+  entries sharing that prefix, maps their rowids back to table rows, and
+  **re-verifies the WHERE clause** with the engine's own evaluator — so the
+  restricted scan is provably equivalent to the full scan it replaces.
+- **Maintenance**: INSERT indexes the row; UPDATE deletes the old entry and
+  inserts the new one only when an indexed column (or the rowid) changed;
+  DELETE removes the entry; DROP TABLE cascades to the table's indexes; DROP
+  INDEX frees the tree and its catalog row. All of it goes through the
+  transaction machinery, so a failed statement (e.g. a unique violation)
+  rolls back cleanly.
+
+**The composite-index bug this milestone surfaced:** `ikey_rowid_of_entry`
+originally decoded the rowid at the *prefix length*, which is correct for a
+single-column index but for a composite index reads the second column's
+encoding as the rowid — so a 1-column-prefix scan on a 2-column index (e.g.
+`WHERE item = 'banana'` on `(item, qty)`) silently dropped the first
+matching entry. The rowid is now decoded from the end of the entry (`elen -
+9`, the final INT column), which is correct for any index width.
 
 ### The on-disk format (SQLite `fileformat2.html`)
 
@@ -267,9 +310,10 @@ per-row projection. The harness verifies every result row (all cells via
 
 ## Roadmap
 
-- **Milestone 7 — indexes.** Index b-trees (unique + non-unique), index
-  lookups in WHERE, then joins (nested-loop and hash), and `GROUP BY`
-  index-ordered plans.
+- **Milestone 4 — joins.** Nested-loop and hash joins, then `GROUP BY`
+  index-ordered plans and multi-column index prefix matches (`WHERE a = 1
+  AND b = 2` on `(a, b)`), which `idx_restrict` currently falls back to a
+  full scan for.
 - **Depth.** The trunk-page freelist format, overflow pages for large
   records, `sqlite_sequence` autoincrement, a `sqlite_master` view, WASM
   build, and the upstream `tests/` corpus.

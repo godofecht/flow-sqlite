@@ -43,7 +43,9 @@ DB = os.path.join(ROOT, "repl.db")
 ERR_KEYS = [
     (re.compile(r"no such table"), "no such table"),
     (re.compile(r"no such column"), "no such column"),
+    (re.compile(r"no such index"), "no such index"),
     (re.compile(r"already exists"), "table already exists"),
+    (re.compile(r"there is already a table named"), "table already exists"),
     (re.compile(r"columns but \d+ values"), "wrong number of values"),
     (re.compile(r"wrong number of values"), "wrong number of values"),
     (re.compile(r"NOT NULL constraint"), "not null"),
