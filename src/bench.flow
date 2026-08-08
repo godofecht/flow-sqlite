@@ -11,13 +11,12 @@
 #      Speedup is tree / vdbe-prep (the standard prepared comparison).
 # Timing uses the runtime's flow_rt_monotonic_ns (CLOCK_MONOTONIC).
 
-import sqlite.dbtypes { Database, Row, resolve_select }
-import sqlite.engine { db_open, db_close, db_exec, exec_select_tree, zero_stmt }
+import sqlite.dbtypes { Database, Row, ResultBuf, resolve_select, rbuf_new, rbuf_free }
+import sqlite.engine { db_open, db_close, db_exec, exec_select_tree, zero_stmt, stmt_free }
 import sqlite.vdbe {
-    exec_select_vdbe, compile_select, vdbe_run, Program, Vm
+    exec_select_vdbe, compile_select, vdbe_run, Program, Vm, program_free, vm_free
 }
-import sqlite.parser { Parser, new_parser, parse_statement }
-import sqlite.tokenizer { tokenize }
+import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free }
 import sqlite.ast { Stmt, SelectStmt, ST_SELECT }
 import sqlite.value { v_compare, fmt_i64 }
 
@@ -35,9 +34,10 @@ function ins(db: ptr<Database>, item: string, qty: i64, tag: string) -> i32 {
     return db_exec(db, sql)
 }
 
-# diff harness: every result row must match (row count + all 8 cells via
-# v_compare). Returns 0 when identical, 1 when they differ.
-function diff_rows(name: string, r1: ptr<Row>, n1: i32, r2: ptr<Row>, n2: i32) -> i32 {
+# diff harness: every result row must match (row count + the query's actual
+# column count, via v_compare — not all 8 buffer slots, which hold garbage
+# beyond ncols). Returns 0 when identical, 1 when they differ.
+function diff_rows(name: string, r1: ptr<Row>, n1: i32, r2: ptr<Row>, n2: i32, ncols: i32) -> i32 {
     if n1 != n2 {
         printf("DIFF rows %s tree=%lld vdbe=%lld\n", name, n1 as i64, n2 as i64)
         return 1
@@ -46,7 +46,7 @@ function diff_rows(name: string, r1: ptr<Row>, n1: i32, r2: ptr<Row>, n2: i32) -
     let mut i: i32 = 0
     while i < n1 {
         let mut j: i32 = 0
-        while j < 8 {
+        while j < ncols {
             if v_compare(r1[i].cells[j], r2[i].cells[j]) != 0 {
                 diffs = diffs + 1
             }
@@ -65,39 +65,41 @@ function diff_rows(name: string, r1: ptr<Row>, n1: i32, r2: ptr<Row>, n2: i32) -
 # both ran, 1 otherwise.
 function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> i32 {
     let mut p: Parser = new_parser()
-    let nt: i32 = tokenize(sql, p.toks, 400)
+    let nt: i32 = parser_tokenize(&p, sql)
     if nt < 0 {
         printf("TOKENIZE ERR %s\n", name)
+        parser_free(&p)
         return 1
     }
-    p.ntok = nt
-    p.pos = 0
-    p.ok = 1
     let mut s: Stmt = zero_stmt()
     if parse_statement(&p, &s) == 0 {
         printf("PARSE ERR %s\n", name)
+        stmt_free(&s)
+        parser_free(&p)
         return 1
     }
     if s.kind != ST_SELECT {
         printf("NOT SELECT %s\n", name)
+        stmt_free(&s)
+        parser_free(&p)
         return 1
     }
     let sel: SelectStmt = s.select
 
     # --- diff harness: one-shot full calls must produce identical results ---
-    let mut r1: array<Row, 200> = []
+    let mut r1: ResultBuf = rbuf_new()
     let mut n1: i32 = 0
-    let mut r2: array<Row, 200> = []
+    let mut r2: ResultBuf = rbuf_new()
     let mut n2: i32 = 0
-    if exec_select_tree(db, &p, sel, r1, 200, &n1) != 0 {
+    if exec_select_tree(db, &p, sel, &r1, &n1) != 0 {
         printf("TREE ERR %s\n", name)
         return 1
     }
-    if exec_select_vdbe(db, &p, sel, r2, 200, &n2) != 0 {
+    if exec_select_vdbe(db, &p, sel, &r2, &n2) != 0 {
         printf("VDBE ERR %s\n", name)
         return 1
     }
-    if diff_rows(name, r1, n1, r2, n2) != 0 {
+    if diff_rows(name, r1.rows, n1, r2.rows, n2, sel.col_count) != 0 {
         return 1
     }
 
@@ -109,10 +111,10 @@ function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> 
         return 1
     }
     let mut prog: Program = Program {
-        instrs: [], n_instr: 0, lits: [], n_lits: 0,
-        ncols: 0, nkeys: 0, has_order: 0, order_descs: [],
-        has_limit: 0, limit: 0, nagg: 0, aggfnc: [], aggarg: [], aggstar: [],
-        is_grouped: 0
+        instrs: null, instr_cap: 0, n_instr: 0, lits: null, lits_cap: 0, n_lits: 0,
+        ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_cap: 0,
+        has_limit: 0, limit: 0, nagg: 0, aggfnc: null, aggarg: null, aggstar: null,
+        agg_cap: 0, is_grouped: 0
     }
     if compile_select(&p, db, sel, ti, &prog) != 0 {
         printf("COMPILE ERR %s\n", name)
@@ -125,7 +127,7 @@ function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> 
     let mut k: i32 = 0
     while k < iters {
         let mut x: i32 = 0
-        exec_select_tree(db, &p, sel, r1, 200, &x)
+        exec_select_tree(db, &p, sel, &r1, &x)
         k = k + 1
     }
     let t1: i64 = flow_rt_monotonic_ns()
@@ -135,7 +137,7 @@ function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> 
     k = 0
     while k < iters {
         let mut x2: i32 = 0
-        vdbe_run(db, ti, &prog, &vm, r2, 200, &x2)
+        vdbe_run(db, ti, &prog, &vm, &r2, &x2)
         k = k + 1
     }
     let t3: i64 = flow_rt_monotonic_ns()
@@ -145,7 +147,7 @@ function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> 
     k = 0
     while k < iters {
         let mut x3: i32 = 0
-        exec_select_vdbe(db, &p, sel, r2, 200, &x3)
+        exec_select_vdbe(db, &p, sel, &r2, &x3)
         k = k + 1
     }
     let t5: i64 = flow_rt_monotonic_ns()
@@ -155,9 +157,9 @@ function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> 
     # same results after the timing loops (catches stale-state bugs) ---
     let mut n1b: i32 = 0
     let mut n2b: i32 = 0
-    exec_select_tree(db, &p, sel, r1, 200, &n1b)
-    vdbe_run(db, ti, &prog, &vm, r2, 200, &n2b)
-    if diff_rows(name, r1, n1b, r2, n2b) != 0 {
+    exec_select_tree(db, &p, sel, &r1, &n1b)
+    vdbe_run(db, ti, &prog, &vm, &r2, &n2b)
+    if diff_rows(name, r1.rows, n1b, r2.rows, n2b, sel.col_count) != 0 {
         printf("PREPARED STALE %s\n", name)
         return 1
     }
@@ -172,11 +174,18 @@ function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> 
     let whole: i64 = sp / 100
     let frac: i64 = sp % 100
     printf("%-22s tree=%8lldns vdbep=%8lldns vdbe1=%9lldns speedup=%lld.%02lldx rows=%lld\n", name, tree_avg, prep_avg, full_avg, whole, frac, n1 as i64)
+    # release the per-benchmark allocations
+    stmt_free(&s)
+    parser_free(&p)
+    program_free(&prog)
+    vm_free(&vm)
+    rbuf_free(&r1)
+    rbuf_free(&r2)
     return 0
 }
 
 function main() -> i32 {
-    let mut db: Database = Database { table_count: 0, tables: [], err: [] }
+    let mut db: Database = Database { table_count: 0, tables: null, err: [] }
     let dbp: ptr<Database> = &db
     db_open(dbp, "bench.db", 1)
     db_exec(dbp, "CREATE TABLE t(item TEXT, qty INTEGER, tag TEXT);")

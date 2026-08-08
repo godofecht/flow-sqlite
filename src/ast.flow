@@ -1,6 +1,9 @@
 # ast.flow — SQL statement and expression AST
 # Expressions live in a flat arena (array of Expr nodes indexed by i32) to
 # avoid recursive types — the same trick SQLite uses with its VDBE programs.
+# Statement payload arrays (columns, values, FROM tables, GROUP/ORDER terms)
+# are dynamic heap arrays (ptr + cap) grown by the parser, so queries of any
+# size parse — the old 8-column / 8-table caps are gone.
 
 import sqlite.value { Value, v_null }
 
@@ -46,12 +49,8 @@ export const FN_AVG: i32 = 3
 export const FN_MIN: i32 = 4
 export const FN_MAX: i32 = 5
 
-# ---- Fixed limits (in-memory engine) ----
-export const MAX_COLS: i32 = 8
-export const MAX_EXPRS: i32 = 400
-
 export struct NameBuf {
-    b: array<u8, 33>
+    b: array<u8, 128>
 }
 
 export struct Expr {
@@ -83,34 +82,41 @@ export struct SelCol {
 export struct CreateStmt {
     table: NameBuf,
     col_count: i32,
-    cols: array<ColDef, 8>
+    cols: ptr<ColDef>,
+    col_cap: i32
 }
 
 export struct InsertStmt {
     table: NameBuf,
     col_count: i32,
-    colnames: array<NameBuf, 8>,
+    colnames: ptr<NameBuf>,
     val_count: i32,
-    vals: array<Value, 8>
+    vals: ptr<Value>,
+    val_cap: i32,
+    col_cap: i32
 }
 
 export struct SelectStmt {
     col_count: i32,
-    cols: array<SelCol, 8>,
+    cols: ptr<SelCol>,
+    col_cap: i32,
     from_count: i32,
-    from_tables: array<NameBuf, 8>,
+    from_tables: ptr<NameBuf>,
+    from_cap: i32,
     has_from: i32,
     has_where: i32,
     where_expr: i32,
     has_group: i32,
     group_count: i32,
-    group_exprs: array<i32, 8>,
+    group_exprs: ptr<i32>,
+    group_cap: i32,
     has_having: i32,
     having_expr: i32,
     has_order: i32,
     order_count: i32,
-    order_exprs: array<i32, 8>,
-    order_descs: array<i32, 8>,
+    order_exprs: ptr<i32>,
+    order_descs: ptr<i32>,
+    order_cap: i32,
     has_limit: i32,
     limit: i64,
     is_agg: i32
@@ -124,7 +130,8 @@ export struct CreateIndexStmt {
     name: NameBuf,
     table: NameBuf,
     col_count: i32,
-    cols: array<NameBuf, 8>,   # indexed column names
+    cols: ptr<NameBuf>,   # indexed column names
+    col_cap: i32,
     unique: i32
 }
 
@@ -135,8 +142,9 @@ export struct DropIndexStmt {
 export struct UpdateStmt {
     table: NameBuf,
     col_count: i32,
-    colnames: array<NameBuf, 8>,
-    exprs: array<i32, 8>,      # SET expression arena indices
+    colnames: ptr<NameBuf>,
+    exprs: ptr<i32>,      # SET expression arena indices
+    col_cap: i32,
     has_where: i32,
     where_expr: i32
 }

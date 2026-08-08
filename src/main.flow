@@ -94,7 +94,7 @@ function header(msg: string) {
 }
 
 function main() -> i32 {
-    let mut db: Database = Database { table_count: 0, tables: [], err: [] }
+    let mut db: Database = Database { table_count: 0, tables: null, err: [] }
     let dbp: ptr<Database> = &db
     let orc: i32 = db_open(dbp, "flow_test.db", 1)
     if orc != 0 {
@@ -745,6 +745,133 @@ function main() -> i32 {
 
     total = total + 1
     pass = pass + run_check_str(dbp, "SELECT cities.cname FROM people, cities WHERE people.name = 'Ada' AND people.cid = cities.cid", "London", "join persisted value")
+
+    # ---- milestone 5: the fixed caps are lifted (dynamic storage) ----
+    header("")
+    header("Milestone 5: no fixed caps — wide tables, 5000-row tables, 11-table db")
+
+    # wide table: 12 columns (the old cap was 8)
+    db_exec(dbp, "CREATE TABLE wide(c01 INTEGER, c02 INTEGER, c03 INTEGER, c04 INTEGER, c05 INTEGER, c06 INTEGER, c07 INTEGER, c08 INTEGER, c09 INTEGER, c10 INTEGER, c11 INTEGER, c12 INTEGER);")
+    db_exec(dbp, "INSERT INTO wide VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);")
+    db_exec(dbp, "INSERT INTO wide VALUES (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24);")
+    db_exec(dbp, "INSERT INTO wide VALUES (3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36);")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT c01 + c02 + c03 + c04 + c05 + c06 + c07 + c08 + c09 + c10 + c11 + c12 FROM wide WHERE c01 = 2", 156, "wide 12-col arithmetic")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM wide WHERE c12 = 36", 1, "wide 12-col lookup")
+
+    # a 10-column composite index (the old cap was 8 index columns)
+    db_exec(dbp, "CREATE INDEX wide_ix ON wide(c01, c02, c03, c04, c05, c06, c07, c08, c09, c10);")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT c12 FROM wide WHERE c01 = 1", 12, "wide 10-col index lookup")
+
+    # big table: 5000 rows (the old cap was 200)
+    db_exec(dbp, "CREATE TABLE big2(n INTEGER PRIMARY KEY, v INTEGER);")
+    let mut bi: i64 = 1
+    while bi <= 5000 {
+        let mut bn: array<u8, 24> = []
+        fmt_i64(bn, 24, bi)
+        let bs: string = bn
+        let sql2: string = "INSERT INTO big2(n, v) VALUES (" + bs + ", " + bs + ");"
+        let birc: i32 = db_exec(dbp, sql2)
+        if birc != 0 {
+            header("BIG2 INSERT FAILED")
+            return 1
+        }
+        bi = bi + 1
+    }
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM big2", 5000, "big2 count")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(v) FROM big2", 12502500, "big2 sum")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT MAX(v) FROM big2", 5000, "big2 max")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT v FROM big2 ORDER BY v DESC, n ASC LIMIT 1", 5000, "big2 order limit")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(v) FROM big2 WHERE v / 2 * 2 = v", 6252500, "big2 even sum")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM big2 WHERE n > 4900", 100, "big2 where count")
+
+    # GROUP BY over 700 groups (the old group scratch was 200)
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM big2 GROUP BY n / 7 HAVING (n / 7) = 123", 7, "big2 715-group having")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT n / 7 FROM big2 GROUP BY n / 7 ORDER BY COUNT(*) DESC, n / 7 ASC LIMIT 1", 1, "big2 group order tiebreak")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM big2 GROUP BY n / 7 ORDER BY COUNT(*) DESC LIMIT 1", 7, "big2 group count")
+
+    # UPDATE / DELETE over hundreds of rows (dynamic change tracking)
+    db_exec(dbp, "UPDATE big2 SET v = v + 1000 WHERE n <= 3000;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(v) FROM big2", 15502500, "big2 bulk update")
+
+    db_exec(dbp, "DELETE FROM big2 WHERE n > 4900;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM big2", 4900, "big2 bulk delete")
+
+    # more than 8 tables in one database
+    db_exec(dbp, "CREATE TABLE t9(x INTEGER);")
+    db_exec(dbp, "CREATE TABLE t10(x INTEGER);")
+    db_exec(dbp, "CREATE TABLE t11(x INTEGER);")
+    db_exec(dbp, "INSERT INTO t9 VALUES (9);")
+    db_exec(dbp, "INSERT INTO t10 VALUES (10);")
+    db_exec(dbp, "INSERT INTO t11 VALUES (11);")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM t9, t10, t11 WHERE t9.x + t10.x - t11.x = 8", 1, "11-table db join")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM t9, t10, t11 WHERE t9.x = 9 AND t10.x = 10 AND t11.x = 11", 1, "11-table db tri-join")
+
+    # big hash join: 500 x 500 on a key
+    db_exec(dbp, "CREATE TABLE jl(k INTEGER, a INTEGER);")
+    db_exec(dbp, "CREATE TABLE jr(k INTEGER, b INTEGER);")
+    let mut ji: i64 = 1
+    while ji <= 500 {
+        let mut jn: array<u8, 24> = []
+        fmt_i64(jn, 24, ji)
+        let js: string = jn
+        let sqlj: string = "INSERT INTO jl VALUES (" + js + ", " + js + ");"
+        db_exec(dbp, sqlj)
+        db_exec(dbp, "INSERT INTO jr VALUES (" + js + ", " + js + ");")
+        ji = ji + 1
+    }
+    dbp[0].join_mode = 2
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM jl, jr WHERE jl.k = jr.k", 500, "big hash join")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(jl.a + jr.b) FROM jl, jr WHERE jl.k = jr.k AND jl.k > 400", 90100, "big hash join filter")
+
+    dbp[0].join_mode = 0
+
+    # persistence of the lifted limits: close + reopen
+    header("Closing and reopening (wide + big tables must survive)...")
+    db_close(dbp)
+    let rorc7: i32 = db_open(dbp, "flow_test.db", 0)
+    if rorc7 != 0 {
+        header("SEVENTH REOPEN FAILED")
+        return 1
+    }
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM big2", 4900, "persist big2 count")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT c12 FROM wide WHERE c01 = 3", 36, "persist wide cols")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM t9, t10, t11", 1, "persist 11 tables")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM jl, jr WHERE jl.k = jr.k", 500, "persist big hash join")
 
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")

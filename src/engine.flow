@@ -26,7 +26,7 @@ import sqlite.tokenizer {
 }
 import sqlite.ast {
     NameBuf, Expr, ColDef, CreateStmt, InsertStmt, SelectStmt,
-    DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt, MAX_COLS,
+    DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
@@ -36,10 +36,16 @@ import sqlite.ast {
 }
 import sqlite.parser { Parser, new_parser, parse_statement }
 import sqlite.dbtypes {
-    Database, Row, Table, Index, MAX_TABLES, MAX_INDEXES, MAX_ROWS,
+    Database, Row, Table, Index, ResultBuf,
     db_init, db_set_err, find_table, find_index,
     to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
-    resolve_expr_cols, resolve_select, resolve_select_full
+    resolve_expr_cols, resolve_select, resolve_select_full,
+    row_alloc, row_free, row_clone, row_ensure_cells, rowarr_grow, rowarr_free,
+    rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow
+}
+import sqlite.dynarr {
+    i32arr_alloc, i32arr_grow, i64arr_alloc, i64arr_grow, valarr_alloc,
+    valarr_grow, coldefarr_grow, mem_free
 }
 import sqlite.idxtree {
     IdxCursor, idx_insert, idx_delete, idx_seek, idx_first, idx_next,
@@ -82,8 +88,7 @@ export function db_open(db: ptr<Database>, path: string, fresh: i32) -> i32 {
 # Rebuild the in-memory catalog + tables + indexes from the on-disk b-trees.
 # Used after open and after any rollback (which rewinds the file).
 export function db_reload(db: ptr<Database>) -> i32 {
-    db[0].table_count = 0
-    db[0].index_count = 0
+    db_free_storage(db)
     db[0].seq = 1
     # reload: walk the catalog b-tree on page 1, rebuilding each table and
     # index (catalog rows of type "table" / "index")
@@ -93,11 +98,11 @@ export function db_reload(db: ptr<Database>) -> i32 {
     while btree_cur_valid(&cur) == 1 {
         let mut rid: i64 = 0
         btree_cur_key(&db[0].file, &cur, &rid)
-        let mut rec: array<u8, 1024> = []
+        let mut rec: array<u8, 4096> = []
         let mut rl: i32 = 0
-        btree_cur_payload(&db[0].file, &cur, rec, 1024, &rl)
-        let mut vals: array<Value, 40> = []
-        let nv: i32 = record_decode(rec, rl, vals, 40)
+        btree_cur_payload(&db[0].file, &cur, rec, 4096, &rl)
+        let mut vals: ptr<Value> = valarr_alloc(1024)
+        let nv: i32 = record_decode(rec, rl, vals, 1024)
         if nv >= 5 and vals[0].t == TYPE_TEXT and vals[0].tlen == 5 {
             let mut lr: i32 = 1
             if vals[0].txt[0] == 116 {   # 't' -> "table"
@@ -106,16 +111,48 @@ export function db_reload(db: ptr<Database>) -> i32 {
                 lr = load_index(db, vals, rid)
             }
             if lr != 0 {
+                mem_free(vals as ptr<void>)
                 return 1
             }
             if rid >= seq {
                 seq = rid + 1
             }
         }
+        mem_free(vals as ptr<void>)
         btree_next(&db[0].file, &cur)
     }
     db[0].seq = seq
     return 0
+}
+
+# free every table's / index's heap storage (rows, cells, column arrays) and
+# the database's table/index arrays themselves
+function db_free_storage(db: ptr<Database>) {
+    let mut i: i32 = 0
+    while i < db[0].table_count {
+        rowarr_free(db[0].tables[i].rows, db[0].tables[i].row_cap)
+        db[0].tables[i].rows = null
+        db[0].tables[i].row_cap = 0
+        mem_free(db[0].tables[i].cols as ptr<void>)
+        db[0].tables[i].cols = null
+        db[0].tables[i].col_cap = 0
+        i = i + 1
+    }
+    let mut j: i32 = 0
+    while j < db[0].index_count {
+        mem_free(db[0].indexes[j].cols as ptr<void>)
+        db[0].indexes[j].cols = null
+        db[0].indexes[j].col_cap = 0
+        j = j + 1
+    }
+    mem_free(db[0].tables as ptr<void>)
+    db[0].tables = null
+    db[0].table_cap = 0
+    mem_free(db[0].indexes as ptr<void>)
+    db[0].indexes = null
+    db[0].index_cap = 0
+    db[0].table_count = 0
+    db[0].index_count = 0
 }
 
 export function db_close(db: ptr<Database>) {
@@ -125,6 +162,7 @@ export function db_close(db: ptr<Database>) {
         db[0].txn = 0
     }
     pager_close(&db[0].file)
+    db_free_storage(db)
 }
 
 # simulate a crash: pages flushed to disk but the journal is left behind
@@ -137,8 +175,8 @@ export function db_crash(db: ptr<Database>) {
 # Returns the record length, or -1 if it doesn't fit.
 function schema_record(db: ptr<Database>, ti: i32, srec: ptr<u8>, cap: i32) -> i32 {
     let ncols: i32 = db[0].tables[ti].col_count
-    let mut sv: array<Value, 40> = []
     let nv: i32 = 5 + 4 * ncols
+    let mut sv: ptr<Value> = valarr_alloc(nv)
     let mut tblbuf: array<u8, 8> = []
     buf_set_str(tblbuf, 7, "table")
     sv[0] = v_text(tblbuf, 0, 5)
@@ -156,13 +194,15 @@ function schema_record(db: ptr<Database>, ti: i32, srec: ptr<u8>, cap: i32) -> i
         sv[8 + 4 * j] = v_int(db[0].tables[ti].cols[j].notnull as i64)
         j = j + 1
     }
-    return record_encode(sv, nv, srec, cap)
+    let r: i32 = record_encode(sv, nv, srec, cap)
+    mem_free(sv as ptr<void>)
+    return r
 }
 
 # the table's root page changed (root split): rewrite its catalog row
 function update_schema_rootpage(db: ptr<Database>, ti: i32) -> i32 {
-    let mut srec: array<u8, 1024> = []
-    let sl: i32 = schema_record(db, ti, srec, 1024)
+    let mut srec: array<u8, 4096> = []
+    let sl: i32 = schema_record(db, ti, srec, 4096)
     if sl < 0 {
         return 1
     }
@@ -177,17 +217,16 @@ function update_schema_rootpage(db: ptr<Database>, ti: i32) -> i32 {
 # rebuild one in-memory index from its catalog row (see layout below)
 function load_index(db: ptr<Database>, vals: ptr<Value>, rid: i64) -> i32 {
     let ncols: i32 = vals[4].i as i32
-    if ncols < 1 or ncols > 8 {
+    if ncols < 1 {
         return 1
     }
     let ii: i32 = db[0].index_count
-    if ii >= MAX_INDEXES {
-        return 1
-    }
-    buf_copy(db[0].indexes[ii].name.b, 32, vals[1].txt, vals[1].tlen)
-    buf_copy(db[0].indexes[ii].table.b, 32, vals[2].txt, vals[2].tlen)
+    idxarr_grow(db, ii + 1)
+    buf_copy(db[0].indexes[ii].name.b, 127, vals[1].txt, vals[1].tlen)
+    buf_copy(db[0].indexes[ii].table.b, 127, vals[2].txt, vals[2].tlen)
     db[0].indexes[ii].rootpage = vals[3].i as i32
     db[0].indexes[ii].col_count = ncols
+    i32arr_grow(&db[0].indexes[ii].cols, &db[0].indexes[ii].col_cap, ncols)
     let mut j: i32 = 0
     while j < ncols {
         db[0].indexes[ii].cols[j] = vals[5 + j].i as i32
@@ -202,19 +241,18 @@ function load_index(db: ptr<Database>, vals: ptr<Value>, rid: i64) -> i32 {
 # rebuild one in-memory table from its catalog row (see layout above)
 function load_table(db: ptr<Database>, vals: ptr<Value>, rid: i64) -> i32 {
     let ncols: i32 = vals[4].i as i32
-    if ncols < 1 or ncols > 8 {
+    if ncols < 1 {
         return 1
     }
     let ti: i32 = db[0].table_count
-    if ti >= MAX_TABLES {
-        return 1
-    }
-    buf_copy(db[0].tables[ti].name.b, 32, vals[1].txt, vals[1].tlen)
+    tabarr_grow(db, ti + 1)
+    buf_copy(db[0].tables[ti].name.b, 127, vals[1].txt, vals[1].tlen)
     db[0].tables[ti].col_count = ncols
+    coldefarr_grow(&db[0].tables[ti].cols, &db[0].tables[ti].col_cap, ncols)
     let mut j: i32 = 0
     while j < ncols {
         let base: i32 = 5 + 4 * j
-        buf_copy(db[0].tables[ti].cols[j].name.b, 32, vals[base].txt, vals[base].tlen)
+        buf_copy(db[0].tables[ti].cols[j].name.b, 127, vals[base].txt, vals[base].tlen)
         db[0].tables[ti].cols[j].aff = vals[base + 1].i as i32
         db[0].tables[ti].cols[j].pk = vals[base + 2].i as i32
         db[0].tables[ti].cols[j].notnull = vals[base + 3].i as i32
@@ -224,6 +262,8 @@ function load_table(db: ptr<Database>, vals: ptr<Value>, rid: i64) -> i32 {
     db[0].tables[ti].schema_rowid = rid
     db[0].tables[ti].row_count = 0
     db[0].tables[ti].next_rowid = 1
+    db[0].tables[ti].rows = null
+    db[0].tables[ti].row_cap = 0
     # load rows from the table's b-tree (b-tree scan yields rowid order)
     let mut cur: BtreeCursor = BtreeCursor { stk: [], depth: 0 }
     btree_first(&db[0].file, db[0].tables[ti].rootpage, &cur)
@@ -232,15 +272,17 @@ function load_table(db: ptr<Database>, vals: ptr<Value>, rid: i64) -> i32 {
     while btree_cur_valid(&cur) == 1 {
         let mut k: i64 = 0
         btree_cur_key(&db[0].file, &cur, &k)
-        let mut rec: array<u8, 1024> = []
+        let mut rec: array<u8, 4096> = []
         let mut rl: i32 = 0
-        btree_cur_payload(&db[0].file, &cur, rec, 1024, &rl)
-        let mut row: Row = Row { cells: [], rowid: 0 }
+        btree_cur_payload(&db[0].file, &cur, rec, 4096, &rl)
+        let mut row: Row = row_alloc(ncols)
         let nv: i32 = record_decode(rec, rl, row.cells, ncols)
-        if nv != ncols or n >= 200 {
+        if nv != ncols {
+            row_free(&row)
             return 1
         }
         row.rowid = k
+        rowarr_grow(&db[0].tables[ti].rows, &db[0].tables[ti].row_cap, n + 1)
         db[0].tables[ti].rows[n] = row
         n = n + 1
         if k > maxrid {
@@ -263,26 +305,26 @@ function exec_create(db: ptr<Database>, c: ptr<CreateStmt>) -> i32 {
         db_set_err(db, "table already exists")
         return 1
     }
-    if db[0].table_count >= MAX_TABLES {
-        db_set_err(db, "too many tables")
-        return 1
-    }
     let ti: i32 = db[0].table_count
+    tabarr_grow(db, ti + 1)
     db[0].tables[ti].name = c[0].table
     db[0].tables[ti].col_count = c[0].col_count
+    coldefarr_grow(&db[0].tables[ti].cols, &db[0].tables[ti].col_cap, c[0].col_count)
     let mut j: i32 = 0
     while j < c[0].col_count {
         db[0].tables[ti].cols[j] = c[0].cols[j]
         j = j + 1
     }
     db[0].tables[ti].row_count = 0
+    db[0].tables[ti].rows = null
+    db[0].tables[ti].row_cap = 0
     db[0].tables[ti].next_rowid = 1
     # persist: allocate the table's root page and write its catalog row
     let rp: i32 = pager_alloc(&db[0].file)
     db[0].tables[ti].rootpage = rp
     db[0].tables[ti].schema_rowid = db[0].seq
-    let mut srec: array<u8, 1024> = []
-    let sl: i32 = schema_record(db, ti, srec, 1024)
+    let mut srec: array<u8, 4096> = []
+    let sl: i32 = schema_record(db, ti, srec, 4096)
     if sl < 0 {
         db_set_err(db, "schema record too large")
         return 1
@@ -326,24 +368,44 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
     # free the table's b-tree pages and remove its catalog row
     btree_free_pages(&db[0].file, db[0].tables[ti].rootpage)
     btree_delete(&db[0].file, 1, db[0].tables[ti].schema_rowid)
+    rowarr_free(db[0].tables[ti].rows, db[0].tables[ti].row_cap)
+    db[0].tables[ti].rows = null
+    db[0].tables[ti].row_cap = 0
+    mem_free(db[0].tables[ti].cols as ptr<void>)
+    db[0].tables[ti].cols = null
+    db[0].tables[ti].col_cap = 0
     let mut i: i32 = ti
     while i < db[0].table_count - 1 {
         db[0].tables[i] = db[0].tables[i + 1]
         i = i + 1
     }
     db[0].table_count = db[0].table_count - 1
+    # the trailing duplicate slot must be zeroed: a later CREATE TABLE would
+    # otherwise reuse its stale rows/cols pointers (and col_cap) as-is
+    db[0].tables[db[0].table_count] = Table {
+        name: NameBuf { b: [] }, col_count: 0, cols: null, col_cap: 0,
+        row_count: 0, rows: null, row_cap: 0, next_rowid: 0,
+        rootpage: 0, schema_rowid: 0
+    }
     # SQLite drops a table's indexes with it: free their trees + catalog rows
     let mut ki: i32 = 0
     while ki < db[0].index_count {
         if buf_eq_ci(db[0].indexes[ki].table.b, d[0].table.b) == 1 {
             idx_free_pages(&db[0].file, db[0].indexes[ki].rootpage)
             btree_delete(&db[0].file, 1, db[0].indexes[ki].schema_rowid)
+            mem_free(db[0].indexes[ki].cols as ptr<void>)
+            db[0].indexes[ki].cols = null
+            db[0].indexes[ki].col_cap = 0
             let mut m: i32 = ki
             while m < db[0].index_count - 1 {
                 db[0].indexes[m] = db[0].indexes[m + 1]
                 m = m + 1
             }
             db[0].index_count = db[0].index_count - 1
+            db[0].indexes[db[0].index_count] = Index {
+                name: NameBuf { b: [] }, table: NameBuf { b: [] }, col_count: 0,
+                cols: null, col_cap: 0, unique: 0, rootpage: 0, schema_rowid: 0
+            }
             ki = ki - 1
         }
         ki = ki + 1
@@ -367,8 +429,8 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
 # serialize the catalog row for index ii (uses its current rootpage)
 function index_schema_record(db: ptr<Database>, ii: i32, srec: ptr<u8>, cap: i32) -> i32 {
     let ncols: i32 = db[0].indexes[ii].col_count
-    let mut sv: array<Value, 40> = []
     let nv: i32 = 6 + ncols
+    let mut sv: ptr<Value> = valarr_alloc(nv)
     let mut idxbuf: array<u8, 8> = []
     buf_set_str(idxbuf, 7, "index")
     sv[0] = v_text(idxbuf, 0, 5)
@@ -384,13 +446,15 @@ function index_schema_record(db: ptr<Database>, ii: i32, srec: ptr<u8>, cap: i32
         j = j + 1
     }
     sv[5 + ncols] = v_int(db[0].indexes[ii].unique as i64)
-    return record_encode(sv, nv, srec, cap)
+    let r: i32 = record_encode(sv, nv, srec, cap)
+    mem_free(sv as ptr<void>)
+    return r
 }
 
 # the index's root page changed (root split): rewrite its catalog row
 function update_index_rootpage(db: ptr<Database>, ii: i32) -> i32 {
-    let mut srec: array<u8, 1024> = []
-    let sl: i32 = index_schema_record(db, ii, srec, 1024)
+    let mut srec: array<u8, 4096> = []
+    let sl: i32 = index_schema_record(db, ii, srec, 4096)
     if sl < 0 {
         return 1
     }
@@ -512,12 +576,8 @@ function exec_create_index(db: ptr<Database>, c: ptr<CreateIndexStmt>) -> i32 {
         db_set_err(db, "index " + nm2 + " already exists")
         return 1
     }
-    if db[0].index_count >= MAX_INDEXES {
-        db_set_err(db, "too many indexes")
-        return 1
-    }
     # resolve each indexed column to its table column index
-    let mut colmap: array<i32, 8> = []
+    let mut colmap: ptr<i32> = i32arr_alloc(c[0].col_count)
     let mut j: i32 = 0
     while j < c[0].col_count {
         let mut found: i32 = 0
@@ -538,20 +598,23 @@ function exec_create_index(db: ptr<Database>, c: ptr<CreateIndexStmt>) -> i32 {
     }
     # register the index, allocate its root page, persist the catalog row
     let ii: i32 = db[0].index_count
+    idxarr_grow(db, ii + 1)
     db[0].indexes[ii].name = c[0].name
     db[0].indexes[ii].table = c[0].table
     db[0].indexes[ii].col_count = c[0].col_count
     db[0].indexes[ii].unique = c[0].unique
+    i32arr_grow(&db[0].indexes[ii].cols, &db[0].indexes[ii].col_cap, c[0].col_count)
     let mut j2: i32 = 0
     while j2 < c[0].col_count {
         db[0].indexes[ii].cols[j2] = colmap[j2]
         j2 = j2 + 1
     }
+    mem_free(colmap as ptr<void>)
     let rp: i32 = pager_alloc(&db[0].file)
     db[0].indexes[ii].rootpage = rp
     db[0].indexes[ii].schema_rowid = db[0].seq
-    let mut srec: array<u8, 1024> = []
-    let sl: i32 = index_schema_record(db, ii, srec, 1024)
+    let mut srec: array<u8, 4096> = []
+    let sl: i32 = index_schema_record(db, ii, srec, 4096)
     if sl < 0 {
         db_set_err(db, "schema record too large")
         return 1
@@ -584,12 +647,19 @@ function exec_drop_index(db: ptr<Database>, d: ptr<DropIndexStmt>) -> i32 {
     }
     idx_free_pages(&db[0].file, db[0].indexes[ii].rootpage)
     btree_delete(&db[0].file, 1, db[0].indexes[ii].schema_rowid)
+    mem_free(db[0].indexes[ii].cols as ptr<void>)
+    db[0].indexes[ii].cols = null
+    db[0].indexes[ii].col_cap = 0
     let mut i: i32 = ii
     while i < db[0].index_count - 1 {
         db[0].indexes[i] = db[0].indexes[i + 1]
         i = i + 1
     }
     db[0].index_count = db[0].index_count - 1
+    db[0].indexes[db[0].index_count] = Index {
+        name: NameBuf { b: [] }, table: NameBuf { b: [] }, col_count: 0,
+        cols: null, col_cap: 0, unique: 0, rootpage: 0, schema_rowid: 0
+    }
     return 0
 }
 
@@ -601,7 +671,7 @@ function exec_insert(db: ptr<Database>, ins: ptr<InsertStmt>) -> i32 {
     }
     let ncols: i32 = db[0].tables[ti].col_count
     # resolve the destination column for each value
-    let mut map: array<i32, 8> = []
+    let mut map: ptr<i32> = i32arr_alloc(ncols)
     if ins[0].col_count == 0 {
         if ins[0].val_count != ncols {
             db_set_err(db, "wrong number of values")
@@ -637,7 +707,7 @@ function exec_insert(db: ptr<Database>, ins: ptr<InsertStmt>) -> i32 {
         }
     }
     # build the row, applying column affinity
-    let mut row: Row = Row { cells: [], rowid: 0 }
+    let mut row: Row = row_alloc(ncols)
     let mut j: i32 = 0
     while j < ins[0].val_count {
         let ci: i32 = map[j]
@@ -672,12 +742,8 @@ function exec_insert(db: ptr<Database>, ins: ptr<InsertStmt>) -> i32 {
         db[0].tables[ti].next_rowid = row.rowid + 1
     }
     # persist the row: record-encode the cells and insert into the b-tree
-    if db[0].tables[ti].row_count >= 200 {
-        db_set_err(db, "table full")
-        return 1
-    }
-    let mut rec: array<u8, 1024> = []
-    let rl: i32 = record_encode(row.cells, ncols, rec, 1024)
+    let mut rec: array<u8, 4096> = []
+    let rl: i32 = record_encode(row.cells, ncols, rec, 4096)
     if rl < 0 {
         db_set_err(db, "row too large")
         return 1
@@ -692,6 +758,7 @@ function exec_insert(db: ptr<Database>, ins: ptr<InsertStmt>) -> i32 {
     while pos > 0 and db[0].tables[ti].rows[pos - 1].rowid > row.rowid {
         pos = pos - 1
     }
+    rowarr_grow(&db[0].tables[ti].rows, &db[0].tables[ti].row_cap, n + 1)
     let mut sh: i32 = n
     while sh > pos {
         db[0].tables[ti].rows[sh] = db[0].tables[ti].rows[sh - 1]
@@ -705,11 +772,13 @@ function exec_insert(db: ptr<Database>, ins: ptr<InsertStmt>) -> i32 {
     while ki < db[0].index_count {
         if buf_eq_ci(db[0].indexes[ki].table.b, ins[0].table.b) == 1 {
             if idx_maintain_insert(db, ti, ki, row) != 0 {
+                mem_free(map as ptr<void>)
                 return 1
             }
         }
         ki = ki + 1
     }
+    mem_free(map as ptr<void>)
     return 0
 }
 
@@ -722,7 +791,7 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
     }
     let ncols: i32 = db[0].tables[ti].col_count
     # resolve destination columns
-    let mut map: array<i32, 8> = []
+    let mut map: ptr<i32> = i32arr_alloc(u[0].col_count)
     let mut pk_idx: i32 = 0 - 1
     let mut pk_updated: i32 = 0
     let mut k2: i32 = 0
@@ -766,9 +835,12 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
         return 1
     }
     # evaluate new values for every matching row (SET exprs see the old row)
-    let mut changed: array<i32, 200> = []
-    let mut oldrids: array<i64, 200> = []
-    let mut oldrows: array<Row, 200> = []
+    let mut changed: ptr<i32> = null
+    let mut changed_cap: i32 = 0
+    let mut oldrids: ptr<i64> = null
+    let mut oldrids_cap: i32 = 0
+    let mut oldrows: ptr<Row> = null
+    let mut oldrows_cap: i32 = 0
     let mut nchanged: i32 = 0
     let mut r: i32 = 0
     while r < db[0].tables[ti].row_count {
@@ -780,7 +852,8 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
                 continue
             }
         }
-        let mut newrow: Row = row
+        # deep copy: the SET writes below must not touch the table's row
+        let mut newrow: Row = row_clone(row, ncols)
         let mut j2: i32 = 0
         while j2 < u[0].col_count {
             let ci: i32 = map[j2]
@@ -805,6 +878,9 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
                 k3 = k3 + 1
             }
         }
+        i32arr_grow(&changed, &changed_cap, nchanged + 1)
+        i64arr_grow(&oldrids, &oldrids_cap, nchanged + 1)
+        rowarr_grow(&oldrows, &oldrows_cap, nchanged + 1)
         oldrids[nchanged] = row.rowid
         oldrows[nchanged] = row
         changed[nchanged] = r
@@ -820,8 +896,8 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
         if row.rowid >= db[0].tables[ti].next_rowid {
             db[0].tables[ti].next_rowid = row.rowid + 1
         }
-        let mut rec: array<u8, 1024> = []
-        let rl: i32 = record_encode(row.cells, ncols, rec, 1024)
+        let mut rec: array<u8, 4096> = []
+        let rl: i32 = record_encode(row.cells, ncols, rec, 4096)
         if rl < 0 {
             db_set_err(db, "row too large")
             return 1
@@ -833,8 +909,8 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
         }
         if db_insert_row(db, ti, row.rowid, rec, rl) != 0 {
             # restore the old row so memory and disk stay consistent
-            let mut orec: array<u8, 1024> = []
-            let orl: i32 = record_encode(oldrows[i].cells, ncols, orec, 1024)
+            let mut orec: array<u8, 4096> = []
+            let orl: i32 = record_encode(oldrows[i].cells, ncols, orec, 4096)
             btree_insert(&db[0].file, db[0].tables[ti].rootpage, oldrids[i], orec, orl)
             db[0].tables[ti].rows[ridx] = oldrows[i]
             return 1
@@ -883,6 +959,11 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
         }
         a2 = a2 + 1
     }
+    # the table owns the new cells now; free the captured old rows + scratch
+    rowarr_free(oldrows, nchanged)
+    mem_free(changed as ptr<void>)
+    mem_free(oldrids as ptr<void>)
+    mem_free(map as ptr<void>)
     return 0
 }
 
@@ -898,7 +979,8 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i
         return 1
     }
     # delete matching rows from the b-tree, collecting their indices
-    let mut del: array<i32, 200> = []
+    let mut del: ptr<i32> = null
+    let mut del_cap: i32 = 0
     let mut ndel: i32 = 0
     let mut r: i32 = 0
     while r < db[0].tables[ti].row_count {
@@ -923,22 +1005,29 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i
             }
             ki = ki + 1
         }
+        i32arr_grow(&del, &del_cap, ndel + 1)
         del[ndel] = r
         ndel = ndel + 1
         r = r + 1
     }
-    # remove the rows from memory (highest index first keeps indices valid)
+    # remove the rows from memory (highest index first keeps indices valid).
+    # Each deleted row's cells are freed; the vacated slot is zeroed so the
+    # trailing duplicate struct cannot be double-freed later.
     let mut i: i32 = ndel - 1
     while i >= 0 {
         let ridx: i32 = del[i]
+        let mut gone: Row = db[0].tables[ti].rows[ridx]
         let mut j2: i32 = ridx
         while j2 < db[0].tables[ti].row_count - 1 {
             db[0].tables[ti].rows[j2] = db[0].tables[ti].rows[j2 + 1]
             j2 = j2 + 1
         }
         db[0].tables[ti].row_count = db[0].tables[ti].row_count - 1
+        db[0].tables[ti].rows[db[0].tables[ti].row_count] = Row { cells: null, cap: 0, rowid: 0 }
+        row_free(&gone)
         i = i - 1
     }
+    mem_free(del as ptr<void>)
     return 0
 }
 
@@ -1072,6 +1161,26 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
     if e.kind == EX_UNARY {
         let v: Value = eval_expr(p, row, e.right)
         let n: Value = to_number(v)
+        if e.op == 1 {
+            # NOT (SQLite): NULL -> NULL, 0 -> 1, non-zero -> 0
+            if n.t == TYPE_NULL {
+                return v_null()
+            }
+            let mut nz: i64 = 1
+            if n.t == TYPE_INTEGER {
+                if n.i == 0 {
+                    nz = 0
+                }
+            } elif n.t == TYPE_REAL {
+                if n.r == 0.0 {
+                    nz = 0
+                }
+            }
+            if nz == 1 {
+                return v_int(0)
+            }
+            return v_int(1)
+        }
         if n.t == TYPE_NULL {
             return v_null()
         }
@@ -1328,7 +1437,7 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel
 # The tree-walking executor (the pre-VDBE evaluator). Kept alongside the VDBE
 # as the benchmark baseline: identical resolution semantics (via resolve_select
 # in dbtypes.flow) so the two executors differ only in the evaluation engine.
-export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     nres[0] = 0
     # shared resolution: FROM lookup, per-tree column resolution, and the
     # aggregate-misuse checks (see dbtypes.flow)
@@ -1337,7 +1446,8 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
         return 1
     }
     # filter rows with WHERE -> selected indices
-    let mut sel_idx: array<i32, 200> = []
+    let mut sel_idx: ptr<i32> = null
+    let mut sel_idx_cap: i32 = 0
     let mut nsel: i32 = 0
     if sel.has_from == 1 {
         let mut r: i32 = 0
@@ -1349,11 +1459,13 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
                     continue
                 }
             }
+            i32arr_grow(&sel_idx, &sel_idx_cap, nsel + 1)
             sel_idx[nsel] = r
             nsel = nsel + 1
             r = r + 1
         }
     } else {
+        sel_idx = i32arr_alloc(1)
         sel_idx[0] = 0
         nsel = 1
     }
@@ -1368,11 +1480,16 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
         bases[0] = 0
         ntis = 1
     }
-    let mut dummy: array<Row, 200> = []
+    let mut dummy: Row = row_alloc(16)
+    let mut rc: i32 = 0
     if sel.has_from == 1 {
-        return finish_select(db, p, sel, db[0].tables[ti].rows, sel_idx, nsel, tis, ntis, bases, res, res_cap, nres)
+        rc = finish_select(db, p, sel, db[0].tables[ti].rows, sel_idx, nsel, tis, ntis, bases, res, nres)
+    } else {
+        rc = finish_select(db, p, sel, &dummy, sel_idx, nsel, tis, ntis, bases, res, nres)
     }
-    return finish_select(db, p, sel, dummy, sel_idx, nsel, tis, ntis, bases, res, res_cap, nres)
+    mem_free(sel_idx as ptr<void>)
+    row_free(&dummy)
+    return rc
 }
 
 # ============================================================================
@@ -1385,17 +1502,38 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
 # sel_idx indexes into src_rows (table row indices for a single table, or
 # joined-row indices for a join); tis/ntis/bases describe the FROM tables
 # (star expansion reads src row cells at bases[t] + k).
-function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: i32, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+# number of cells a result row for this select holds (star expands to every
+# FROM table's columns, in FROM order)
+function select_width(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32) -> i32 {
+    let mut w: i32 = 0
+    let mut c: i32 = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 1 and ntis > 0 {
+            let mut t: i32 = 0
+            while t < ntis {
+                w = w + db[0].tables[tis[t]].col_count
+                t = t + 1
+            }
+        } else {
+            w = w + 1
+        }
+        c = c + 1
+    }
+    return w
+}
+
+function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: i32, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     # GROUP BY produces one result row per group
     if sel.has_group == 1 {
-        return finish_group(db, p, sel, src_rows, sel_idx, nsel, tis, ntis, bases, res, res_cap, nres)
+        return finish_group(db, p, sel, src_rows, sel_idx, nsel, tis, ntis, bases, res, nres)
     }
+    let width: i32 = select_width(db, sel, tis, ntis)
     # aggregate queries (no GROUP BY) produce exactly one row. Each column
     # evaluates over the single implicit group: aggregates compute over all
     # selected rows, bare columns read the representative (first) row — the
     # same semantics SQLite gives `SELECT a + SUM(a) FROM t`.
     if sel.is_agg == 1 {
-        let mut out: Row = Row { cells: [], rowid: 0 }
+        let mut out: Row = row_alloc(width)
         let mut oi: i32 = 0
         let mut c: i32 = 0
         while c < sel.col_count {
@@ -1403,9 +1541,9 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
                 # a star beside aggregates: expand the representative row
                 if nsel > 0 and ntis > 0 {
                     let mut t: i32 = 0
-                    while t < ntis and oi < 16 {
+                    while t < ntis {
                         let mut k: i32 = 0
-                        while k < db[0].tables[tis[t]].col_count and oi < 16 {
+                        while k < db[0].tables[tis[t]].col_count {
                             out.cells[oi] = src_rows[sel_idx[0]].cells[bases[t] + k]
                             oi = oi + 1
                             k = k + 1
@@ -1419,14 +1557,17 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
             }
             c = c + 1
         }
-        res[0] = out
+        rbuf_put(res, 0, out, width)
+        row_free(&out)
         nres[0] = 1
         return 0
     }
     # ORDER BY (multi-column, per-term direction) on row order
-    let mut order: array<i32, 200> = []
+    let mut order: ptr<i32> = null
+    let mut order_cap: i32 = 0
     let mut i: i32 = 0
     while i < nsel {
+        i32arr_grow(&order, &order_cap, i + 1)
         order[i] = i
         i = i + 1
     }
@@ -1462,19 +1603,18 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
         outn = sel.limit as i32
     }
     # project
-    let mut oi: i32 = 0
     let mut o: i32 = 0
     while o < outn {
         let ridx: i32 = sel_idx[order[o]]
-        let mut out: Row = Row { cells: [], rowid: 0 }
+        let mut out: Row = row_alloc(width)
         let mut ci: i32 = 0
         let mut c: i32 = 0
-        while c < sel.col_count and ci < 16 {
+        while c < sel.col_count {
             if sel.cols[c].is_star == 1 and ntis > 0 {
                 let mut t: i32 = 0
-                while t < ntis and ci < 16 {
+                while t < ntis {
                     let mut k: i32 = 0
-                    while k < db[0].tables[tis[t]].col_count and ci < 16 {
+                    while k < db[0].tables[tis[t]].col_count {
                         out.cells[ci] = src_rows[ridx].cells[bases[t] + k]
                         ci = ci + 1
                         k = k + 1
@@ -1491,23 +1631,46 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
             }
             c = c + 1
         }
-        res[o] = out
-        oi = oi + 1
+        rbuf_put(res, o, out, width)
+        row_free(&out)
         o = o + 1
     }
-    nres[0] = oi
+    mem_free(order as ptr<void>)
+    nres[0] = outn
     return 0
 }
 
 # grouped SELECT: partition the selected rows by the GROUP BY expressions,
 # filter groups with HAVING, aggregate per group, sort groups, apply LIMIT.
-function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: i32, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+# is group gi's key strictly less than group gj's key? (group keys evaluated
+# on each group's representative row; NULLs first — sqlite3's GROUP BY order)
+function group_key_lt_e(p: ptr<Parser>, src_rows: ptr<Row>, grep: ptr<i32>, sel: SelectStmt, gi: i32, gj: i32) -> i32 {
+    let mut e: i32 = 0
+    while e < sel.group_count {
+        let v1: Value = eval_expr(p, src_rows[grep[gi]], sel.group_exprs[e])
+        let v2: Value = eval_expr(p, src_rows[grep[gj]], sel.group_exprs[e])
+        let c: i32 = v_compare(v1, v2)
+        if c != 0 {
+            if c < 0 {
+                return 1
+            }
+            return 0
+        }
+        e = e + 1
+    }
+    return 0
+}
+
+function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: i32, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     # assign group ids by comparing the group-by values against each group's
     # representative (first selected) row. grep[] holds the representative's
     # row index (into src_rows), so it is compared / projected directly.
-    let mut grep: array<i32, 200> = []
-    let mut gcount: array<i32, 200> = []
-    let mut gidx: array<i32, 200> = []
+    let mut grep: ptr<i32> = null
+    let mut grep_cap: i32 = 0
+    let mut gcount: ptr<i32> = null
+    let mut gcount_cap: i32 = 0
+    let mut gidx: ptr<i32> = null
+    let mut gidx_cap: i32 = 0
     let mut ngroups: i32 = 0
     let mut s: i32 = 0
     while s < nsel {
@@ -1534,30 +1697,43 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
         if g < 0 {
             g = ngroups
             ngroups = ngroups + 1
+            i32arr_grow(&grep, &grep_cap, ngroups)
+            i32arr_grow(&gcount, &gcount_cap, ngroups)
             grep[g] = sel_idx[s]
             gcount[g] = 0
         }
+        i32arr_grow(&gidx, &gidx_cap, s + 1)
         gidx[s] = g
         gcount[g] = gcount[g] + 1
         s = s + 1
     }
     # compact member indices group-major: group g occupies
     # gmembers[gstart[g] .. gstart[g] + gcount[g])
-    let mut gstart: array<i32, 200> = []
-    let mut gmembers: array<i32, 200> = []
+    let mut gstart: ptr<i32> = null
+    let mut gstart_cap: i32 = 0
+    let mut gmembers: ptr<i32> = null
+    let mut gmembers_cap: i32 = 0
     let mut offset: i32 = 0
     let mut g2: i32 = 0
     while g2 < ngroups {
+        i32arr_grow(&gstart, &gstart_cap, g2 + 1)
         gstart[g2] = offset
         offset = offset + gcount[g2]
         g2 = g2 + 1
     }
-    let mut fill: array<i32, 200> = []
+    let mut fill: ptr<i32> = null
+    let mut fill_cap: i32 = 0
     g2 = 0
     while g2 < ngroups {
+        i32arr_grow(&fill, &fill_cap, g2 + 1)
         fill[g2] = gstart[g2]
         g2 = g2 + 1
     }
+    # grow gmembers to its full final size up front: the fill loop below writes
+    # at fill[g3] (up to gstart + gcount), which for later groups is far beyond
+    # s + 1 — growing per-iteration would write out of bounds into neighboring
+    # heap memory and leave the real slots zero-filled.
+    i32arr_grow(&gmembers, &gmembers_cap, offset)
     s = 0
     while s < nsel {
         let g3: i32 = gidx[s]
@@ -1565,14 +1741,40 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
         fill[g3] = fill[g3] + 1
         s = s + 1
     }
+    # sqlite3 emits GROUP BY rows in group-key order (NULLs first): sort the
+    # group indices by their key values, evaluated on each group's
+    # representative row, before emitting (matches the VDBE's OP_GROUP_FIRST)
+    let mut gperm: ptr<i32> = null
+    let mut gperm_cap: i32 = 0
+    let mut pi: i32 = 0
+    while pi < ngroups {
+        i32arr_grow(&gperm, &gperm_cap, pi + 1)
+        gperm[pi] = pi
+        pi = pi + 1
+    }
+    let mut pa: i32 = 1
+    while pa < ngroups {
+        let pkey: i32 = gperm[pa]
+        let mut pb: i32 = pa
+        while pb > 0 and group_key_lt_e(p, src_rows, grep, sel, pkey, gperm[pb - 1]) == 1 {
+            gperm[pb] = gperm[pb - 1]
+            pb = pb - 1
+        }
+        gperm[pb] = pkey
+        pa = pa + 1
+    }
     # build one result row per group (HAVING filters first)
-    let mut out: array<Row, 200> = []
-    let mut og: array<i32, 200> = []
+    let width: i32 = select_width(db, sel, tis, ntis)
+    let mut out: ptr<Row> = null
+    let mut out_cap: i32 = 0
+    let mut og: ptr<i32> = null
+    let mut og_cap: i32 = 0
     let mut nout: i32 = 0
     let mut g4: i32 = 0
     while g4 < ngroups {
-        let gbase: i32 = gstart[g4]
-        let gcnt: i32 = gcount[g4]
+        let gg: i32 = gperm[g4]
+        let gbase: i32 = gstart[gg]
+        let gcnt: i32 = gcount[gg]
         if sel.has_having == 1 {
             let hv: Value = eval_expr_group(p, db, src_rows, gmembers, gbase, gcnt, sel.having_expr)
             if v_truth(hv) == 0 {
@@ -1580,17 +1782,17 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
                 continue
             }
         }
-        let rep: Row = src_rows[grep[g4]]
-        let mut outrow: Row = Row { cells: [], rowid: 0 }
+        let rep: Row = src_rows[grep[gg]]
+        let mut outrow: Row = row_alloc(width)
         let mut ci: i32 = 0
         let mut c: i32 = 0
-        while c < sel.col_count and ci < 16 {
+        while c < sel.col_count {
             if sel.cols[c].is_star == 1 {
                 # * expands to every FROM table's columns, in FROM order
                 let mut t: i32 = 0
-                while t < ntis and ci < 16 {
+                while t < ntis {
                     let mut k: i32 = 0
-                    while k < db[0].tables[tis[t]].col_count and ci < 16 {
+                    while k < db[0].tables[tis[t]].col_count {
                         outrow.cells[ci] = rep.cells[bases[t] + k]
                         ci = ci + 1
                         k = k + 1
@@ -1607,8 +1809,10 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
             }
             c = c + 1
         }
+        rowarr_grow(&out, &out_cap, nout + 1)
+        i32arr_grow(&og, &og_cap, nout + 1)
         out[nout] = outrow
-        og[nout] = g4
+        og[nout] = gg
         nout = nout + 1
         g4 = g4 + 1
     }
@@ -1644,17 +1848,27 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
             a = a + 1
         }
     }
-    # LIMIT
+    # LIMIT, then deep-copy the (sorted) rows into the caller's buffer
     let mut outn: i32 = nout
     if sel.has_limit == 1 and sel.limit < outn as i64 {
         outn = sel.limit as i32
     }
     let mut o: i32 = 0
     while o < outn {
-        res[o] = out[o]
+        rbuf_put(res, o, out[o], width)
         o = o + 1
     }
     nres[0] = outn
+    # free the scratch (the result buffer owns its copies)
+    rowarr_free(out, nout)
+    mem_free(og as ptr<void>)
+    mem_free(grep as ptr<void>)
+    mem_free(gcount as ptr<void>)
+    mem_free(gidx as ptr<void>)
+    mem_free(gstart as ptr<void>)
+    mem_free(gmembers as ptr<void>)
+    mem_free(fill as ptr<void>)
+    mem_free(gperm as ptr<void>)
     return 0
 }
 
@@ -1743,27 +1957,31 @@ function value_bucket(v: Value) -> i32 {
     return 0
 }
 
-# append a joined row to the selected set after re-verifying the full WHERE
-# clause against it (the same check the nested loop performs)
-function join_emit_row(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, jrow: Row, sel_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: ptr<i32>) {
+# append a fresh joined row to the selected set after re-verifying the full
+# WHERE clause against it (the same check the nested loop performs). Takes
+# ownership: the set stores the row on success, frees its cells on reject.
+function join_emit_row(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, jrow: Row, sel_rows: ptr<ptr<Row> >, sel_cap: ptr<i32>, sel_idx: ptr<ptr<i32> >, sel_idx_cap: ptr<i32>, nsel: ptr<i32>) {
     if sel.has_where == 1 {
         let wv: Value = eval_expr(p, jrow, sel.where_expr)
         if v_truth(wv) == 0 {
+            row_free(&jrow)
             return
         }
     }
-    if nsel[0] < 200 {
-        sel_rows[nsel[0]] = jrow
-        sel_idx[nsel[0]] = nsel[0]
-        nsel[0] = nsel[0] + 1
-    }
+    rowarr_grow(sel_rows, sel_cap, nsel[0] + 1)
+    i32arr_grow(sel_idx, sel_idx_cap, nsel[0] + 1)
+    sel_rows[0][nsel[0]] = jrow
+    sel_idx[0][nsel[0]] = nsel[0]
+    nsel[0] = nsel[0] + 1
 }
 
 # nested-loop join: every combination of one row per FROM table, in FROM order
 # (table 0 outer, table N innermost). Emits joined rows whose WHERE passes.
-function gen_nested_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, sel_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: ptr<i32>) {
-    let mut cnt: array<i32, 8> = []
-    let mut cur: array<i32, 8> = []
+# Uses one reusable joined-row buffer; accepted rows are deep-copied into the
+# set, so combinations never allocate unless they match.
+function gen_nested_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, sel_rows: ptr<ptr<Row> >, sel_cap: ptr<i32>, sel_idx: ptr<ptr<i32> >, sel_idx_cap: ptr<i32>, nsel: ptr<i32>) {
+    let mut cnt: ptr<i32> = i32arr_alloc(ntis)
+    let mut cur: ptr<i32> = i32arr_alloc(ntis)
     let mut t: i32 = 0
     while t < ntis {
         cnt[t] = db[0].tables[tis[t]].row_count
@@ -1774,13 +1992,21 @@ function gen_nested_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis
     t = 0
     while t < ntis {
         if cnt[t] == 0 {
+            mem_free(cnt as ptr<void>)
+            mem_free(cur as ptr<void>)
             return
         }
         t = t + 1
     }
-    while nsel[0] < 200 {
+    let mut width: i32 = 0
+    t = 0
+    while t < ntis {
+        width = width + db[0].tables[tis[t]].col_count
+        t = t + 1
+    }
+    let mut jrow: Row = row_alloc(width)
+    while true {
         # build the joined row: concatenate each table's cells in FROM order
-        let mut jrow: Row = Row { cells: [], rowid: 0 }
         t = 0
         while t < ntis {
             let row: Row = db[0].tables[tis[t]].rows[cur[t]]
@@ -1794,7 +2020,13 @@ function gen_nested_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis
             }
             t = t + 1
         }
-        join_emit_row(db, p, sel, jrow, sel_rows, sel_idx, nsel)
+        if sel.has_where == 0 or v_truth(eval_expr(p, jrow, sel.where_expr)) == 1 {
+            rowarr_grow(sel_rows, sel_cap, nsel[0] + 1)
+            i32arr_grow(sel_idx, sel_idx_cap, nsel[0] + 1)
+            sel_rows[0][nsel[0]] = row_clone(jrow, width)
+            sel_idx[0][nsel[0]] = nsel[0]
+            nsel[0] = nsel[0] + 1
+        }
         # advance the combination counter (last table fastest), stopping when
         # the first table overflows (all combinations exhausted)
         let mut pos: i32 = ntis - 1
@@ -1811,13 +2043,16 @@ function gen_nested_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis
             break
         }
     }
+    row_free(&jrow)
+    mem_free(cnt as ptr<void>)
+    mem_free(cur as ptr<void>)
 }
 
 # hash join: build a hash table over the inner table's join-key column (table
 # 1 in the FROM list), then probe it with every outer row (table 0). Produces
 # exactly the same joined rows as the nested loop — in the same order — with
 # the WHERE clause re-verified on each candidate.
-function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, probe_off: i32, hash_off: i32, sel_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: ptr<i32>) {
+function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, probe_off: i32, hash_off: i32, sel_rows: ptr<ptr<Row> >, sel_cap: ptr<i32>, sel_idx: ptr<ptr<i32> >, sel_idx_cap: ptr<i32>, nsel: ptr<i32>) {
     let inner: i32 = tis[1]
     let outer: i32 = tis[0]
     # the join-key offsets are global (joined-row) offsets; each table's own
@@ -1826,9 +2061,12 @@ function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
     let probe_col: i32 = probe_off - bases[0]
     # build phase: hash every inner-table row by its join-key column
     let mut head: array<i32, 256> = []
-    let mut chain: array<i32, 200> = []
-    let mut hkey: array<Value, 200> = []
-    let mut hrow: array<i32, 200> = []
+    let mut chain: ptr<i32> = null
+    let mut chain_cap: i32 = 0
+    let mut hkey: ptr<Value> = null
+    let mut hkey_cap: i32 = 0
+    let mut hrow: ptr<i32> = null
+    let mut hrow_cap: i32 = 0
     let mut b2: i32 = 0
     while b2 < 256 {
         head[b2] = 0 - 1
@@ -1836,10 +2074,13 @@ function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
     }
     let mut nent: i32 = 0
     let mut r: i32 = 0
-    while r < db[0].tables[inner].row_count and nent < 200 {
+    while r < db[0].tables[inner].row_count {
         let row: Row = db[0].tables[inner].rows[r]
         let key: Value = row.cells[hash_col]
         let b: i32 = value_bucket(key)
+        i32arr_grow(&chain, &chain_cap, nent + 1)
+        valarr_grow(&hkey, &hkey_cap, nent + 1)
+        i32arr_grow(&hrow, &hrow_cap, nent + 1)
         hkey[nent] = key
         hrow[nent] = r
         chain[nent] = head[b]
@@ -1848,29 +2089,37 @@ function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
         r = r + 1
     }
     # probe phase: every outer row looks up its key; equal entries emit the
-    # joined row (table 0's cells then table 1's, matching the nested loop)
+    # joined row (table 0's cells then table 1's, matching the nested loop).
+    # Each candidate is a fresh row (never aliasing a table row).
+    let mut width: i32 = bases[1] + db[0].tables[inner].col_count
     r = 0
-    while r < db[0].tables[outer].row_count and nsel[0] < 200 {
+    while r < db[0].tables[outer].row_count {
         let orow: Row = db[0].tables[outer].rows[r]
         let ok: Value = orow.cells[probe_col]
         let b: i32 = value_bucket(ok)
         let mut e: i32 = head[b]
-        while e >= 0 and nsel[0] < 200 {
+        while e >= 0 {
             if v_compare(ok, hkey[e]) == 0 {
-                let jrow: Row = db[0].tables[outer].rows[r]
-                let mut jr2: Row = jrow
-                # concatenate the inner row's cells at offset col_count(outer)
+                let mut jr2: Row = row_alloc(width)
                 let mut k: i32 = 0
+                while k < db[0].tables[outer].col_count {
+                    jr2.cells[k] = orow.cells[k]
+                    k = k + 1
+                }
+                k = 0
                 while k < db[0].tables[inner].col_count {
                     jr2.cells[bases[1] + k] = db[0].tables[inner].rows[hrow[e]].cells[k]
                     k = k + 1
                 }
-                join_emit_row(db, p, sel, jr2, sel_rows, sel_idx, nsel)
+                join_emit_row(db, p, sel, jr2, sel_rows, sel_cap, sel_idx, sel_idx_cap, nsel)
             }
             e = chain[e]
         }
         r = r + 1
     }
+    mem_free(chain as ptr<void>)
+    mem_free(hkey as ptr<void>)
+    mem_free(hrow as ptr<void>)
 }
 
 # Multi-table SELECT (milestone 4): generate the joined rows — nested-loop by
@@ -1878,14 +2127,16 @@ function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
 # tables and db.join_mode allows it — then run the shared post-scan pipeline
 # (finish_select) over them, so GROUP BY / HAVING / aggregates / ORDER BY /
 # LIMIT work on joins exactly as on single tables.
-export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
+export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     nres[0] = 0
-    let mut sel_rows: array<Row, 200> = []
-    let mut sel_idx: array<i32, 200> = []
+    let mut sel_rows: ptr<Row> = null
+    let mut sel_cap: i32 = 0
+    let mut sel_idx: ptr<i32> = null
+    let mut sel_idx_cap: i32 = 0
     let mut nsel: i32 = 0
     let mut hashed: i32 = 0
     if ntis == 2 and sel.has_where == 1 and db[0].join_mode != 1 {
-        let mut ends: array<i32, 8> = []
+        let mut ends: ptr<i32> = i32arr_alloc(ntis)
         let mut t: i32 = 0
         while t < ntis {
             ends[t] = bases[t] + db[0].tables[tis[t]].col_count
@@ -1908,21 +2159,26 @@ export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
                 probe_off = b_off
                 hash_off = a_off
             }
-            gen_hash_rows(db, p, sel, tis, ntis, bases, probe_off, hash_off, sel_rows, sel_idx, &nsel)
+            gen_hash_rows(db, p, sel, tis, ntis, bases, probe_off, hash_off, &sel_rows, &sel_cap, &sel_idx, &sel_idx_cap, &nsel)
             hashed = 1
         }
+        mem_free(ends as ptr<void>)
     }
     if hashed == 0 {
-        gen_nested_rows(db, p, sel, tis, ntis, bases, sel_rows, sel_idx, &nsel)
+        gen_nested_rows(db, p, sel, tis, ntis, bases, &sel_rows, &sel_cap, &sel_idx, &sel_idx_cap, &nsel)
     }
-    return finish_select(db, p, sel, sel_rows, sel_idx, nsel, tis, ntis, bases, res, res_cap, nres)
+    let rc: i32 = finish_select(db, p, sel, sel_rows, sel_idx, nsel, tis, ntis, bases, res, nres)
+    # the selected set is scratch: free its rows + index array after the pipeline
+    rowarr_free(sel_rows, nsel)
+    mem_free(sel_idx as ptr<void>)
+    return rc
 }
 
 # ============================================================================
 # Result printing
 # ============================================================================
 
-function print_result(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<Row>, nres: i32) {
+function print_result(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<ResultBuf>, nres: i32) {
     # sqlite3 prints nothing at all for an empty result set (no header either)
     if nres == 0 {
         return
@@ -1941,10 +2197,6 @@ function print_result(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i
             out_cols = out_cols + 1
         }
         c = c + 1
-    }
-    # Row cells hold at most 16 values; never read past them
-    if out_cols > 16 {
-        out_cols = 16
     }
     # header
     let mut line: string = ""
@@ -1986,7 +2238,7 @@ function print_result(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i
         let mut c2: i32 = 0
         while c2 < out_cols {
             let mut buf: array<u8, 96> = []
-            v_format(res[r].cells[c2], buf, 96)
+            v_format(res[0].rows[r].cells[c2], buf, 96)
             let piece: string = buf
             rline = rline + piece
             if c2 < out_cols - 1 {
@@ -2009,7 +2261,7 @@ function print_result(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i
 # rowid order). Every candidate is re-verified against the WHERE clause with
 # the engine's own evaluator, so the restricted scan is provably equivalent
 # to the full scan the index replaces. nrestr stays 0 when no index applies.
-function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, restr: ptr<i32>, nrestr: ptr<i32>) {
+function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, restr: ptr<ptr<i32> >, restr_cap: ptr<i32>, nrestr: ptr<i32>) {
     nrestr[0] = 0
     # single FROM table only: a join's WHERE mixes both tables' columns
     if ti < 0 or sel.has_from == 0 or sel.from_count != 1 or sel.has_where == 0 {
@@ -2062,15 +2314,17 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
     # entries that start with pref (equal key values, ordered by rowid)
     let mut cur: IdxCursor = IdxCursor { stk: [], depth: 0 }
     idx_seek(&db[0].file, db[0].indexes[ii].rootpage, pref, plen, &cur)
-    let mut rids: array<i64, 200> = []
+    let mut rids: ptr<i64> = null
+    let mut rids_cap: i32 = 0
     let mut nrids: i32 = 0
-    while idx_cur_valid(&cur) == 1 and nrids < 200 {
+    while idx_cur_valid(&cur) == 1 {
         let mut ek: array<u8, 700> = []
         let mut elen: i32 = 0
         idx_cur_key(&db[0].file, &cur, ek, 700, &elen)
         if elen < plen or ikey_prefix(ek, elen, pref, plen) == 0 {
             break
         }
+        i64arr_grow(&rids, &rids_cap, nrids + 1)
         rids[nrids] = ikey_rowid_of_entry(ek, elen)
         nrids = nrids + 1
         idx_next(&db[0].file, &cur)
@@ -2098,12 +2352,14 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
         if ridx >= 0 {
             let wv: Value = eval_expr(p, db[0].tables[ti].rows[ridx], sel.where_expr)
             if v_truth(wv) == 1 {
-                restr[nrestr[0]] = ridx
+                i32arr_grow(restr, restr_cap, nrestr[0] + 1)
+                restr[0][nrestr[0]] = ridx
                 nrestr[0] = nrestr[0] + 1
             }
         }
         c2 = c2 + 1
     }
+    mem_free(rids as ptr<void>)
 }
 
 # ============================================================================
@@ -2111,7 +2367,7 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
 # ============================================================================
 
 # dispatch one parsed statement (no transaction handling here)
-function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Row>, nres: ptr<i32>, mode: i32) -> i32 {
+function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     if s[0].kind == ST_CREATE {
         return exec_create(db, &s[0].create)
     }
@@ -2136,52 +2392,63 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Row
     # SELECT: resolve the FROM list (handles joins), then run the executor.
     # Multi-table FROM clauses run in the tree-walking join executor
     # (nested-loop or hash); single-table queries compile to the VDBE.
-    let mut scratch: array<Row, 200> = []
+    let mut scratch: ResultBuf = rbuf_new()
     let mut nr: i32 = 0
     let sel: SelectStmt = s[0].select
     let mut ti: i32 = 0 - 1
-    let mut tis: array<i32, 8> = []
+    let mut tis: ptr<i32> = i32arr_alloc(sel.from_count + 1)
     let mut ntis: i32 = 0
-    let mut bases: array<i32, 8> = []
+    let mut bases: ptr<i32> = i32arr_alloc(sel.from_count + 1)
     if resolve_select_full(db, p, sel, &ti, tis, &ntis, bases) != 0 {
+        mem_free(tis as ptr<void>)
+        mem_free(bases as ptr<void>)
         return 1
     }
+    let mut rc: i32 = 0
     if ntis >= 2 {
         if mode == 1 {
-            return exec_select_join(db, p, sel, tis, ntis, bases, res, 200, nres)
+            rc = exec_select_join(db, p, sel, tis, ntis, bases, res, nres)
+        } else {
+            rc = exec_select_join(db, p, sel, tis, ntis, bases, &scratch, &nr)
+            if rc == 0 {
+                print_result(db, sel, tis, ntis, bases, &scratch, nr)
+            }
+            rbuf_free(&scratch)
         }
-        let rcj: i32 = exec_select_join(db, p, sel, tis, ntis, bases, scratch, 200, &nr)
-        if rcj == 0 {
-            print_result(db, sel, tis, ntis, bases, scratch, nr)
-        }
-        return rcj
+        mem_free(tis as ptr<void>)
+        mem_free(bases as ptr<void>)
+        return rc
     }
-    let mut restr: array<i32, 200> = []
+    let mut restr: ptr<i32> = null
+    let mut restr_cap: i32 = 0
     let mut nrestr: i32 = 0
-    idx_restrict(db, p, sel, ti, restr, &nrestr)
+    idx_restrict(db, p, sel, ti, &restr, &restr_cap, &nrestr)
     if mode == 1 {
-        return exec_select_vdbe_r(db, p, sel, res, 200, nres, restr, nrestr)
+        rc = exec_select_vdbe_r(db, p, sel, res, nres, restr, nrestr)
+    } else {
+        rc = exec_select_vdbe_r(db, p, sel, &scratch, &nr, restr, nrestr)
+        if rc == 0 {
+            print_result(db, sel, tis, ntis, bases, &scratch, nr)
+        }
+        rbuf_free(&scratch)
     }
-    let rc2: i32 = exec_select_vdbe_r(db, p, sel, scratch, 200, &nr, restr, nrestr)
-    if rc2 == 0 {
-        print_result(db, sel, tis, ntis, bases, scratch, nr)
-    }
-    return rc2
+    mem_free(restr as ptr<void>)
+    mem_free(tis as ptr<void>)
+    mem_free(bases as ptr<void>)
+    return rc
 }
 
-export function db_run(db: ptr<Database>, sql: string, res: ptr<Row>, nres: ptr<i32>, mode: i32) -> i32 {
+export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let mut p: Parser = new_parser()
-    let nt: i32 = tokenize(sql, p.toks, 400)
+    let nt: i32 = parser_tokenize(&p, sql)
     if nt < 0 {
         db_set_err(db, "too many tokens")
+        parser_free(&p)
         return 1
     }
-    p.ntok = nt
-    p.pos = 0
-    p.ok = 1
-    p.sql = sql
     nres[0] = 0
     let mut rc: i32 = 0
+    let mut s: Stmt = zero_stmt()
     while true {
         # skip trailing semicolons
         while tok_is_op(p.toks, p.pos, ";") == 1 {
@@ -2190,13 +2457,14 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<Row>, nres: ptr<
         if tok_kind(p.toks, p.pos) == TK_EOF {
             break
         }
-        let mut s: Stmt = zero_stmt()
+        s = zero_stmt()
         let pr: i32 = parse_statement(&p, &s)
         if pr == 0 {
             if p.ok == 0 {
                 buf_copy(db[0].err, 127, p.err, 127)
                 rc = 1
             }
+            stmt_free(&s)
             break
         }
         # ---- transaction control ----
@@ -2254,10 +2522,12 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<Row>, nres: ptr<
                 rc = exec_stmt(db, &p, &s, res, nres, mode)
             }
         }
+        stmt_free(&s)
         if rc != 0 {
             break
         }
     }
+    parser_free(&p)
     return rc
 }
 
@@ -2268,16 +2538,19 @@ export function db_exec(db: ptr<Database>, sql: string) -> i32 {
 
 # convenience: run a SELECT that yields one row / one numeric column
 export function db_query_i64(db: ptr<Database>, sql: string, out: ptr<i64>) -> i32 {
-    let mut res: array<Row, 200> = []
+    let mut res: ResultBuf = rbuf_new()
     let mut nres: i32 = 0
-    let rc: i32 = db_run(db, sql, res, &nres, 1)
+    let rc: i32 = db_run(db, sql, &res, &nres, 1)
     if rc != 0 {
+        rbuf_free(&res)
         return 1
     }
     if nres != 1 {
+        rbuf_free(&res)
         return 1
     }
-    let v: Value = res[0].cells[0]
+    let v: Value = res.rows[0].cells[0]
+    rbuf_free(&res)
     if v.t == TYPE_INTEGER {
         out[0] = v.i
         return 0
@@ -2291,16 +2564,19 @@ export function db_query_i64(db: ptr<Database>, sql: string, out: ptr<i64>) -> i
 
 # convenience: run a SELECT that yields one row / one text column
 export function db_query_str(db: ptr<Database>, sql: string, out: ptr<u8>, cap: i32) -> i32 {
-    let mut res: array<Row, 200> = []
+    let mut res: ResultBuf = rbuf_new()
     let mut nres: i32 = 0
-    let rc: i32 = db_run(db, sql, res, &nres, 1)
+    let rc: i32 = db_run(db, sql, &res, &nres, 1)
     if rc != 0 {
+        rbuf_free(&res)
         return 1
     }
     if nres != 1 {
+        rbuf_free(&res)
         return 1
     }
-    let v: Value = res[0].cells[0]
+    let v: Value = res.rows[0].cells[0]
+    rbuf_free(&res)
     if v.t != TYPE_TEXT {
         return 1
     }
@@ -2313,31 +2589,67 @@ export function db_query_str(db: ptr<Database>, sql: string, out: ptr<u8>, cap: 
     return 0
 }
 
+# free the heap arrays the parser allocated for one statement (null-safe;
+# called after the statement executes, before the parser moves on)
+export function stmt_free(s: ptr<Stmt>) {
+    mem_free(s[0].create.cols as ptr<void>)
+    s[0].create.cols = null
+    s[0].create.col_cap = 0
+    mem_free(s[0].insert.colnames as ptr<void>)
+    s[0].insert.colnames = null
+    s[0].insert.col_cap = 0
+    mem_free(s[0].insert.vals as ptr<void>)
+    s[0].insert.vals = null
+    s[0].insert.val_cap = 0
+    mem_free(s[0].select.cols as ptr<void>)
+    s[0].select.cols = null
+    s[0].select.col_cap = 0
+    mem_free(s[0].select.from_tables as ptr<void>)
+    s[0].select.from_tables = null
+    s[0].select.from_cap = 0
+    mem_free(s[0].select.group_exprs as ptr<void>)
+    s[0].select.group_exprs = null
+    s[0].select.group_cap = 0
+    mem_free(s[0].select.order_exprs as ptr<void>)
+    s[0].select.order_exprs = null
+    mem_free(s[0].select.order_descs as ptr<void>)
+    s[0].select.order_descs = null
+    s[0].select.order_cap = 0
+    mem_free(s[0].update.colnames as ptr<void>)
+    s[0].update.colnames = null
+    mem_free(s[0].update.exprs as ptr<void>)
+    s[0].update.exprs = null
+    s[0].update.col_cap = 0
+    mem_free(s[0].create_index.cols as ptr<void>)
+    s[0].create_index.cols = null
+    s[0].create_index.col_cap = 0
+}
+
 export function zero_stmt() -> Stmt {
     return Stmt {
         kind: 0,
-        create: CreateStmt { table: NameBuf { b: [] }, col_count: 0, cols: [] },
+        create: CreateStmt { table: NameBuf { b: [] }, col_count: 0, cols: null, col_cap: 0 },
         insert: InsertStmt {
-            table: NameBuf { b: [] }, col_count: 0, colnames: [],
-            val_count: 0, vals: []
+            table: NameBuf { b: [] }, col_count: 0, colnames: null, col_cap: 0,
+            val_count: 0, vals: null, val_cap: 0
         },
         select: SelectStmt {
-            col_count: 0, cols: [], from_count: 0, from_tables: [],
+            col_count: 0, cols: null, col_cap: 0, from_count: 0, from_tables: null, from_cap: 0,
             has_from: 0, has_where: 0, where_expr: 0,
-            has_group: 0, group_count: 0, group_exprs: [],
+            has_group: 0, group_count: 0, group_exprs: null, group_cap: 0,
             has_having: 0, having_expr: 0,
-            has_order: 0, order_count: 0, order_exprs: [], order_descs: [],
+            has_order: 0, order_count: 0, order_exprs: null, order_descs: null, order_cap: 0,
             has_limit: 0, limit: 0, is_agg: 0
         },
         drop: DropStmt { table: NameBuf { b: [] } },
         update: UpdateStmt {
-            table: NameBuf { b: [] }, col_count: 0, colnames: [], exprs: [],
+            table: NameBuf { b: [] }, col_count: 0, colnames: null, exprs: null, col_cap: 0,
             has_where: 0, where_expr: 0
         },
         delete: DeleteStmt { table: NameBuf { b: [] }, has_where: 0, where_expr: 0 },
         create_index: CreateIndexStmt {
             name: NameBuf { b: [] }, table: NameBuf { b: [] },
-            col_count: 0, cols: [], unique: 0
+            col_count: 0, cols: null, col_cap: 0, unique: 0
         },
         drop_index: DropIndexStmt { name: NameBuf { b: [] } }
     }

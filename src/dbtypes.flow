@@ -2,7 +2,9 @@
 # Row/Table/Database live here (not engine.flow) so that both the tree-walking
 # executor (engine.flow) and the VDBE bytecode compiler/VM (vdbe.flow) can
 # import them without a module cycle. Also hosts the expression-tree column
-# resolvers shared by both executors.
+# resolvers shared by both executors, plus the dynamic row/result ownership
+# helpers (rows and result buffers are heap arrays now — the old fixed caps
+# are gone).
 
 import sqlite.value {
     Value, v_null, v_int, v_real, buf_eq_ci, buf_set_str, span_is_int,
@@ -12,24 +14,32 @@ import sqlite.value {
 import sqlite.pager { DbFile, pager_init }
 import sqlite.ast { NameBuf, ColDef, Expr, SelectStmt, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR }
 import sqlite.parser { Parser }
+import sqlite.dynarr { SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, mem_free }
 
-export const MAX_TABLES: i32 = 8
-export const MAX_INDEXES: i32 = 8
-export const MAX_ROWS: i32 = 200
+extern {
+    function malloc(size: i64) -> ptr<void>
+    function realloc(p: ptr<void>, size: i64) -> ptr<void>
+}
 
+# A Row is a heap cell array (width varies: a table's column count, or the
+# summed widths of every FROM table for a joined row). Rows are shallow-copied
+# by struct assignment (the cells pointer is shared), so a row that is mutated
+# after a copy must be cloned first (row_clone); see the ownership rules in
+# engine.flow / vdbe.flow.
 export struct Row {
-    # 16 cells: a joined row (FROM a, b) holds the concatenation of both
-    # tables' columns, so `SELECT * FROM a, b` can span two 8-column tables
-    cells: array<Value, 16>,
+    cells: ptr<Value>,
+    cap: i32,
     rowid: i64
 }
 
 export struct Table {
     name: NameBuf,
     col_count: i32,
-    cols: array<ColDef, 8>,
+    cols: ptr<ColDef>,
+    col_cap: i32,
     row_count: i32,
-    rows: array<Row, 200>,
+    rows: ptr<Row>,
+    row_cap: i32,
     next_rowid: i64,
     rootpage: i32,      # root page of this table's b-tree
     schema_rowid: i64   # rowid of this table's row in the page-1 catalog
@@ -41,7 +51,8 @@ export struct Index {
     name: NameBuf,
     table: NameBuf,         # the table this index is on
     col_count: i32,
-    cols: array<i32, 8>,    # column indices into the table
+    cols: ptr<i32>,         # column indices into the table
+    col_cap: i32,
     unique: i32,
     rootpage: i32,          # root page of the index b-tree
     schema_rowid: i64       # rowid of this index's row in the page-1 catalog
@@ -49,9 +60,11 @@ export struct Index {
 
 export struct Database {
     table_count: i32,
-    tables: array<Table, 8>,
+    tables: ptr<Table>,
+    table_cap: i32,
     index_count: i32,
-    indexes: array<Index, 8>,
+    indexes: ptr<Index>,
+    index_cap: i32,
     seq: i64,           # next catalog rowid
     file: DbFile,       # the pager (on-disk pages)
     txn: i32,           # 1 while an explicit BEGIN..COMMIT transaction is open
@@ -60,8 +73,9 @@ export struct Database {
 }
 
 export function db_init(db: ptr<Database>) {
-    # tables/err arrays are zero-initialized by the struct literal; only
-    # reset the mutable counters here (C cannot reassign whole arrays).
+    # counters only: heap arrays are grown on demand (tables/indexes start
+    # null and are realloc'd by the ensure helpers). C cannot reassign arrays;
+    # pointers are left untouched here.
     db[0].table_count = 0
     db[0].index_count = 0
     db[0].seq = 1
@@ -95,6 +109,177 @@ export function find_index(db: ptr<Database>, name: ptr<u8>) -> i32 {
         i = i + 1
     }
     return 0 - 1
+}
+
+# ============================================================================
+# Row ownership helpers
+# ============================================================================
+
+# a fresh row with ncells zeroed cells (owned by the caller)
+export function row_alloc(ncells: i32) -> Row {
+    let mut r: Row = Row { cells: null, cap: 0, rowid: 0 }
+    if ncells > 0 {
+        r.cells = malloc((ncells as i64) * SZ_VALUE) as ptr<Value>
+        r.cap = ncells
+        let mut k: i32 = 0
+        while k < ncells {
+            r.cells[k] = v_null()
+            k = k + 1
+        }
+    }
+    return r
+}
+
+# free a row's cells (null-safe); the row struct itself is not freed
+export function row_free(r: ptr<Row>) {
+    mem_free(r[0].cells as ptr<void>)
+    r[0].cells = null
+    r[0].cap = 0
+}
+
+# deep copy: fresh cells with src's values (src and dst do not share storage)
+export function row_clone(src: Row, ncells: i32) -> Row {
+    let mut r: Row = row_alloc(ncells)
+    let mut k: i32 = 0
+    while k < ncells and k < src.cap {
+        r.cells[k] = src.cells[k]
+        k = k + 1
+    }
+    r.rowid = src.rowid
+    return r
+}
+
+# grow r's cells so it holds at least ncells values (caller fills them all)
+export function row_ensure_cells(r: ptr<Row>, ncells: i32) {
+    if ncells <= r[0].cap {
+        return
+    }
+    r[0].cells = realloc(r[0].cells as ptr<void>, (ncells as i64) * SZ_VALUE) as ptr<Value>
+    r[0].cap = ncells
+}
+
+# grow a row array so `need` slots fit; new slots are zeroed (cells = null)
+export function rowarr_grow(rows: ptr<ptr<Row> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    rows[0] = realloc(rows[0] as ptr<void>, (nc as i64) * SZ_ROW) as ptr<Row>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        rows[0][i] = Row { cells: null, cap: 0, rowid: 0 }
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+# free a row array: each row's cells plus the array itself
+export function rowarr_free(rows: ptr<Row>, n: i32) {
+    if rows == null {
+        return
+    }
+    let mut i: i32 = 0
+    while i < n {
+        if rows[i].cells != null {
+            mem_free(rows[i].cells as ptr<void>)
+            rows[i].cells = null
+        }
+        i = i + 1
+    }
+    mem_free(rows as ptr<void>)
+}
+
+# grow the database's table / index arrays (new slots are written in full by
+# exec_create / load_table before use)
+export function tabarr_grow(db: ptr<Database>, need: i32) {
+    if need <= db[0].table_cap {
+        return
+    }
+    let mut nc: i32 = db[0].table_cap * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    db[0].tables = realloc(db[0].tables as ptr<void>, (nc as i64) * SZ_TABLE) as ptr<Table>
+    let mut i: i32 = db[0].table_cap
+    while i < nc {
+        db[0].tables[i] = Table {
+            name: NameBuf { b: [] }, col_count: 0, cols: null, col_cap: 0,
+            row_count: 0, rows: null, row_cap: 0, next_rowid: 0,
+            rootpage: 0, schema_rowid: 0
+        }
+        i = i + 1
+    }
+    db[0].table_cap = nc
+}
+
+export function idxarr_grow(db: ptr<Database>, need: i32) {
+    if need <= db[0].index_cap {
+        return
+    }
+    let mut nc: i32 = db[0].index_cap * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    db[0].indexes = realloc(db[0].indexes as ptr<void>, (nc as i64) * SZ_INDEX) as ptr<Index>
+    let mut i: i32 = db[0].index_cap
+    while i < nc {
+        db[0].indexes[i] = Index {
+            name: NameBuf { b: [] }, table: NameBuf { b: [] }, col_count: 0,
+            cols: null, col_cap: 0, unique: 0, rootpage: 0, schema_rowid: 0
+        }
+        i = i + 1
+    }
+    db[0].index_cap = nc
+}
+
+# ============================================================================
+# Result buffers: the caller owns a growable array of rows; the executor
+# writes result rows into it (ensuring cell capacity) and the caller frees it
+# with rbuf_free after use. Rows in the buffer are deep copies, so the caller
+# and the executor never share cell storage.
+# ============================================================================
+
+export struct ResultBuf {
+    rows: ptr<Row>,
+    cap: i32
+}
+
+export function rbuf_new() -> ResultBuf {
+    return ResultBuf { rows: null, cap: 0 }
+}
+
+export function rbuf_grow(b: ptr<ResultBuf>, need: i32) {
+    rowarr_grow(&b[0].rows, &b[0].cap, need)
+}
+
+# deep-copy src (ncells values) into result row i, growing as needed
+export function rbuf_put(b: ptr<ResultBuf>, i: i32, src: Row, ncells: i32) {
+    rowarr_grow(&b[0].rows, &b[0].cap, i + 1)
+    row_ensure_cells(&b[0].rows[i], ncells)
+    let mut k: i32 = 0
+    while k < ncells {
+        b[0].rows[i].cells[k] = src.cells[k]
+        k = k + 1
+    }
+    b[0].rows[i].rowid = src.rowid
+}
+
+export function rbuf_free(b: ptr<ResultBuf>) {
+    rowarr_free(b[0].rows, b[0].cap)
+    b[0].rows = null
+    b[0].cap = 0
 }
 
 # ============================================================================
@@ -288,13 +473,11 @@ export function resolve_expr_cols(p: ptr<Parser>, db: ptr<Database>, ti: i32, ei
 # arena shared across statements safe. Fills tis[0..ntis) with the table
 # indices of the FROM list (in order) and bases[] with each table's column
 # offset within a joined row; sets *ti_out to the first table (or -1 for no
-# FROM). Returns 0 on success, 1 with db.err set on failure.
+# FROM). Returns 0 on success, 1 with db.err set on failure. Callers must
+# provide tis/bases arrays with room for sel.from_count entries.
 export function resolve_select_full(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti_out: ptr<i32>, tis: ptr<i32>, ntis: ptr<i32>, bases: ptr<i32>) -> i32 {
     ntis[0] = 0
-    let mut nf: i32 = sel.from_count
-    if nf > 8 {
-        nf = 8
-    }
+    let nf: i32 = sel.from_count
     let mut i: i32 = 0
     while i < nf {
         let t: i32 = find_table(db, sel.from_tables[i].b)

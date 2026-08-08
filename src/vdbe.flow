@@ -22,7 +22,8 @@ import sqlite.value {
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL
 }
 import sqlite.dbtypes {
-    Database, Row, to_number, to_sum_number, num_val, resolve_select
+    Database, Row, ResultBuf, to_number, to_sum_number, num_val, resolve_select,
+    row_alloc, row_ensure_cells, rowarr_grow, rowarr_free, rbuf_put
 }
 import sqlite.ast {
     Expr, SelectStmt,
@@ -31,7 +32,13 @@ import sqlite.ast {
     OP_AND, OP_OR,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX
 }
+import sqlite.dynarr { valarr_grow, i32arr_grow, i32arr_alloc, mem_free, SZ_INSTR, SZ_AGGACC }
 import sqlite.parser { Parser }
+
+extern {
+    function malloc(size: i64) -> ptr<void>
+    function realloc(p: ptr<void>, size: i64) -> ptr<void>
+}
 
 # ============================================================================
 # Opcodes (structural opcodes are >= 100; arithmetic/comparison/logic reuse
@@ -58,11 +65,7 @@ export const OP_MEMBER_FIRST: i32 = 116
 export const OP_MEMBER_NEXT: i32 = 117
 export const OP_MEMBER_COLUMN: i32 = 118
 export const OP_ACC_RESET: i32 = 119
-
-const MAX_PROG: i32 = 512
-const MAX_LITS: i32 = 64
-const MAX_SLOTS: i32 = 8
-const MAX_STK: i32 = 64
+export const OP_NOT: i32 = 120
 
 export struct Instr {
     op: i32,
@@ -72,20 +75,24 @@ export struct Instr {
 }
 
 export struct Program {
-    instrs: array<Instr, 512>,
+    instrs: ptr<Instr>,
+    instr_cap: i32,
     n_instr: i32,
-    lits: array<Value, 64>,
+    lits: ptr<Value>,
+    lits_cap: i32,
     n_lits: i32,
     ncols: i32,                # output columns (after * expansion)
     nkeys: i32,                # number of ORDER BY sort keys
     has_order: i32,
-    order_descs: array<i32, 8>,
+    order_descs: ptr<i32>,
+    order_cap: i32,
     has_limit: i32,
     limit: i64,
     nagg: i32,                 # aggregate accumulator slots
-    aggfnc: array<i32, 8>,
-    aggarg: array<i32, 8>,     # arena index of each aggregate's argument
-    aggstar: array<i32, 8>,    # 1 if the aggregate is COUNT(*)
+    aggfnc: ptr<i32>,
+    aggarg: ptr<i32>,          # arena index of each aggregate's argument
+    aggstar: ptr<i32>,         # 1 if the aggregate is COUNT(*)
+    agg_cap: i32,
     is_grouped: i32
 }
 
@@ -99,44 +106,146 @@ struct AggAcc {
     best: Value
 }
 
+# local growth helpers (Instr / AggAcc are private to this module)
+function instrarr_grow(a: ptr<ptr<Instr> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 64 {
+        nc = 64
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_INSTR) as ptr<Instr>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = Instr { op: 0, p1: 0, p2: 0, p3: 0 }
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+function aggarr_grow(a: ptr<ptr<AggAcc> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 8 {
+        nc = 8
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_AGGACC) as ptr<AggAcc>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = AggAcc {
+            count: 0, isum: 0, fsum: 0.0, all_int: 0, seen: 0,
+            best: Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: [] }
+        }
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+# free a compiled program's heap buffers
+export function program_free(prog: ptr<Program>) {
+    mem_free(prog[0].instrs as ptr<void>)
+    mem_free(prog[0].lits as ptr<void>)
+    mem_free(prog[0].order_descs as ptr<void>)
+    mem_free(prog[0].aggfnc as ptr<void>)
+    mem_free(prog[0].aggarg as ptr<void>)
+    mem_free(prog[0].aggstar as ptr<void>)
+    prog[0].instrs = null
+    prog[0].instr_cap = 0
+    prog[0].lits = null
+    prog[0].lits_cap = 0
+    prog[0].order_descs = null
+    prog[0].order_cap = 0
+    prog[0].aggfnc = null
+    prog[0].aggarg = null
+    prog[0].aggstar = null
+    prog[0].agg_cap = 0
+}
+
+# free a VM's heap buffers (rows/gkeys carry their own cell arrays)
+export function vm_free(vm: ptr<Vm>) {
+    mem_free(vm[0].stk as ptr<void>)
+    mem_free(vm[0].sel as ptr<void>)
+    mem_free(vm[0].grep as ptr<void>)
+    mem_free(vm[0].gidx as ptr<void>)
+    mem_free(vm[0].gcount as ptr<void>)
+    mem_free(vm[0].gstart as ptr<void>)
+    mem_free(vm[0].gfill as ptr<void>)
+    mem_free(vm[0].gmembers as ptr<void>)
+    mem_free(vm[0].sortord as ptr<void>)
+    mem_free(vm[0].sortkeys as ptr<void>)
+    mem_free(vm[0].restrict as ptr<void>)
+    mem_free(vm[0].acc as ptr<void>)
+    mem_free(vm[0].gperm as ptr<void>)
+    rowarr_free(vm[0].gkeys, vm[0].gkeys_cap)
+    rowarr_free(vm[0].rows, vm[0].rows_cap)
+    vm[0].gkeys = null
+    vm[0].gkeys_cap = 0
+    vm[0].rows = null
+    vm[0].rows_cap = 0
+}
+
 # execution state. Kept deliberately small: grouping uses member lists (i32
 # arrays) rather than a per-group accumulator bank, and result rows are
 # written straight into the caller's buffer (sort keys live in a flat array).
 export struct Vm {
     pc: i32,
     sp: i32,
-    stk: array<Value, 64>,
+    stk: ptr<Value>,
+    stk_cap: i32,
     cur: i32,
     row_count: i32,
     cur_group: i32,
     ngroups: i32,
-    nsel: i32,                 # selected rows encountered in the scan
-    sel: array<i32, 200>,      # table row index of each selected row
-    grep: array<i32, 200>,     # representative row index per group
-    gkeys: array<Row, 200>,    # stored group-key values
-    gidx: array<i32, 200>,     # group id of each selected row
-    gcount: array<i32, 200>,   # member count per group
-    gstart: array<i32, 200>,   # member-list offset per group
-    gfill: array<i32, 200>,    # compaction fill pointer per group
-    gmembers: array<i32, 200>, # group-major member row indices
+    nsel: i32,                  # selected rows encountered in the scan
+    sel: ptr<i32>,              # table row index of each selected row
+    sel_cap: i32,
+    grep: ptr<i32>,             # representative row index per group
+    grep_cap: i32,
+    gkeys: ptr<Row>,            # stored group-key values
+    gkeys_cap: i32,
+    gidx: ptr<i32>,             # group id of each selected row
+    gidx_cap: i32,
+    gcount: ptr<i32>,           # member count per group
+    gcount_cap: i32,
+    gstart: ptr<i32>,           # member-list offset per group
+    gstart_cap: i32,
+    gfill: ptr<i32>,            # compaction fill pointer per group
+    gfill_cap: i32,
+    gmembers: ptr<i32>,         # group-major member row indices
+    gmembers_cap: i32,
+    gperm: ptr<i32>,            # group emission order: sorted by the group key
+    gperm_cap: i32,             # (sqlite3 emits GROUP BY output in key order)
     nout: i32,
-    mrow: i32,                 # current member row in the member loop
+    mrow: i32,                  # current member row in the member loop
     mbase: i32,
     mcnt: i32,
     mcur: i32,
-    acc: array<AggAcc, 8>,     # accumulator bank for the group being emitted
-    rows: array<Row, 200>,     # result rows produced during execution
-    sortord: array<i32, 200>,  # ORDER BY permutation (only i32s are swapped)
-    sortkeys: array<Value, 1600>,
-    nrestrict: i32,            # length of the index-restricted scan list
-    rpos: i32,                 # position in the restricted scan
-    restrict: array<i32, 200>  # row indices the scan visits (index lookup)
+    acc: ptr<AggAcc>,           # accumulator bank for the group being emitted
+    acc_cap: i32,
+    rows: ptr<Row>,             # result rows produced during execution
+    rows_cap: i32,
+    sortord: ptr<i32>,          # ORDER BY permutation (only i32s are swapped)
+    sortord_cap: i32,
+    stride: i32,                # sortkeys stride (ORDER BY key count)
+    sortkeys: ptr<Value>,
+    sortkeys_cap: i32,
+    nrestrict: i32,             # length of the index-restricted scan list
+    rpos: i32,                  # position in the restricted scan
+    restrict: ptr<i32>,         # row indices the scan visits (index lookup)
+    restrict_cap: i32
 }
 
 function emit(prog: ptr<Program>, op: i32, p1: i32, p2: i32, p3: i32) -> i32 {
-    if prog[0].n_instr >= MAX_PROG {
-        return 1
-    }
+    instrarr_grow(&prog[0].instrs, &prog[0].instr_cap, prog[0].n_instr + 1)
     prog[0].instrs[prog[0].n_instr] = Instr { op: op, p1: p1, p2: p2, p3: p3 }
     prog[0].n_instr = prog[0].n_instr + 1
     return 0
@@ -144,16 +253,42 @@ function emit(prog: ptr<Program>, op: i32, p1: i32, p2: i32, p3: i32) -> i32 {
 
 function add_lit(prog: ptr<Program>, v: Value) -> i32 {
     let idx: i32 = prog[0].n_lits
-    if idx < MAX_LITS {
-        prog[0].lits[idx] = v
-        prog[0].n_lits = idx + 1
-    }
+    valarr_grow(&prog[0].lits, &prog[0].lits_cap, idx + 1)
+    prog[0].lits[idx] = v
+    prog[0].n_lits = idx + 1
     return idx
 }
 
 # ============================================================================
 # Compiler: SelectStmt -> Program
 # ============================================================================
+
+# the three aggregate-metadata arrays are grown together and share one cap,
+# so a single growth path keeps them consistent (independent i32arr_grow calls
+# with the same cap would only ever allocate the first one)
+function aggmeta_grow(prog: ptr<Program>, need: i32) {
+    if need <= prog[0].agg_cap {
+        return
+    }
+    let mut nc: i32 = prog[0].agg_cap * 2
+    if nc < 8 {
+        nc = 8
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    prog[0].aggfnc = realloc(prog[0].aggfnc as ptr<void>, (nc as i64) * 4) as ptr<i32>
+    prog[0].aggarg = realloc(prog[0].aggarg as ptr<void>, (nc as i64) * 4) as ptr<i32>
+    prog[0].aggstar = realloc(prog[0].aggstar as ptr<void>, (nc as i64) * 4) as ptr<i32>
+    let mut i: i32 = prog[0].agg_cap
+    while i < nc {
+        prog[0].aggfnc[i] = 0
+        prog[0].aggarg[i] = 0
+        prog[0].aggstar[i] = 0
+        i = i + 1
+    }
+    prog[0].agg_cap = nc
+}
 
 # register an aggregate function node, returning its accumulator slot
 function assign_agg(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i32) -> i32 {
@@ -162,12 +297,13 @@ function assign_agg(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: 
         return slot
     }
     let ns: i32 = prog[0].nagg
-    if ns >= MAX_SLOTS {
-        return 0 - 1
-    }
+    aggmeta_grow(prog, ns + 1)
     let e: Expr = p[0].arena[eidx]
     prog[0].aggfnc[ns] = e.fnc
     prog[0].aggarg[ns] = e.right
+    # aggstar must be fully initialized: realloc'd slots are not zeroed, and a
+    # stale value would make a plain aggregate step in star mode (no argument)
+    prog[0].aggstar[ns] = 0
     if p[0].arena[e.right].kind == EX_STAR {
         prog[0].aggstar[ns] = 1
     }
@@ -219,6 +355,9 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
     if e.kind == EX_UNARY {
         if emit_expr(p, prog, aggmap, e.right, ctx) != 0 {
             return 1
+        }
+        if e.op == 1 {
+            return emit(prog, OP_NOT, 0, 0, 0)
         }
         return emit(prog, OP_NEG, 0, 0, 0)
     }
@@ -324,6 +463,7 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
     prog[0].has_limit = sel.has_limit
     prog[0].limit = sel.limit
     prog[0].is_grouped = sel.has_group
+    i32arr_grow(&prog[0].order_descs, &prog[0].order_cap, sel.order_count)
     let mut t: i32 = 0
     while t < sel.order_count {
         prog[0].order_descs[t] = sel.order_descs[t]
@@ -343,11 +483,12 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
     }
     prog[0].ncols = oc
     # register aggregates from projection roots, HAVING, and ORDER BY
-    let mut aggmap: array<i32, 400> = []
-    let mut i: i32 = 0
-    while i < 400 {
-        aggmap[i] = 0 - 1
-        i = i + 1
+    # (aggmap is indexed by arena index, so it covers every expression)
+    let mut aggmap: ptr<i32> = i32arr_alloc(p[0].nexpr + 1)
+    let mut amap_i: i32 = 0
+    while amap_i <= p[0].nexpr {
+        aggmap[amap_i] = 0 - 1
+        amap_i = amap_i + 1
     }
     cc = 0
     while cc < sel.col_count {
@@ -445,7 +586,9 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
 
     # ---- post-scan: aggregates / groups emit their rows here ----
     if sel.has_group == 1 or sel.is_agg == 1 {
-        if emit(prog, OP_GROUP_FIRST, 0, 0, 0) != 0 {
+        # p1 carries the group-key column count so the VM can order groups by
+        # key at finalization (sqlite3 emits GROUP BY output in key order)
+        if emit(prog, OP_GROUP_FIRST, sel.group_count, 0, 0) != 0 {
             return 1
         }
         if sel.has_group == 1 {
@@ -505,6 +648,7 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
         }
     }
     emit(prog, OP_HALT, 0, 0, 0)
+    mem_free(aggmap as ptr<void>)
     return 0
 }
 
@@ -512,12 +656,10 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
 # VM helpers
 # ============================================================================
 
-@inline
 function stk_push(vm: ptr<Vm>, v: Value) {
-    if vm[0].sp < MAX_STK {
-        vm[0].stk[vm[0].sp] = v
-        vm[0].sp = vm[0].sp + 1
-    }
+    valarr_grow(&vm[0].stk, &vm[0].stk_cap, vm[0].sp + 1)
+    vm[0].stk[vm[0].sp] = v
+    vm[0].sp = vm[0].sp + 1
 }
 
 @inline
@@ -733,20 +875,16 @@ function acc_final(fnc: i32, a: ptr<AggAcc>) -> Value {
 # find or create the group whose key values match the top nkeys stack values.
 # Records the current scan row as a member of the group (sel + gidx) and, for
 # a new group, stores its keys and representative row.
-@inline
 function group_match(vm: ptr<Vm>, nkeys: i32) {
-    let mut keys: array<Value, 8> = []
-    let mut i: i32 = nkeys - 1
-    while i >= 0 {
-        keys[i] = stk_pop(vm)
-        i = i - 1
-    }
+    # the group keys occupy the top nkeys stack slots (stk[base .. sp));
+    # compare in place and consume them on exit
+    let base: i32 = vm[0].sp - nkeys
     let mut g: i32 = 0
     while g < vm[0].ngroups {
         let mut same: i32 = 1
         let mut k: i32 = 0
         while k < nkeys {
-            if v_compare(keys[k], vm[0].gkeys[g].cells[k]) != 0 {
+            if v_compare(vm[0].stk[base + k], vm[0].gkeys[g].cells[k]) != 0 {
                 same = 0
                 break
             }
@@ -754,6 +892,9 @@ function group_match(vm: ptr<Vm>, nkeys: i32) {
         }
         if same == 1 {
             vm[0].cur_group = g
+            vm[0].sp = base
+            i32arr_grow(&vm[0].gidx, &vm[0].gidx_cap, vm[0].nsel + 1)
+            i32arr_grow(&vm[0].sel, &vm[0].sel_cap, vm[0].nsel + 1)
             vm[0].gidx[vm[0].nsel] = g
             vm[0].gcount[g] = vm[0].gcount[g] + 1
             vm[0].sel[vm[0].nsel] = vm[0].cur
@@ -764,25 +905,33 @@ function group_match(vm: ptr<Vm>, nkeys: i32) {
     }
     # create a new group
     let ng: i32 = vm[0].ngroups
-    if ng < 200 {
-        let mut k2: i32 = 0
-        while k2 < nkeys {
-            vm[0].gkeys[ng].cells[k2] = keys[k2]
-            k2 = k2 + 1
-        }
-        vm[0].grep[ng] = vm[0].cur
-        vm[0].gcount[ng] = 1
-        vm[0].gidx[vm[0].nsel] = ng
-        vm[0].sel[vm[0].nsel] = vm[0].cur
-        vm[0].nsel = vm[0].nsel + 1
-        vm[0].ngroups = ng + 1
-        vm[0].cur_group = ng
+    i32arr_grow(&vm[0].grep, &vm[0].grep_cap, ng + 1)
+    i32arr_grow(&vm[0].gcount, &vm[0].gcount_cap, ng + 1)
+    rowarr_grow(&vm[0].gkeys, &vm[0].gkeys_cap, ng + 1)
+    row_ensure_cells(&vm[0].gkeys[ng], nkeys)
+    let mut k2: i32 = 0
+    while k2 < nkeys {
+        vm[0].gkeys[ng].cells[k2] = vm[0].stk[base + k2]
+        k2 = k2 + 1
     }
+    vm[0].grep[ng] = vm[0].cur
+    vm[0].gcount[ng] = 1
+    vm[0].sp = base
+    i32arr_grow(&vm[0].gidx, &vm[0].gidx_cap, vm[0].nsel + 1)
+    i32arr_grow(&vm[0].sel, &vm[0].sel_cap, vm[0].nsel + 1)
+    vm[0].gidx[vm[0].nsel] = ng
+    vm[0].sel[vm[0].nsel] = vm[0].cur
+    vm[0].nsel = vm[0].nsel + 1
+    vm[0].ngroups = ng + 1
+    vm[0].cur_group = ng
 }
 
 # compact the per-row group ids into group-major member lists (prefix sums),
 # the same two-pass layout the tree-walking evaluator uses
 function group_first(vm: ptr<Vm>) {
+    i32arr_grow(&vm[0].gstart, &vm[0].gstart_cap, vm[0].ngroups + 1)
+    i32arr_grow(&vm[0].gfill, &vm[0].gfill_cap, vm[0].ngroups + 1)
+    i32arr_grow(&vm[0].gmembers, &vm[0].gmembers_cap, vm[0].nsel + 1)
     let mut offset: i32 = 0
     let mut g: i32 = 0
     while g < vm[0].ngroups {
@@ -804,6 +953,23 @@ function group_first(vm: ptr<Vm>) {
     }
 }
 
+# is group gi's key strictly less than group gj's key? (lexicographic over the
+# GROUP BY key columns, NULLs first — the order sqlite3 emits groups in)
+function group_key_lt(vm: ptr<Vm>, gi: i32, gj: i32, nkeys: i32) -> i32 {
+    let mut k: i32 = 0
+    while k < nkeys {
+        let c: i32 = v_compare(vm[0].gkeys[gi].cells[k], vm[0].gkeys[gj].cells[k])
+        if c != 0 {
+            if c < 0 {
+                return 1
+            }
+            return 0
+        }
+        k = k + 1
+    }
+    return 0
+}
+
 # ORDER BY key comparison across multiple keys (same rules as the tree sort).
 # Both sides go through the permutation, so only the sortord array is swapped.
 @inline
@@ -812,7 +978,7 @@ function key_cmp(vm: ptr<Vm>, a: i32, b: i32, descs: ptr<i32>, nkeys: i32) -> i3
     let rb: i32 = vm[0].sortord[b]
     let mut t: i32 = 0
     while t < nkeys {
-        let cmp: i32 = v_compare(vm[0].sortkeys[ra * 8 + t], vm[0].sortkeys[rb * 8 + t])
+        let cmp: i32 = v_compare(vm[0].sortkeys[ra * vm[0].stride + t], vm[0].sortkeys[rb * vm[0].stride + t])
         if descs[t] == 1 {
             cmp = 0 - cmp
         }
@@ -826,6 +992,7 @@ function key_cmp(vm: ptr<Vm>, a: i32, b: i32, descs: ptr<i32>, nkeys: i32) -> i3
 
 # bubble-sort the ORDER BY permutation by the precomputed sort keys
 function vm_sort(vm: ptr<Vm>, descs: ptr<i32>, nkeys: i32) {
+    i32arr_grow(&vm[0].sortord, &vm[0].sortord_cap, vm[0].nout)
     let mut i: i32 = 0
     while i < vm[0].nout {
         vm[0].sortord[i] = i
@@ -851,7 +1018,7 @@ function vm_sort(vm: ptr<Vm>, descs: ptr<i32>, nkeys: i32) {
 # executed repeatedly (sqlite3_prepare + sqlite3_step semantics). restr is an
 # optional list of row indices (from an index lookup) that the scan visits
 # instead of the whole table — NULL/0 for a full scan.
-export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32) -> i32 {
+export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<ResultBuf>, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32) -> i32 {
     nres[0] = 0
     vm[0].pc = 0
     vm[0].sp = 0
@@ -866,8 +1033,13 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
     vm[0].mcur = 0
     vm[0].rpos = 0 - 1
     vm[0].nrestrict = nrestr
+    vm[0].stride = prog[0].nkeys
+    if vm[0].stride < 1 {
+        vm[0].stride = 1
+    }
+    i32arr_grow(&vm[0].restrict, &vm[0].restrict_cap, nrestr)
     let mut ri: i32 = 0
-    while ri < nrestr and ri < 200 {
+    while ri < nrestr {
         vm[0].restrict[ri] = restr[ri]
         ri = ri + 1
     }
@@ -924,30 +1096,24 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             stk_push(vm, prog[0].lits[ins.p1])
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_RESULT_ROW {
-            if vm[0].nout < 200 {
-                if prog[0].has_order == 1 and prog[0].nkeys > 0 {
-                    # ordered: buffer rows + keys, the sort permutes them and
-                    # a single gather fills the caller's buffer at the end
-                    let mut rr: i32 = ins.p1 - 1
-                    while rr >= 0 {
-                        vm[0].rows[vm[0].nout].cells[rr] = stk_pop(vm)
-                        rr = rr - 1
-                    }
-                    let mut kk: i32 = ins.p2 - 1
-                    while kk >= 0 {
-                        vm[0].sortkeys[vm[0].nout * 8 + kk] = stk_pop(vm)
-                        kk = kk - 1
-                    }
-                } else {
-                    # unordered: write straight into the caller's buffer
-                    let mut rr: i32 = ins.p1 - 1
-                    while rr >= 0 {
-                        res[vm[0].nout].cells[rr] = stk_pop(vm)
-                        rr = rr - 1
-                    }
-                }
-                vm[0].nout = vm[0].nout + 1
+            # buffer every result row in vm.rows; the final gather deep-copies
+            # into the caller's result buffer (LIMIT + ORDER BY applied there)
+            rowarr_grow(&vm[0].rows, &vm[0].rows_cap, vm[0].nout + 1)
+            row_ensure_cells(&vm[0].rows[vm[0].nout], ins.p1)
+            let mut rr: i32 = ins.p1 - 1
+            while rr >= 0 {
+                vm[0].rows[vm[0].nout].cells[rr] = stk_pop(vm)
+                rr = rr - 1
             }
+            if prog[0].has_order == 1 and prog[0].nkeys > 0 {
+                let mut kk: i32 = ins.p2 - 1
+                while kk >= 0 {
+                    valarr_grow(&vm[0].sortkeys, &vm[0].sortkeys_cap, vm[0].nout * vm[0].stride + kk + 1)
+                    vm[0].sortkeys[vm[0].nout * vm[0].stride + kk] = stk_pop(vm)
+                    kk = kk - 1
+                }
+            }
+            vm[0].nout = vm[0].nout + 1
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_IF_NOT {
             let v: Value = stk_pop(vm)
@@ -983,12 +1149,13 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                 vm[0].pc = ins.p1   # back to the loop body
             }
         } elif op == OP_MEMBER_FIRST {
-            let g: i32 = vm[0].cur_group
+            let g: i32 = vm[0].gperm[vm[0].cur_group]
             vm[0].mbase = vm[0].gstart[g]
             vm[0].mcnt = vm[0].gcount[g]
             vm[0].mcur = 0
+            aggarr_grow(&vm[0].acc, &vm[0].acc_cap, prog[0].nagg)
             let mut as2: i32 = 0
-            while as2 < 8 {
+            while as2 < prog[0].nagg {
                 acc_reset(&vm[0].acc[as2])
                 as2 = as2 + 1
             }
@@ -1002,7 +1169,7 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             stk_push(vm, db[0].tables[ti].rows[vm[0].mrow].cells[ins.p1])
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_GROUP_COLUMN {
-            let rep: i32 = vm[0].grep[vm[0].cur_group]
+            let rep: i32 = vm[0].grep[vm[0].gperm[vm[0].cur_group]]
             stk_push(vm, db[0].tables[ti].rows[rep].cells[ins.p1])
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_GROUP_MATCH {
@@ -1016,12 +1183,14 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                 vm[0].pc = vm[0].pc + 1
             }
         } elif op == OP_ACC_RESET {
+            aggarr_grow(&vm[0].acc, &vm[0].acc_cap, prog[0].nagg)
             let mut as3: i32 = 0
-            while as3 < 8 {
+            while as3 < prog[0].nagg {
                 acc_reset(&vm[0].acc[as3])
                 as3 = as3 + 1
             }
             vm[0].cur_group = 0
+            i32arr_grow(&vm[0].grep, &vm[0].grep_cap, 1)
             vm[0].grep[0] = 0
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_GROUP_FIRST {
@@ -1030,11 +1199,35 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             # implicit group directly.
             group_first(vm)
             if prog[0].is_grouped == 1 {
+                # sqlite3 emits GROUP BY rows in group-key order (NULLs first):
+                # sort the group indices by their stored key values
+                i32arr_grow(&vm[0].gperm, &vm[0].gperm_cap, vm[0].ngroups + 1)
+                let mut gi: i32 = 0
+                while gi < vm[0].ngroups {
+                    vm[0].gperm[gi] = gi
+                    gi = gi + 1
+                }
+                let mut a: i32 = 1
+                while a < vm[0].ngroups {
+                    let key: i32 = vm[0].gperm[a]
+                    let mut b: i32 = a
+                    while b > 0 and group_key_lt(vm, key, vm[0].gperm[b - 1], ins.p1) == 1 {
+                        vm[0].gperm[b] = vm[0].gperm[b - 1]
+                        b = b - 1
+                    }
+                    vm[0].gperm[b] = key
+                    a = a + 1
+                }
                 vm[0].cur_group = 0 - 1
             } else {
                 vm[0].cur_group = 0
+                i32arr_grow(&vm[0].gperm, &vm[0].gperm_cap, 1)
+                vm[0].gperm[0] = 0
                 if vm[0].ngroups == 0 {
                     vm[0].ngroups = 1   # implicit single group (may be empty)
+                    i32arr_grow(&vm[0].grep, &vm[0].grep_cap, 1)
+                    i32arr_grow(&vm[0].gstart, &vm[0].gstart_cap, 1)
+                    i32arr_grow(&vm[0].gcount, &vm[0].gcount_cap, 1)
                     vm[0].grep[0] = 0
                     vm[0].gstart[0] = 0
                     vm[0].gcount[0] = 0
@@ -1054,15 +1247,39 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                 stk_push(vm, v_null())
             }
             vm[0].pc = vm[0].pc + 1
+        } elif op == OP_NOT {
+            let v: Value = stk_pop(vm)
+            let n: Value = to_number(v)
+            if n.t == TYPE_NULL {
+                stk_push(vm, v_null())
+            } else {
+                let mut nz: i64 = 1
+                if n.t == TYPE_INTEGER {
+                    if n.i == 0 {
+                        nz = 0
+                    }
+                } elif n.t == TYPE_REAL {
+                    if n.r == 0.0 {
+                        nz = 0
+                    }
+                }
+                if nz == 1 {
+                    stk_push(vm, v_int(0))
+                } else {
+                    stk_push(vm, v_int(1))
+                }
+            }
+            vm[0].pc = vm[0].pc + 1
         } elif op == OP_HALT {
             break
         } else {
             vm[0].pc = vm[0].pc + 1
         }
     }
-    # post-processing: ORDER BY sorts the permutation, then the limited,
-    # ordered prefix is gathered into the caller's buffer. Unordered queries
-    # wrote their rows straight into res, so nothing more to do.
+    # post-processing: LIMIT, then ORDER BY sorts the permutation and the
+    # ordered prefix is deep-copied into the caller's result buffer. Every
+    # result row is copied via rbuf_put, so the caller owns its cells and the
+    # VM can free its internal buffers afterwards.
     let mut outn: i32 = vm[0].nout
     if prog[0].has_limit == 1 and prog[0].limit < outn as i64 {
         outn = prog[0].limit as i32
@@ -1070,9 +1287,15 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
     if prog[0].has_order == 1 and prog[0].nkeys > 0 {
         vm_sort(vm, prog[0].order_descs, prog[0].nkeys)
         let mut o: i32 = 0
-        while o < outn and o < res_cap {
-            res[o] = vm[0].rows[vm[0].sortord[o]]
+        while o < outn {
+            rbuf_put(res, o, vm[0].rows[vm[0].sortord[o]], prog[0].ncols)
             o = o + 1
+        }
+    } else {
+        let mut o2: i32 = 0
+        while o2 < outn {
+            rbuf_put(res, o2, vm[0].rows[o2], prog[0].ncols)
+            o2 = o2 + 1
         }
     }
     nres[0] = outn
@@ -1082,31 +1305,35 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
 # entry point: resolve columns, compile, execute (mirrors exec_select_tree's
 # contract: takes the same args, resolves the select's own trees internally).
 # restr/nrestr optionally restrict the scan to an index lookup's row indices.
-export function exec_select_vdbe_r(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<Row>, res_cap: i32, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32) -> i32 {
+export function exec_select_vdbe_r(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<ResultBuf>, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32) -> i32 {
     nres[0] = 0
     let mut ti: i32 = 0 - 1
     if resolve_select(db, p, sel, &ti) != 0 {
         return 1
     }
     let mut prog: Program = Program {
-        instrs: [], n_instr: 0, lits: [], n_lits: 0,
-        ncols: 0, nkeys: 0, has_order: 0, order_descs: [],
-        has_limit: 0, limit: 0, nagg: 0, aggfnc: [], aggarg: [], aggstar: [],
-        is_grouped: 0
+        instrs: null, instr_cap: 0, n_instr: 0, lits: null, lits_cap: 0, n_lits: 0,
+        ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_cap: 0,
+        has_limit: 0, limit: 0, nagg: 0, aggfnc: null, aggarg: null, aggstar: null,
+        agg_cap: 0, is_grouped: 0
     }
     if compile_select(p, db, sel, ti, &prog) != 0 {
+        program_free(&prog)
         return 1
     }
     let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0 }
-    return vdbe_run_r(db, ti, &prog, &vm, res, res_cap, nres, restr, nrestr)
+    let rc: i32 = vdbe_run_r(db, ti, &prog, &vm, res, nres, restr, nrestr)
+    program_free(&prog)
+    vm_free(&vm)
+    return rc
 }
 
 # plain (full-scan) entry point, kept for the benchmark and older callers
-export function exec_select_vdbe(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
-    return exec_select_vdbe_r(db, p, sel, res, res_cap, nres, null, 0)
+export function exec_select_vdbe(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    return exec_select_vdbe_r(db, p, sel, res, nres, null, 0)
 }
 
 # plain (full-scan) run, kept for the benchmark and older callers
-export function vdbe_run(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<Row>, res_cap: i32, nres: ptr<i32>) -> i32 {
-    return vdbe_run_r(db, ti, prog, vm, res, res_cap, nres, null, 0)
+export function vdbe_run(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    return vdbe_run_r(db, ti, prog, vm, res, nres, null, 0)
 }

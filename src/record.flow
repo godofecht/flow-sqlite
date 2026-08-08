@@ -7,6 +7,7 @@ import sqlite.value {
     Value, v_null, v_int, v_real, v_text,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, TYPE_BLOB
 }
+import sqlite.dynarr { i32arr_alloc, i32arr_grow, mem_free }
 
 extern {
     function memcpy(dst: ptr<u8>, src: ptr<u8>, n: i64) -> ptr<u8>
@@ -211,10 +212,7 @@ function payload_len(st: i32, v: Value) -> i32 {
 
 # Serialize n Values into dst (cap bytes). Returns bytes written, or -1.
 export function record_encode(vals: ptr<Value>, n: i32, dst: ptr<u8>, cap: i32) -> i32 {
-    if n > 40 {
-        return 0 - 1
-    }
-    let mut sts: array<i32, 40> = []
+    let mut sts: ptr<i32> = i32arr_alloc(n)
     let mut tbytes: i32 = 0
     let mut i: i32 = 0
     while i < n {
@@ -233,6 +231,7 @@ export function record_encode(vals: ptr<Value>, n: i32, dst: ptr<u8>, cap: i32) 
         i = i + 1
     }
     if total > cap {
+        mem_free(sts as ptr<void>)
         return 0 - 1
     }
     let mut pos: i32 = 0
@@ -267,6 +266,7 @@ export function record_encode(vals: ptr<Value>, n: i32, dst: ptr<u8>, cap: i32) 
         }
         i = i + 1
     }
+    mem_free(sts as ptr<void>)
     return pos
 }
 
@@ -279,11 +279,13 @@ export function record_decode(src: ptr<u8>, len: i32, vals: ptr<Value>, maxn: i3
     if hdr_end > len {
         return 0 - 1
     }
-    let mut sts: array<i32, 40> = []
+    let mut sts: ptr<i32> = null
+    let mut sts_cap: i32 = 0
     let mut n: i32 = 0
     while pos < hdr_end and n < maxn {
         let mut st: u64 = 0
         pos = pos + get_varint(src + pos, &st)
+        i32arr_grow(&sts, &sts_cap, n + 1)
         sts[n] = st as i32
         n = n + 1
     }
@@ -318,5 +320,6 @@ export function record_decode(src: ptr<u8>, len: i32, vals: ptr<Value>, maxn: i3
         }
         vi = vi + 1
     }
+    mem_free(sts as ptr<void>)
     return n
 }

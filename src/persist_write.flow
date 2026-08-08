@@ -10,7 +10,7 @@ extern {
 }
 
 function main() -> i32 {
-    let mut db: Database = Database { table_count: 0, tables: [], err: [] }
+    let mut db: Database = Database { table_count: 0, tables: null, err: [] }
     let dbp: ptr<Database> = &db
     let orc: i32 = db_open(dbp, "scratch.db", 1)
     if orc != 0 {

@@ -12,9 +12,13 @@ import sqlite.tokenizer {
     Token, tokenize, tok_kind, tok_is_kw, tok_is_op, tok_raw_copy,
     TK_EOF, TK_WORD, TK_NUMBER, TK_STRING, TK_OPERATOR
 }
+import sqlite.dynarr {
+    i32arr_grow, valarr_grow, coldefarr_grow, namearr_grow, selarr_grow,
+    tokarr_grow, exparr_grow, pair_i32_grow, name_i32_grow, mem_free
+}
 import sqlite.ast {
     NameBuf, Expr, ColDef, SelCol, CreateStmt, InsertStmt, SelectStmt,
-    DropStmt, CreateIndexStmt, DropIndexStmt, Stmt, MAX_COLS, MAX_EXPRS,
+    DropStmt, CreateIndexStmt, DropIndexStmt, Stmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
@@ -24,11 +28,13 @@ import sqlite.ast {
 }
 
 export struct Parser {
-    toks: array<Token, 400>,
+    toks: ptr<Token>,
+    tok_cap: i32,
     ntok: i32,
     pos: i32,
     ok: i32,
-    arena: array<Expr, 400>,
+    arena: ptr<Expr>,
+    arena_cap: i32,
     nexpr: i32,
     err: array<u8, 128>,
     sql: string   # original SQL text (for raw-text column headers)
@@ -43,8 +49,39 @@ extern {
 # ============================================================================
 
 export function new_parser() -> Parser {
-    return Parser { toks: [], ntok: 0, pos: 0, ok: 1, arena: [], nexpr: 0, err: [], sql: "" }
+    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "" }
+    tokarr_grow(&p.toks, &p.tok_cap, 64)
+    exparr_grow(&p.arena, &p.arena_cap, 64)
+    return p
 }
+
+# tokenize sql into the parser's token buffer, growing it until it fits
+# (the token count is unknown up front; doubling retries are cheap and rare)
+export function parser_tokenize(p: ptr<Parser>, sql: string) -> i32 {
+    let mut nt: i32 = tokenize(sql, p[0].toks, p[0].tok_cap)
+    while nt < 0 {
+        tokarr_grow(&p[0].toks, &p[0].tok_cap, p[0].tok_cap * 2)
+        nt = tokenize(sql, p[0].toks, p[0].tok_cap)
+    }
+    p[0].ntok = nt
+    p[0].pos = 0
+    p[0].ok = 1
+    p[0].sql = sql
+    return nt
+}
+
+# free the parser's heap buffers (call when the parser is done)
+export function parser_free(p: ptr<Parser>) {
+    mem_free(p[0].toks as ptr<void>)
+    p[0].toks = null
+    p[0].tok_cap = 0
+    mem_free(p[0].arena as ptr<void>)
+    p[0].arena = null
+    p[0].arena_cap = 0
+    p[0].nexpr = 0
+}
+
+
 
 function p_peek(p: ptr<Parser>) -> Token {
     return p[0].toks[p[0].pos]
@@ -110,6 +147,7 @@ function p_read_name(p: ptr<Parser>, dst: ptr<u8>, cap: i32) -> i32 {
 # ============================================================================
 
 function p_new_expr(p: ptr<Parser>) -> i32 {
+    exparr_grow(&p[0].arena, &p[0].arena_cap, p[0].nexpr + 1)
     let idx: i32 = p[0].nexpr
     p[0].nexpr = p[0].nexpr + 1
     p[0].arena[idx] = Expr {
@@ -181,7 +219,24 @@ function op_from_op_tok(p: ptr<Parser>) -> i32 {
 }
 
 function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
-    let mut left: i32 = p_parse_unary(p)
+    let mut left: i32 = 0
+    if p_kw(p, "NOT") == 1 {
+        # NOT is a prefix logical operator with SQLite precedence (below
+        # comparisons, above AND/OR): parse the operand at comparison
+        # precedence so `NOT a >= b` means NOT(a >= b), not (NOT a) >= b
+        p_advance(p)
+        let inner: i32 = p_parse_expr(p, 3)
+        if p[0].ok == 0 {
+            return 0
+        }
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_UNARY
+        p[0].arena[node].op = 1   # unary op: 0 = minus, 1 = NOT
+        p[0].arena[node].right = inner
+        left = node
+    } else {
+        left = p_parse_unary(p)
+    }
     if p[0].ok == 0 {
         return 0
     }
@@ -221,8 +276,16 @@ function p_parse_unary(p: ptr<Parser>) -> i32 {
         let inner: i32 = p_parse_unary(p)
         let node: i32 = p_new_expr(p)
         p[0].arena[node].kind = EX_UNARY
+        p[0].arena[node].op = 0   # unary op: 0 = minus, 1 = NOT
         p[0].arena[node].right = inner
         return node
+    }
+    # unary plus is identity (SQLite semantics); the raw SQL text is captured
+    # for the projection header, so skipping the + keeps both value and header
+    # faithful while allowing chains like + + - col0
+    if p_op(p, "+") {
+        p_advance(p)
+        return p_parse_unary(p)
     }
     return p_parse_primary(p)
 }
@@ -275,16 +338,16 @@ function p_parse_primary(p: ptr<Parser>) -> i32 {
         if p[0].toks[p[0].pos + 1].kind == TK_OPERATOR and tok_is_op(p[0].toks, p[0].pos + 1, ".") == 1 and p[0].toks[p[0].pos + 2].kind == TK_WORD {
             let qnode: i32 = p_new_expr(p)
             p[0].arena[qnode].kind = EX_COLUMN
-            tok_raw_copy(p[0].toks, p[0].pos, p[0].arena[qnode].tabname.b, 32)   # table qualifier
+            tok_raw_copy(p[0].toks, p[0].pos, p[0].arena[qnode].tabname.b, 127)   # table qualifier
             p_advance(p)   # table name
             p_advance(p)   # .
-            tok_raw_copy(p[0].toks, p[0].pos, p[0].arena[qnode].colname.b, 32)
+            tok_raw_copy(p[0].toks, p[0].pos, p[0].arena[qnode].colname.b, 127)
             p_advance(p)   # column name
             return qnode
         }
         let node: i32 = p_new_expr(p)
         p[0].arena[node].kind = EX_COLUMN
-        tok_raw_copy(p[0].toks, p[0].pos, p[0].arena[node].colname.b, 32)
+        tok_raw_copy(p[0].toks, p[0].pos, p[0].arena[node].colname.b, 127)
         p_advance(p)
         return node
     }
@@ -324,7 +387,7 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     let node: i32 = p_new_expr(p)
     p[0].arena[node].kind = EX_FUNC
     # stash the function name so the projection header can show it
-    buf_set_str(p[0].arena[node].colname.b, 32, fname)
+    buf_set_str(p[0].arena[node].colname.b, 127, fname)
     if str_eq(fname, "COUNT") {
         p[0].arena[node].fnc = FN_COUNT
     }
@@ -407,7 +470,7 @@ function string_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
 function parse_update(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     p_advance(p)   # UPDATE
     s[0].kind = ST_UPDATE
-    if p_read_name(p, s[0].update.table.b, 32) == 0 {
+    if p_read_name(p, s[0].update.table.b, 127) == 0 {
         return 0
     }
     if p_accept_kw(p, "SET") == 0 {
@@ -416,11 +479,8 @@ function parse_update(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     }
     let mut ncols: i32 = 0
     while true {
-        if ncols >= MAX_COLS {
-            p_set_err(p, "too many assignments")
-            return 0
-        }
-        if p_read_name(p, s[0].update.colnames[ncols].b, 32) == 0 {
+        name_i32_grow(&s[0].update.colnames, &s[0].update.exprs, &s[0].update.col_cap, ncols + 1)
+        if p_read_name(p, s[0].update.colnames[ncols].b, 127) == 0 {
             return 0
         }
         if p_accept_op(p, "=") == 0 {
@@ -457,7 +517,7 @@ function parse_delete(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         p_set_err(p, "expected FROM")
         return 0
     }
-    if p_read_name(p, s[0].delete.table.b, 32) == 0 {
+    if p_read_name(p, s[0].delete.table.b, 127) == 0 {
         return 0
     }
     if p_accept_kw(p, "WHERE") == 1 {
@@ -546,7 +606,7 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         return 0
     }
     s[0].kind = ST_CREATE
-    if p_read_name(p, s[0].create.table.b, 32) == 0 {
+    if p_read_name(p, s[0].create.table.b, 127) == 0 {
         return 0
     }
     if p_accept_op(p, "(") == 0 {
@@ -555,19 +615,16 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     }
     let mut ncols: i32 = 0
     while true {
-        if ncols >= MAX_COLS {
-            p_set_err(p, "too many columns")
-            return 0
-        }
-        if p_read_name(p, s[0].create.cols[ncols].name.b, 32) == 0 {
+        coldefarr_grow(&s[0].create.cols, &s[0].create.col_cap, ncols + 1)
+        if p_read_name(p, s[0].create.cols[ncols].name.b, 127) == 0 {
             return 0
         }
         # column type
         let tt: Token = p_peek(p)
         if tt.kind == TK_WORD {
             # copy type name into a temp and compute affinity
-            let mut tn: array<u8, 33> = []
-            let tnlen: i32 = tok_raw_copy(p[0].toks, p[0].pos, tn, 32)
+            let mut tn: array<u8, 128> = []
+            let tnlen: i32 = tok_raw_copy(p[0].toks, p[0].pos, tn, 127)
             s[0].create.cols[ncols].aff = col_affinity(tn, tnlen)
             p_advance(p)
         } else {
@@ -623,14 +680,14 @@ function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         p_set_err(p, "expected INDEX")
         return 0
     }
-    if p_read_name(p, s[0].create_index.name.b, 32) == 0 {
+    if p_read_name(p, s[0].create_index.name.b, 127) == 0 {
         return 0
     }
     if p_accept_kw(p, "ON") == 0 {
         p_set_err(p, "expected ON")
         return 0
     }
-    if p_read_name(p, s[0].create_index.table.b, 32) == 0 {
+    if p_read_name(p, s[0].create_index.table.b, 127) == 0 {
         return 0
     }
     if p_accept_op(p, "(") == 0 {
@@ -639,11 +696,8 @@ function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     }
     let mut ncols: i32 = 0
     while true {
-        if ncols >= MAX_COLS {
-            p_set_err(p, "too many index columns")
-            return 0
-        }
-        if p_read_name(p, s[0].create_index.cols[ncols].b, 32) == 0 {
+        namearr_grow(&s[0].create_index.cols, &s[0].create_index.col_cap, ncols + 1)
+        if p_read_name(p, s[0].create_index.cols[ncols].b, 127) == 0 {
             return 0
         }
         ncols = ncols + 1
@@ -668,7 +722,7 @@ function parse_drop(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     p_advance(p)   # DROP
     if p_accept_kw(p, "INDEX") == 1 {
         s[0].kind = ST_DROP_INDEX
-        if p_read_name(p, s[0].drop_index.name.b, 32) == 0 {
+        if p_read_name(p, s[0].drop_index.name.b, 127) == 0 {
             return 0
         }
         if p_at_end(p) == 0 and p_op(p, ";") == 0 {
@@ -682,7 +736,7 @@ function parse_drop(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         return 0
     }
     s[0].kind = ST_DROP
-    if p_read_name(p, s[0].drop.table.b, 32) == 0 {
+    if p_read_name(p, s[0].drop.table.b, 127) == 0 {
         return 0
     }
     return 1
@@ -695,18 +749,15 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         return 0
     }
     s[0].kind = ST_INSERT
-    if p_read_name(p, s[0].insert.table.b, 32) == 0 {
+    if p_read_name(p, s[0].insert.table.b, 127) == 0 {
         return 0
     }
     # optional explicit column list
     let mut ncols: i32 = 0
     if p_accept_op(p, "(") == 1 {
         while true {
-            if ncols >= MAX_COLS {
-                p_set_err(p, "too many columns")
-                return 0
-            }
-            if p_read_name(p, s[0].insert.colnames[ncols].b, 32) == 0 {
+            namearr_grow(&s[0].insert.colnames, &s[0].insert.col_cap, ncols + 1)
+            if p_read_name(p, s[0].insert.colnames[ncols].b, 127) == 0 {
                 return 0
             }
             ncols = ncols + 1
@@ -731,10 +782,7 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     }
     let mut nvals: i32 = 0
     while true {
-        if nvals >= MAX_COLS {
-            p_set_err(p, "too many values")
-            return 0
-        }
+        valarr_grow(&s[0].insert.vals, &s[0].insert.val_cap, nvals + 1)
         let t: Token = p_peek(p)
         if t.kind == TK_NUMBER {
             let pnum: ptr<u8> = t.raw
@@ -784,10 +832,7 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     let mut ncols: i32 = 0
     let mut saw_star: i32 = 0
     while true {
-        if ncols >= MAX_COLS {
-            p_set_err(p, "too many select columns")
-            return 0
-        }
+        selarr_grow(&s[0].select.cols, &s[0].select.col_cap, ncols + 1)
         if p_op(p, "*") == 1 {
             p_advance(p)
             saw_star = 1
@@ -814,12 +859,14 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             # reference (qualifier stripped, like the sqlite3 CLI), else the
             # raw SQL text of the expression
             if p_accept_kw(p, "AS") == 1 {
-                if p_read_name(p, s[0].select.cols[ncols].out.b, 32) == 0 {
+                if p_read_name(p, s[0].select.cols[ncols].out.b, 127) == 0 {
                     return 0
                 }
-            } elif p[0].arena[e].kind == EX_COLUMN {
+            } elif p[0].arena[e].kind == EX_COLUMN and p_expr_is_bare_col(p, tstart, tend) == 1 {
+                # bare column reference (optionally `t.col`-qualified and/or
+                # paren-wrapped): the sqlite3 CLI prints just the column name
                 let mut k: i32 = 0
-                while k < 33 {
+                while k < 128 {
                     let c: i32 = p[0].arena[e].colname.b[k] as i32
                     s[0].select.cols[ncols].out.b[k] = p[0].arena[e].colname.b[k]
                     if c == 0 {
@@ -828,6 +875,8 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                     k = k + 1
                 }
             } else {
+                # everything else (unary ops, parens around operators, binary
+                # expressions): the header is the raw SQL text, like sqlite3
                 p_capture_expr(p, &s[0].select.cols[ncols].out, tstart, tend)
             }
         }
@@ -841,18 +890,16 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_accept_kw(p, "FROM") == 1 {
         # FROM a [, b [, c ...]]  —  also accepts [INNER|CROSS] JOIN b [ON expr]
         # (comma and JOIN/ON are equivalent inner joins, like SQLite)
-        if p_read_name(p, s[0].select.from_tables[0].b, 32) == 0 {
+        namearr_grow(&s[0].select.from_tables, &s[0].select.from_cap, 1)
+        if p_read_name(p, s[0].select.from_tables[0].b, 127) == 0 {
             return 0
         }
         s[0].select.from_count = 1
         s[0].select.has_from = 1
         while true {
             if p_accept_op(p, ",") == 1 {
-                if s[0].select.from_count >= 8 {
-                    p_set_err(p, "too many tables")
-                    return 0
-                }
-                if p_read_name(p, s[0].select.from_tables[s[0].select.from_count].b, 32) == 0 {
+                namearr_grow(&s[0].select.from_tables, &s[0].select.from_cap, s[0].select.from_count + 1)
+                if p_read_name(p, s[0].select.from_tables[s[0].select.from_count].b, 127) == 0 {
                     return 0
                 }
                 s[0].select.from_count = s[0].select.from_count + 1
@@ -870,11 +917,8 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                     p_set_err(p, "expected JOIN")
                     return 0
                 }
-                if s[0].select.from_count >= 8 {
-                    p_set_err(p, "too many tables")
-                    return 0
-                }
-                if p_read_name(p, s[0].select.from_tables[s[0].select.from_count].b, 32) == 0 {
+                namearr_grow(&s[0].select.from_tables, &s[0].select.from_cap, s[0].select.from_count + 1)
+                if p_read_name(p, s[0].select.from_tables[s[0].select.from_count].b, 127) == 0 {
                     return 0
                 }
                 s[0].select.from_count = s[0].select.from_count + 1
@@ -932,10 +976,7 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             return 0
         }
         while true {
-            if s[0].select.group_count >= 8 {
-                p_set_err(p, "too many group terms")
-                return 0
-            }
+            i32arr_grow(&s[0].select.group_exprs, &s[0].select.group_cap, s[0].select.group_count + 1)
             let g: i32 = p_parse_expr(p, 0)
             if p[0].ok == 0 {
                 return 0
@@ -963,10 +1004,7 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             return 0
         }
         while true {
-            if s[0].select.order_count >= 8 {
-                p_set_err(p, "too many order terms")
-                return 0
-            }
+            pair_i32_grow(&s[0].select.order_exprs, &s[0].select.order_descs, &s[0].select.order_cap, s[0].select.order_count + 1)
             let o: i32 = p_parse_expr(p, 0)
             if p[0].ok == 0 {
                 return 0
@@ -1009,16 +1047,36 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
 # capture the raw SQL text spanning tokens [tstart, tend) as a column header.
 # Slicing the original string between the first and last token's spans keeps
 # inter-token whitespace, so headers match the sqlite3 CLI byte for byte.
+# is this expression a bare column reference? (optionally `t.col`-qualified,
+# optionally wrapped in parens). The sqlite3 CLI prints just the column name
+# for those; every other expression (unary ops, `( + col )`, arithmetic, ...)
+# keeps its raw source text as the header.
+function p_expr_is_bare_col(p: ptr<Parser>, tstart: i32, tend: i32) -> i32 {
+    let mut i: i32 = tstart
+    while i < tend {
+        let tk: Token = p[0].toks[i]
+        if tk.kind == TK_OPERATOR {
+            if tok_is_op(p[0].toks, i, "(") == 1 or tok_is_op(p[0].toks, i, ")") == 1 or tok_is_op(p[0].toks, i, ".") == 1 {
+                i = i + 1
+                continue
+            }
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
 function p_capture_expr(p: ptr<Parser>, out: ptr<NameBuf>, tstart: i32, tend: i32) {
     if tend <= tstart {
-        buf_set_str(out[0].b, 32, "expr")
+        buf_set_str(out[0].b, 127, "expr")
         return
     }
     let s0: i32 = p[0].toks[tstart].start
     let e0: i32 = p[0].toks[tend - 1].start + p[0].toks[tend - 1].len
     let mut n: i32 = e0 - s0
-    if n > 32 {
-        n = 32
+    if n > 127 {
+        n = 127
     }
     let psrc: ptr<u8> = p[0].sql
     let mut k: i32 = 0

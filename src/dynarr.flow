@@ -1,0 +1,274 @@
+# dynarr.flow — dynamic heap arrays (lifts the fixed 8/200/400 caps)
+# The engine used to hard-code limits (8 tables, 8 columns, 200 rows/table,
+# 400 tokens / 400 expressions) as fixed arrays inside structs. Every such
+# array is now a malloc'd pointer + capacity pair that grows by doubling, so
+# real workloads (thousands of rows, wide tables, many tables) are unbounded.
+#
+# The byte-size constants mirror the transpiled C struct layouts; they are
+# verified against the generated C whenever the structs change (see the
+# struct definitions in value.flow / ast.flow / dbtypes.flow).
+
+extern {
+    function malloc(size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function realloc(p: ptr<void>, size: i64) -> ptr<void>
+}
+
+import sqlite.value { Value }
+import sqlite.tokenizer { Token }
+import sqlite.ast { Expr, ColDef, NameBuf, SelCol }
+
+# ---- struct sizes (must match the generated C; verify on struct changes) ----
+export const SZ_VALUE: i64 = 96
+export const SZ_ROW: i64 = 24
+export const SZ_COLDEF: i64 = 140
+export const SZ_NAMEBUF: i64 = 128
+export const SZ_SELCOL: i64 = 140
+export const SZ_TOKEN: i64 = 144
+export const SZ_EXPR: i64 = 376
+export const SZ_INSTR: i64 = 16
+export const SZ_AGGACC: i64 = 128
+export const SZ_TABLE: i64 = 192
+export const SZ_INDEX: i64 = 296
+
+# free a heap block (null-safe)
+export function mem_free(p: ptr<void>) {
+    if p != null {
+        free(p)
+    }
+}
+
+# exact-size allocations (used when the count is known up front)
+export function i32arr_alloc(n: i32) -> ptr<i32> {
+    if n <= 0 {
+        return null
+    }
+    return malloc((n as i64) * 4) as ptr<i32>
+}
+
+export function i64arr_alloc(n: i32) -> ptr<i64> {
+    if n <= 0 {
+        return null
+    }
+    return malloc((n as i64) * 8) as ptr<i64>
+}
+
+export function valarr_alloc(n: i32) -> ptr<Value> {
+    if n <= 0 {
+        return null
+    }
+    return malloc((n as i64) * SZ_VALUE) as ptr<Value>
+}
+
+# ---- growth helpers: grow the pointed-to array so `need` slots fit ----
+
+export function i32arr_grow(a: ptr<ptr<i32> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * 4) as ptr<i32>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = 0
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+export function i64arr_grow(a: ptr<ptr<i64> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * 8) as ptr<i64>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = 0
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+export function valarr_grow(a: ptr<ptr<Value> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_VALUE) as ptr<Value>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: [] }
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+export function tokarr_grow(a: ptr<ptr<Token> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_TOKEN) as ptr<Token>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = Token { kind: 0, start: 0, len: 0, raw: [], up: [] }
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+export function exparr_grow(a: ptr<ptr<Expr> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_EXPR) as ptr<Expr>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = Expr {
+            kind: 0, op: 0, fnc: 0, col: 0,
+            colname: NameBuf { b: [] }, tabname: NameBuf { b: [] },
+            lit: Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: [] },
+            left: 0, right: 0
+        }
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+export function coldefarr_grow(a: ptr<ptr<ColDef> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_COLDEF) as ptr<ColDef>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = ColDef { name: NameBuf { b: [] }, aff: 0, pk: 0, notnull: 0 }
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+export function namearr_grow(a: ptr<ptr<NameBuf> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_NAMEBUF) as ptr<NameBuf>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = NameBuf { b: [] }
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+# grow two i32 arrays together (they share one capacity)
+export function pair_i32_grow(a: ptr<ptr<i32> >, b: ptr<ptr<i32> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 8 {
+        nc = 8
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * 4) as ptr<i32>
+    b[0] = realloc(b[0] as ptr<void>, (nc as i64) * 4) as ptr<i32>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = 0
+        b[0][i] = 0
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+# grow a NameBuf array and an i32 array together (they share one capacity)
+export function name_i32_grow(a: ptr<ptr<NameBuf> >, b: ptr<ptr<i32> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 8 {
+        nc = 8
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_NAMEBUF) as ptr<NameBuf>
+    b[0] = realloc(b[0] as ptr<void>, (nc as i64) * 4) as ptr<i32>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = NameBuf { b: [] }
+        b[0][i] = 0
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+export function selarr_grow(a: ptr<ptr<SelCol> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 16 {
+        nc = 16
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_SELCOL) as ptr<SelCol>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = SelCol { is_star: 0, is_agg: 0, expr: 0, out: NameBuf { b: [] } }
+        i = i + 1
+    }
+    cap[0] = nc
+}

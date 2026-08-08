@@ -14,9 +14,17 @@ extern {
 
 function read_line(buf: ptr<u8>, cap: i32) -> i32 {
     let mut i: i32 = 0
-    while i < cap - 1 {
+    while i < cap - 2 {
         let c: i32 = getchar()
-        if c == 10 or c == -1 {
+        if c == -1 {
+            # real EOF: report it distinctly from an empty line (blank lines
+            # are legal SQL separators and must not terminate the session)
+            if i == 0 {
+                return 0 - 1
+            }
+            break
+        }
+        if c == 10 {
             break
         }
         if c == 13 {
@@ -30,7 +38,7 @@ function read_line(buf: ptr<u8>, cap: i32) -> i32 {
 }
 
 function main() -> i32 {
-    let mut db: Database = Database { table_count: 0, tables: [], err: [] }
+    let mut db: Database = Database { table_count: 0, tables: null, err: [] }
     let dbp: ptr<Database> = &db
     let orc: i32 = db_open(dbp, "repl.db", 0)
     if orc != 0 {
@@ -41,9 +49,9 @@ function main() -> i32 {
     printf("%s\n", "flow-sqlite shell (persistent repl.db) — type SQL, Ctrl-D to exit")
     while true {
         printf("%s", "sqlite> ")
-        let mut linebuf: array<u8, 512> = []
-        let n: i32 = read_line(linebuf, 512)
-        if n == 0 {
+        let mut linebuf: array<u8, 4096> = []
+        let n: i32 = read_line(linebuf, 4096)
+        if n < 0 {
             break
         }
         let sql: string = linebuf
