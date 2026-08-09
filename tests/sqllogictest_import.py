@@ -32,17 +32,18 @@ import sys
 # is dropped. Applied case-insensitively to the whole SQL text.
 UNSUPPORTED = [
     # CASE / BETWEEN / LIKE / GLOB / IS [NOT] NULL / IN (list) / DISTINCT /
-    # CAST / scalar functions are all implemented since milestone 6 — only
-    # the constructs below remain unsupported
-    r"\bREGEXP\b", r"\bEXISTS\b",
+    # CAST / scalar functions / subqueries / CTEs / EXISTS are all implemented
+    # since milestone 7 — only the constructs below remain unsupported.
+    # (Correlated subqueries — an outer column referenced inside the nested
+    # SELECT — are not yet supported but cannot be detected textually, so
+    # regenerated records may need manual pruning for those.)
+    r"\bREGEXP\b",
     r"\bUNION\b", r"\bINTERSECT\b", r"\bEXCEPT\b", r"\bVIEW\b",
     r"\bCOLLATE\b", r"\bDEFAULT\b", r"\bAUTOINCREMENT\b",
     r"\bFOREIGN\s+KEY\b", r"\bREFERENCES\b", r"\bCHECK\s*\(",
     r"\bTOTAL\s*\(", r"\bGROUP_CONCAT\s*\(", r"\bCOUNT\s*\(\s*DISTINCT",
     # scalar functions we don't ship (MIN/MAX with 2+ args are supported)
     r"\b(?:QUOTE|ZEROBLEN|RANDOM|RANDOMBLOB)",
-    # subqueries: SELECT nested inside parentheses
-    r"\(\s*SELECT\b",
     # LIMIT offset form (flow-sqlite parses a single LIMIT value)
     r"LIMIT\s+\d+\s*,",
     # table aliases in FROM (flow-sqlite parses table names only): any `AS

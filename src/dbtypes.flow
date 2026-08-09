@@ -7,18 +7,20 @@
 # are gone).
 
 import sqlite.value {
-    Value, v_null, v_int, v_real, buf_eq_ci, buf_set_str, span_is_int,
-    span_is_num_text, parse_i64_span, parse_f64_span,
-    TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT
+    Value, v_null, v_int, v_real, buf_eq_ci, buf_set_str, buf_copy,
+    span_is_int, span_is_num_text, parse_i64_span, parse_f64_span,
+    TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, AFF_NONE
 }
 import sqlite.pager { DbFile, pager_init }
 import sqlite.ast {
     NameBuf, ColDef, Expr, SelectStmt,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR, EX_CASE,
-    EX_WHEN, EX_CAST
+    EX_WHEN, EX_CAST, EX_SUBQ, SUBQ_IN
 }
 import sqlite.parser { Parser }
-import sqlite.dynarr { SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, mem_free }
+import sqlite.dynarr {
+    SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, i32arr_alloc, mem_free
+}
 
 extern {
     function malloc(size: i64) -> ptr<void>
@@ -73,6 +75,9 @@ export struct Database {
     file: DbFile,       # the pager (on-disk pages)
     txn: i32,           # 1 while an explicit BEGIN..COMMIT transaction is open
     join_mode: i32,     # SELECT join strategy: 0 auto, 1 nested-loop, 2 hash
+    temp_start: i32,    # first index in tables[] that is a statement-scoped
+                        # temp table (CTE / FROM-subquery materializations);
+                        # find_table prefers these so aliases shadow real tables
     err: array<u8, 128>
 }
 
@@ -85,6 +90,7 @@ export function db_init(db: ptr<Database>) {
     db[0].seq = 1
     db[0].txn = 0
     db[0].join_mode = 0
+    db[0].temp_start = 0
     db[0].err[0] = 0
     pager_init(&db[0].file)
 }
@@ -94,14 +100,139 @@ export function db_set_err(db: ptr<Database>, msg: string) {
 }
 
 export function find_table(db: ptr<Database>, name: ptr<u8>) -> i32 {
-    let mut i: i32 = 0
+    # temp tables (CTE / FROM-subquery materializations) shadow real tables:
+    # search the temp range first
+    let mut i: i32 = db[0].temp_start
     while i < db[0].table_count {
         if buf_eq_ci(name, db[0].tables[i].name.b) == 1 {
             return i
         }
         i = i + 1
     }
+    i = 0
+    while i < db[0].temp_start {
+        if buf_eq_ci(name, db[0].tables[i].name.b) == 1 {
+            return i
+        }
+        i = i + 1
+    }
     return 0 - 1
+}
+
+# ============================================================================
+# Statement-scoped temp tables (CTEs and FROM-subquery materializations)
+# ============================================================================
+
+# materialize a completed subquery result into a statement-scoped temp table
+# named `name`. The output column count and names come from the subquery's
+# select list, with stars expanded against its (already-materialized) FROM
+# tables; affinity is NONE like any expression result. Rows are deep-copied
+# from the result buffer; rowids are synthetic 1..n. Returns the table index.
+export function db_temp_make(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sel: SelectStmt, sb: ptr<ResultBuf>, nsb: i32) -> i32 {
+    # expanded output width: stars expand to every FROM table's columns
+    let mut tis: ptr<i32> = i32arr_alloc(sel.from_count + 1)
+    let mut ntis: i32 = 0
+    let mut bases: ptr<i32> = i32arr_alloc(sel.from_count + 1)
+    let mut tio: i32 = 0 - 1
+    if resolve_select_full(db, p, sel, &tio, tis, &ntis, bases) != 0 {
+        mem_free(tis as ptr<void>)
+        mem_free(bases as ptr<void>)
+        return 0 - 1
+    }
+    let mut ncols: i32 = 0
+    let mut c: i32 = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 1 and ntis > 0 {
+            let mut t: i32 = 0
+            while t < ntis {
+                ncols = ncols + db[0].tables[tis[t]].col_count
+                t = t + 1
+            }
+        } else {
+            ncols = ncols + 1
+        }
+        c = c + 1
+    }
+    tabarr_grow(db, db[0].table_count + 1)
+    let t: i32 = db[0].table_count
+    db[0].table_count = t + 1
+    buf_set_str(db[0].tables[t].name.b, 127, "")
+    buf_copy(db[0].tables[t].name.b, 127, name, 128)
+    db[0].tables[t].col_count = ncols
+    db[0].tables[t].cols = null
+    db[0].tables[t].col_cap = 0
+    db[0].tables[t].row_count = 0
+    db[0].tables[t].rows = null
+    db[0].tables[t].row_cap = 0
+    db[0].tables[t].next_rowid = 1
+    db[0].tables[t].rootpage = 0
+    db[0].tables[t].schema_rowid = 0
+    coldefarr_grow(&db[0].tables[t].cols, &db[0].tables[t].col_cap, ncols)
+    let mut ci: i32 = 0
+    c = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 1 and ntis > 0 {
+            let mut t2: i32 = 0
+            while t2 < ntis {
+                let mut k2: i32 = 0
+                while k2 < db[0].tables[tis[t2]].col_count {
+                    buf_set_str(db[0].tables[t].cols[ci].name.b, 127, "")
+                    buf_copy(db[0].tables[t].cols[ci].name.b, 127, db[0].tables[tis[t2]].cols[k2].name.b, 128)
+                    db[0].tables[t].cols[ci].aff = AFF_NONE
+                    db[0].tables[t].cols[ci].pk = 0
+                    db[0].tables[t].cols[ci].notnull = 0
+                    ci = ci + 1
+                    k2 = k2 + 1
+                }
+                t2 = t2 + 1
+            }
+        } else {
+            buf_set_str(db[0].tables[t].cols[ci].name.b, 127, "")
+            buf_copy(db[0].tables[t].cols[ci].name.b, 127, sel.cols[c].out.b, 128)
+            db[0].tables[t].cols[ci].aff = AFF_NONE
+            db[0].tables[t].cols[ci].pk = 0
+            db[0].tables[t].cols[ci].notnull = 0
+            ci = ci + 1
+        }
+        c = c + 1
+    }
+    let mut r: i32 = 0
+    while r < nsb {
+        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+        db[0].tables[t].rows[r] = row_clone(sb[0].rows[r], ncols)
+        db[0].tables[t].rows[r].rowid = (r + 1) as i64
+        r = r + 1
+    }
+    db[0].tables[t].row_count = nsb
+    db[0].tables[t].next_rowid = nsb as i64 + 1
+    mem_free(tis as ptr<void>)
+    mem_free(bases as ptr<void>)
+    return t
+}
+
+# drop every temp table at or after db.temp_start (statement end). Temp
+# tables are marked by rootpage == 0 (real tables always own a b-tree root
+# page >= 1), so a CREATE TABLE in the same statement is kept and compacted.
+export function db_drop_temps(db: ptr<Database>) {
+    let mut w: i32 = db[0].temp_start
+    let mut t: i32 = db[0].temp_start
+    while t < db[0].table_count {
+        if db[0].tables[t].rootpage == 0 {
+            # temp table: free its storage
+            rowarr_free(db[0].tables[t].rows, db[0].tables[t].row_count)
+            mem_free(db[0].tables[t].cols as ptr<void>)
+            db[0].tables[t].cols = null
+            db[0].tables[t].col_cap = 0
+        } else {
+            # a real table created during this statement: keep it (compact)
+            if w != t {
+                db[0].tables[w] = db[0].tables[t]
+            }
+            w = w + 1
+        }
+        t = t + 1
+    }
+    db[0].table_count = w
 }
 
 export function find_index(db: ptr<Database>, name: ptr<u8>) -> i32 {
@@ -387,6 +518,14 @@ export function expr_has_col(p: ptr<Parser>, eidx: i32) -> i32 {
         }
         return expr_has_col(p, e.col)
     }
+    if e.kind == EX_SUBQ {
+        # the IN-probe expression belongs to this scope; the subquery's own
+        # columns are resolved internally when it runs
+        if e.left >= 0 and expr_has_col(p, e.left) == 1 {
+            return 1
+        }
+        return 0
+    }
     return 0
 }
 
@@ -439,6 +578,14 @@ export function expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
             return 1
         }
         return expr_has_func(p, e.col)
+    }
+    if e.kind == EX_SUBQ {
+        # only the probe is in this scope (an aggregate inside the subquery is
+        # the subquery's own business); never walk e.col (a Parser.subs index)
+        if e.left >= 0 and expr_has_func(p, e.left) == 1 {
+            return 1
+        }
+        return 0
     }
     return 0
 }
@@ -556,6 +703,127 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
             return 1
         }
         return resolve_expr_cols_multi(p, db, tis, ntis, bases, e.col)
+    }
+    if e.kind == EX_SUBQ {
+        # the subquery resolves its own columns when it runs; only the IN-probe
+        # expression (e.left) belongs to this scope. e.col is a Parser.subs
+        # index, not an arena index — never walk it.
+        if e.left >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, e.left) != 0 {
+            return 1
+        }
+        return 0
+    }
+    return 0
+}
+
+# ============================================================================
+# Subquery join detection (milestone 7)
+# ============================================================================
+
+# does one expression tree contain an EX_SUBQ whose subquery (transitively)
+# has a multi-table FROM? (Such statements must run in the tree-walking join
+# executor — the VDBE path cannot run join subqueries.)
+function expr_tree_has_join(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_SUBQ {
+        let sub: SelectStmt = p[0].subs[e.col]
+        if sub.from_count >= 2 {
+            return 1
+        }
+        return sel_tree_has_join(p, sub)
+    }
+    if e.kind == EX_BINARY {
+        if expr_tree_has_join(p, e.left) == 1 {
+            return 1
+        }
+        return expr_tree_has_join(p, e.right)
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        return expr_tree_has_join(p, e.right)
+    }
+    if e.kind == EX_FUNC {
+        if e.right >= 0 and expr_tree_has_join(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_tree_has_join(p, e.col) == 1 {
+            return 1
+        }
+        if e.left >= 0 and expr_tree_has_join(p, e.left) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_CASE {
+        if e.left >= 0 and expr_tree_has_join(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_tree_has_join(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_tree_has_join(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_WHEN {
+        if e.left >= 0 and expr_tree_has_join(p, e.left) == 1 {
+            return 1
+        }
+        if expr_tree_has_join(p, e.right) == 1 {
+            return 1
+        }
+        return expr_tree_has_join(p, e.col)
+    }
+    return 0
+}
+
+# does this select (or any nested subquery / CTE body / FROM subquery reachable
+# from it) have a multi-table FROM clause? Used to route a statement to the
+# join-capable tree-walking executor.
+export function sel_tree_has_join(p: ptr<Parser>, sel: SelectStmt) -> i32 {
+    if sel.from_count >= 2 {
+        return 1
+    }
+    let mut c: i32 = 0
+    while c < sel.cte_count {
+        if sel_tree_has_join(p, p[0].subs[sel.cte_subs[c]]) == 1 {
+            return 1
+        }
+        c = c + 1
+    }
+    let mut f: i32 = 0
+    while f < sel.from_count {
+        if sel.from_subq[f] >= 0 and sel_tree_has_join(p, p[0].subs[sel.from_subq[f]]) == 1 {
+            return 1
+        }
+        f = f + 1
+    }
+    let mut i: i32 = 0
+    while i < sel.col_count {
+        if expr_tree_has_join(p, sel.cols[i].expr) == 1 {
+            return 1
+        }
+        i = i + 1
+    }
+    if sel.has_where == 1 and expr_tree_has_join(p, sel.where_expr) == 1 {
+        return 1
+    }
+    let mut g: i32 = 0
+    while g < sel.group_count {
+        if expr_tree_has_join(p, sel.group_exprs[g]) == 1 {
+            return 1
+        }
+        g = g + 1
+    }
+    if sel.has_having == 1 and expr_tree_has_join(p, sel.having_expr) == 1 {
+        return 1
+    }
+    let mut o: i32 = 0
+    while o < sel.order_count {
+        if expr_tree_has_join(p, sel.order_exprs[o]) == 1 {
+            return 1
+        }
+        o = o + 1
     }
     return 0
 }

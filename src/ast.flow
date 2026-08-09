@@ -30,6 +30,13 @@ export const EX_STAR: i32 = 5
 export const EX_CASE: i32 = 6
 export const EX_WHEN: i32 = 7
 export const EX_CAST: i32 = 8
+export const EX_SUBQ: i32 = 9   # a nested SELECT; col = index into Parser.subs
+
+# EX_SUBQ modes (stored in Expr.op)
+export const SUBQ_VALUE: i32 = 1   # scalar: first row / first column (NULL if empty)
+export const SUBQ_EXISTS: i32 = 2
+export const SUBQ_IN: i32 = 3      # left = probe expression
+export const SUBQ_NOTIN: i32 = 4   # left = probe expression
 
 # ---- Binary operator codes ----
 export const OP_ADD: i32 = 1
@@ -141,6 +148,8 @@ export struct SelectStmt {
     from_tables: ptr<NameBuf>,
     from_cap: i32,
     has_from: i32,
+    from_subq: ptr<i32>,    # parallel to from_tables: -1 = table name, else Parser.subs index
+    from_subq_cap: i32,
     has_where: i32,
     where_expr: i32,
     has_group: i32,
@@ -157,7 +166,12 @@ export struct SelectStmt {
     has_limit: i32,
     limit: i64,
     is_agg: i32,
-    is_distinct: i32
+    is_distinct: i32,
+    cte_count: i32,         # WITH name AS (subquery) list attached to this SELECT
+    cte_names: ptr<NameBuf>,
+    cte_subs: ptr<i32>,     # Parser.subs indices of the CTE bodies
+    cte_cap: i32,
+    cte_subs_cap: i32
 }
 
 export struct DropStmt {

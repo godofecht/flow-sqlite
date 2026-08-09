@@ -24,13 +24,15 @@ import sqlite.value {
 }
 import sqlite.dbtypes {
     Database, Row, ResultBuf, to_number, to_sum_number, num_val, resolve_select,
-    ord_target, db_set_err, row_alloc, row_ensure_cells, rowarr_grow, rowarr_free,
-    rbuf_put
+    ord_target, db_set_err, find_table, db_temp_make,
+    row_alloc, row_ensure_cells, rowarr_grow, rowarr_free,
+    rbuf_new, rbuf_free, rbuf_put
 }
 import sqlite.ast {
     Expr, SelectStmt,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    EX_CASE, EX_WHEN, EX_CAST,
+    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ,
+    SUBQ_VALUE, SUBQ_EXISTS, SUBQ_IN, SUBQ_NOTIN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
     OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
@@ -38,8 +40,11 @@ import sqlite.ast {
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
     FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2
 }
-import sqlite.dynarr { valarr_grow, i32arr_grow, i32arr_alloc, mem_free, SZ_INSTR, SZ_AGGACC }
-import sqlite.parser { Parser }
+import sqlite.dynarr {
+    valarr_alloc, valarr_grow, i32arr_grow, i32arr_alloc, mem_free,
+    SZ_INSTR, SZ_AGGACC
+}
+import sqlite.parser { Parser, p_lit_node, p_build_in_values }
 
 extern {
     function malloc(size: i64) -> ptr<void>
@@ -393,6 +398,16 @@ function collect_aggs(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx
         }
         collect_aggs(p, prog, aggmap, e.right)
         collect_aggs(p, prog, aggmap, e.col)
+        return
+    }
+    if e.kind == EX_SUBQ {
+        # the IN-probe expression belongs to this scope; an aggregate inside
+        # the subquery is the subquery's own business (it folds at compile
+        # time, before this walk). e.col is a Parser.subs index, not an arena
+        # index — never walk it.
+        if e.left >= 0 {
+            collect_aggs(p, prog, aggmap, e.left)
+        }
     }
 }
 
@@ -480,7 +495,63 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
     if e.kind == EX_STAR {
         return emit(prog, OP_LITERAL, add_lit(prog, v_null()), 0, 0)
     }
+    if e.kind == EX_SUBQ {
+        return emit_subq(p, prog, aggmap, eidx, ctx)
+    }
     return 0
+}
+
+# compile-time fold of an (uncorrelated) subquery: run it once, then emit
+# either a literal (scalar / EXISTS) or an OR-chain of equality tests (IN),
+# mirroring the desugared list form's three-valued logic. Safe because the
+# VDBE path is only chosen for join-free trees (see sel_tree_has_join).
+function emit_subq(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i32, ctx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    let dbp: ptr<Database> = p[0].db as ptr<Database>
+    let sub: SelectStmt = p[0].subs[e.col]
+    if sub.col_count != 1 and e.op != SUBQ_EXISTS {
+        db_set_err(dbp, "sub-select returns more than 1 column")
+        return 1
+    }
+    let mut sb: ResultBuf = rbuf_new()
+    let mut nsb: i32 = 0
+    if sel_materialize_v(dbp, p, sub) != 0 {
+        rbuf_free(&sb)
+        return 1
+    }
+    if exec_select_vdbe_r(dbp, p, sub, &sb, &nsb, null, 0) != 0 {
+        rbuf_free(&sb)
+        return 1
+    }
+    let mut rc: i32 = 0
+    if e.op == SUBQ_VALUE {
+        let mut v: Value = v_null()
+        if nsb > 0 {
+            v = sb.rows[0].cells[0]
+        }
+        rc = emit(prog, OP_LITERAL, add_lit(prog, v), 0, 0)
+    } elif e.op == SUBQ_EXISTS {
+        let mut ev: Value = v_int(0)
+        if nsb > 0 {
+            ev = v_int(1)
+        }
+        rc = emit(prog, OP_LITERAL, add_lit(prog, ev), 0, 0)
+    } elif e.op == SUBQ_IN or e.op == SUBQ_NOTIN {
+        let mut vals: ptr<Value> = null
+        if nsb > 0 {
+            vals = valarr_alloc(nsb)
+            let mut r: i32 = 0
+            while r < nsb {
+                vals[r] = sb.rows[r].cells[0]
+                r = r + 1
+            }
+        }
+        let chain: i32 = p_build_in_values(p, e.left, vals, nsb)
+        mem_free(vals as ptr<void>)
+        rc = emit_expr(p, prog, aggmap, chain, ctx)
+    }
+    rbuf_free(&sb)
+    return rc
 }
 
 # CASE compiles to a jump chain. For a simple CASE the base expression is
@@ -1735,11 +1806,64 @@ function rows_equal(a: Row, b: Row, ncols: i32) -> i32 {
     return 1
 }
 
-# entry point: resolve columns, compile, execute (mirrors exec_select_tree's
-# contract: takes the same args, resolves the select's own trees internally).
-# restr/nrestr optionally restrict the scan to an index lookup's row indices.
+# materialize a CTE body / FROM subquery into a temp table named `name`
+# (mirror of engine.flow's materialize_one; runs subqueries through the VDBE,
+# which is valid because the VDBE path is only chosen for join-free trees)
+function materialize_one_v(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: SelectStmt) -> i32 {
+    # already materialized this statement? (a same-named temp table means a
+    # caller already created it; real tables are shadowed, not reused)
+    let ex: i32 = find_table(db, name)
+    if ex >= 0 and ex >= db[0].temp_start {
+        return 0
+    }
+    let mut sb: ResultBuf = rbuf_new()
+    let mut nsb: i32 = 0
+    if sel_materialize_v(db, p, sub) != 0 {
+        rbuf_free(&sb)
+        return 1
+    }
+    if exec_select_vdbe_r(db, p, sub, &sb, &nsb, null, 0) != 0 {
+        rbuf_free(&sb)
+        return 1
+    }
+    if db_temp_make(db, p, name, sub, &sb, nsb) < 0 {
+        rbuf_free(&sb)
+        return 1
+    }
+    rbuf_free(&sb)
+    return 0
+}
+
+# materialize every CTE (in order) and FROM subquery of one select into temp
+# tables (see engine.flow's sel_materialize — this is the VDBE-side twin)
+function sel_materialize_v(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> i32 {
+    let mut i: i32 = 0
+    while i < sel.cte_count {
+        if materialize_one_v(db, p, sel.cte_names[i].b, p[0].subs[sel.cte_subs[i]]) != 0 {
+            return 1
+        }
+        i = i + 1
+    }
+    let mut f: i32 = 0
+    while f < sel.from_count {
+        if sel.from_subq[f] >= 0 and materialize_one_v(db, p, sel.from_tables[f].b, p[0].subs[sel.from_subq[f]]) != 0 {
+            return 1
+        }
+        f = f + 1
+    }
+    return 0
+}
+
+# entry point: materialize temp tables, resolve columns, compile, execute
+# (mirrors exec_select_tree's contract: takes the same args, resolves the
+# select's own trees internally). restr/nrestr optionally restrict the scan to
+# an index lookup's row indices.
 export function exec_select_vdbe_r(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<ResultBuf>, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32) -> i32 {
     nres[0] = 0
+    p[0].db = db as ptr<void>
+    if sel_materialize_v(db, p, sel) != 0 {
+        return 1
+    }
     let mut ti: i32 = 0 - 1
     if resolve_select(db, p, sel, &ti) != 0 {
         return 1

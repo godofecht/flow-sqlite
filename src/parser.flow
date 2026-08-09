@@ -15,7 +15,7 @@ import sqlite.tokenizer {
 }
 import sqlite.dynarr {
     i32arr_grow, valarr_grow, coldefarr_grow, namearr_grow, selarr_grow,
-    tokarr_grow, exparr_grow, pair_i32_grow, name_i32_grow, mem_free
+    tokarr_grow, exparr_grow, pair_i32_grow, name_i32_grow, mem_free, SZ_SELECT
 }
 import sqlite.ast {
     NameBuf, Expr, ColDef, SelCol, CreateStmt, InsertStmt, SelectStmt,
@@ -42,11 +42,18 @@ export struct Parser {
     arena_cap: i32,
     nexpr: i32,
     err: array<u8, 128>,
-    sql: string   # original SQL text (for raw-text column headers)
+    sql: string,   # original SQL text (for raw-text column headers)
+    subs: ptr<SelectStmt>,   # nested SELECTs (subqueries, CTE bodies, FROM subqueries)
+    subs_cap: i32,
+    nsubs: i32,
+    db: ptr<void>  # current Database (set by db_run / exec entries; lets the
+                   # executors run subqueries from expression evaluation)
 }
 
 extern {
     function printf(fmt: string, val: i64) -> i32
+    function malloc(size: i64) -> ptr<void>
+    function realloc(p: ptr<void>, size: i64) -> ptr<void>
 }
 
 # ============================================================================
@@ -54,10 +61,39 @@ extern {
 # ============================================================================
 
 export function new_parser() -> Parser {
-    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "" }
+    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, db: null }
     tokarr_grow(&p.toks, &p.tok_cap, 64)
     exparr_grow(&p.arena, &p.arena_cap, 64)
     return p
+}
+
+# grow the nested-select pool (SelectStmt elements)
+function subarr_grow(p: ptr<Parser>, need: i32) {
+    if need <= p[0].subs_cap {
+        return
+    }
+    let mut nc: i32 = p[0].subs_cap * 2
+    if nc < 8 {
+        nc = 8
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    p[0].subs = realloc(p[0].subs as ptr<void>, (nc as i64) * SZ_SELECT) as ptr<SelectStmt>
+    p[0].subs_cap = nc
+}
+
+# free the nested selects' heap arrays (each SelectStmt owns cols/from/order/...
+# buffers; the arena node indices they reference live in the shared arena)
+function sub_free(s: SelectStmt) {
+    mem_free(s.cols as ptr<void>)
+    mem_free(s.from_tables as ptr<void>)
+    mem_free(s.from_subq as ptr<void>)
+    mem_free(s.group_exprs as ptr<void>)
+    mem_free(s.order_exprs as ptr<void>)
+    mem_free(s.order_descs as ptr<void>)
+    mem_free(s.cte_names as ptr<void>)
+    mem_free(s.cte_subs as ptr<void>)
 }
 
 # tokenize sql into the parser's token buffer, growing it until it fits
@@ -84,6 +120,15 @@ export function parser_free(p: ptr<Parser>) {
     p[0].arena = null
     p[0].arena_cap = 0
     p[0].nexpr = 0
+    let mut i: i32 = 0
+    while i < p[0].nsubs {
+        sub_free(p[0].subs[i])
+        i = i + 1
+    }
+    mem_free(p[0].subs as ptr<void>)
+    p[0].subs = null
+    p[0].subs_cap = 0
+    p[0].nsubs = 0
 }
 
 
@@ -161,6 +206,183 @@ function p_new_expr(p: ptr<Parser>) -> i32 {
         left: 0, right: 0
     }
     return idx
+}
+
+# allocate a fresh arena node (used by the executors when materializing
+# subqueries into literal expressions at run time)
+export function p_arena_alloc(p: ptr<Parser>) -> i32 {
+    return p_new_expr(p)
+}
+
+# parse `(SELECT ...)` / `(WITH ... SELECT ...)` (the caller may have already
+# consumed `(` — see p_parse_subquery). Returns the index into Parser.subs.
+# The token must be at SELECT or WITH on entry.
+function p_subquery_body(p: ptr<Parser>) -> i32 {
+    let mut tmp: Stmt = zero_stmt()
+    if parse_select(p, &tmp) == 0 {
+        return 0 - 1
+    }
+    subarr_grow(p, p[0].nsubs + 1)
+    p[0].subs[p[0].nsubs] = tmp.select
+    let sidx: i32 = p[0].nsubs
+    p[0].nsubs = p[0].nsubs + 1
+    return sidx
+}
+
+# parse a parenthesized subquery: current token at `(`
+function p_parse_subquery(p: ptr<Parser>) -> i32 {
+    if p_accept_op(p, "(") == 0 {
+        p_set_err(p, "expected ( before subquery")
+        return 0 - 1
+    }
+    if p_kw(p, "SELECT") == 0 and p_kw(p, "WITH") == 0 {
+        p_set_err(p, "expected SELECT")
+        return 0 - 1
+    }
+    let sidx: i32 = p_subquery_body(p)
+    if sidx < 0 {
+        return 0 - 1
+    }
+    if p_accept_op(p, ")") == 0 {
+        p_set_err(p, "expected ) after subquery")
+        return 0 - 1
+    }
+    return sidx
+}
+
+# build an EX_SUBQ node (mode in op, subquery index in col)
+function p_subq_node(p: ptr<Parser>, mode: i32, sidx: i32) -> i32 {
+    let node: i32 = p_new_expr(p)
+    p[0].arena[node].kind = EX_SUBQ
+    p[0].arena[node].op = mode
+    p[0].arena[node].col = sidx
+    p[0].arena[node].left = 0 - 1
+    p[0].arena[node].right = 0 - 1
+    return node
+}
+
+# allocate an EX_LITERAL arena node holding v (used by the executors when
+# folding subqueries / IN lists into expression trees at run time)
+export function p_lit_node(p: ptr<Parser>, v: Value) -> i32 {
+    let node: i32 = p_new_expr(p)
+    p[0].arena[node].kind = EX_LITERAL
+    p[0].arena[node].lit = v
+    return node
+}
+
+# x IN (v1, v2, ...) -> OR chain of x = v, built from an in-memory value list
+# (mirror of p_build_in for values that already exist, e.g. a materialized
+# IN-subquery result). Returns the chain's arena index.
+export function p_build_in_values(p: ptr<Parser>, left: i32, vals: ptr<Value>, nvals: i32) -> i32 {
+    if nvals <= 0 {
+        # x IN (empty) is always FALSE (even for NULL x)
+        return p_lit_node(p, v_int(0))
+    }
+    let mut i: i32 = 0
+    let mut node: i32 = p_lit_node(p, vals[0])
+    let eq: i32 = p_new_expr(p)
+    p[0].arena[eq].kind = EX_BINARY
+    p[0].arena[eq].op = OP_EQ
+    p[0].arena[eq].left = left
+    p[0].arena[eq].right = node
+    node = eq
+    i = 1
+    while i < nvals {
+        let lv: i32 = p_lit_node(p, vals[i])
+        let eq2: i32 = p_new_expr(p)
+        p[0].arena[eq2].kind = EX_BINARY
+        p[0].arena[eq2].op = OP_EQ
+        p[0].arena[eq2].left = left
+        p[0].arena[eq2].right = lv
+        let or2: i32 = p_new_expr(p)
+        p[0].arena[or2].kind = EX_BINARY
+        p[0].arena[or2].op = OP_OR
+        p[0].arena[or2].left = node
+        p[0].arena[or2].right = eq2
+        node = or2
+        i = i + 1
+    }
+    return node
+}
+
+# write "<0x01>sub<N>" into buf — a synthetic table name for an unaliased
+# FROM subquery. The leading control byte cannot be typed by a user, so it
+# can never collide with a real table or another alias.
+function p_synth_subq_name(buf: ptr<u8>, n: i32) {
+    buf[0] = 1   # 0x01 control prefix
+    buf[1] = 115 # 's'
+    buf[2] = 117 # 'u'
+    buf[3] = 98  # 'b'
+    let mut m: i32 = n
+    let mut nd: i32 = 0
+    let mut d: array<u8, 16> = []
+    if m == 0 {
+        d[0] = 48   # '0'
+        nd = 1
+    }
+    while m > 0 {
+        d[nd] = (48 + m % 10) as u8
+        nd = nd + 1
+        m = m / 10
+    }
+    let mut k: i32 = 0
+    while k < nd {
+        buf[3 + nd - k] = d[k]
+        k = k + 1
+    }
+    buf[3 + nd] = 0
+}
+
+# parse one FROM entry: a plain table name, or a parenthesized subquery with
+# an optional alias. from_subq[i] = -1 for a table name, else a Parser.subs
+# index; from_tables[i] holds the name (the alias, or a synthetic name for an
+# unaliased subquery — SQLite allows both).
+function p_read_from_entry(p: ptr<Parser>, s: ptr<Stmt>, i: i32) -> i32 {
+    i32arr_grow(&s[0].select.from_subq, &s[0].select.from_subq_cap, i + 1)
+    if p_op(p, "(") == 1 {
+        let sidx: i32 = p_parse_subquery(p)
+        if sidx < 0 {
+            return 0
+        }
+        p_accept_kw(p, "AS")
+        # an alias is AS name or SQLite's implicit `(...) name`; a clause
+        # keyword after the subquery means there is no alias at all
+        let mut is_alias: i32 = 0
+        if p_peek(p).kind == TK_WORD and
+           tok_is_kw(p[0].toks, p[0].pos, "WHERE") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "GROUP") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "ORDER") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "HAVING") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "LIMIT") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "JOIN") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "INNER") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "CROSS") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "LEFT") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "RIGHT") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "FULL") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "NATURAL") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "ON") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "UNION") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "INTERSECT") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "EXCEPT") == 0 and
+           tok_is_kw(p[0].toks, p[0].pos, "AS") == 0 {
+            is_alias = 1
+        }
+        if is_alias == 1 {
+            if p_read_name(p, s[0].select.from_tables[i].b, 127) == 0 {
+                return 0
+            }
+        } else {
+            p_synth_subq_name(s[0].select.from_tables[i].b, sidx)
+        }
+        s[0].select.from_subq[i] = sidx
+        return 1
+    }
+    if p_read_name(p, s[0].select.from_tables[i].b, 127) == 0 {
+        return 0
+    }
+    s[0].select.from_subq[i] = 0 - 1
+    return 1
 }
 
 function op_prec(op: i32) -> i32 {
@@ -278,15 +500,25 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
                 return 0
             }
         } elif neg == 1 and tok_is_kw(p[0].toks, p[0].pos + 1, "IN") == 1 {
-            # x NOT IN (list)  ->  NOT(OR chain of x = v)
+            # x NOT IN (list)  ->  NOT(OR chain of x = v); the tail wraps the
+            # desugared tree in NOT (including the subquery form below)
             if op_prec(OP_EQ) < min_prec {
                 break
             }
             p_advance(p)   # NOT
             p_advance(p)   # IN
-            node = p_build_in(p, left)
-            if p[0].ok == 0 {
-                return 0
+            if p_op(p, "(") == 1 and (tok_is_kw(p[0].toks, p[0].pos + 1, "SELECT") == 1 or tok_is_kw(p[0].toks, p[0].pos + 1, "WITH") == 1) {
+                let sidx: i32 = p_parse_subquery(p)
+                if sidx < 0 {
+                    return 0
+                }
+                node = p_subq_node(p, SUBQ_IN, sidx)
+                p[0].arena[node].left = left
+            } else {
+                node = p_build_in(p, left)
+                if p[0].ok == 0 {
+                    return 0
+                }
             }
         } elif neg == 1 and (tok_is_kw(p[0].toks, p[0].pos + 1, "LIKE") == 1 or tok_is_kw(p[0].toks, p[0].pos + 1, "GLOB") == 1) {
             if op_prec(OP_LIKE) < min_prec {
@@ -323,13 +555,23 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
             }
         } elif neg == 0 and p_kw(p, "IN") == 1 {
             # x IN (v1, v2, ...)  ->  OR chain of x = v
+            # x IN (SELECT ...)   ->  EX_SUBQ, materialized to an OR chain at exec
             if op_prec(OP_EQ) < min_prec {
                 break
             }
             p_advance(p)   # IN
-            node = p_build_in(p, left)
-            if p[0].ok == 0 {
-                return 0
+            if p_op(p, "(") == 1 and (tok_is_kw(p[0].toks, p[0].pos + 1, "SELECT") == 1 or tok_is_kw(p[0].toks, p[0].pos + 1, "WITH") == 1) {
+                let sidx: i32 = p_parse_subquery(p)
+                if sidx < 0 {
+                    return 0
+                }
+                node = p_subq_node(p, SUBQ_IN, sidx)
+                p[0].arena[node].left = left
+            } else {
+                node = p_build_in(p, left)
+                if p[0].ok == 0 {
+                    return 0
+                }
             }
         } elif neg == 1 {
             break   # NOT followed by something else: leave it for the caller
@@ -537,6 +779,18 @@ function p_parse_primary(p: ptr<Parser>) -> i32 {
     }
     if p_op(p, "(") {
         p_advance(p)
+        # (SELECT ...) is a scalar subquery; (WITH ... SELECT ...) too
+        if p_kw(p, "SELECT") == 1 or p_kw(p, "WITH") == 1 {
+            let sidx: i32 = p_subquery_body(p)
+            if sidx < 0 {
+                return 0
+            }
+            if p_accept_op(p, ")") == 0 {
+                p_set_err(p, "expected ) after subquery")
+                return 0
+            }
+            return p_subq_node(p, SUBQ_VALUE, sidx)
+        }
         let inner: i32 = p_parse_expr(p, 0)
         if p[0].ok == 0 {
             return 0
@@ -545,6 +799,14 @@ function p_parse_primary(p: ptr<Parser>) -> i32 {
             p_set_err(p, "expected )")
         }
         return inner
+    }
+    if p_kw(p, "EXISTS") == 1 {
+        p_advance(p)   # EXISTS
+        let sidx: i32 = p_parse_subquery(p)
+        if sidx < 0 {
+            return 0
+        }
+        return p_subq_node(p, SUBQ_EXISTS, sidx)
     }
     if p_kw(p, "CASE") == 1 {
         # CASE [base] WHEN cond THEN result [WHEN ...] [ELSE result] END
@@ -1082,7 +1344,7 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_kw(p, "INSERT") == 1 {
         return parse_insert(p, s)
     }
-    if p_kw(p, "SELECT") == 1 {
+    if p_kw(p, "SELECT") == 1 or p_kw(p, "WITH") == 1 {
         return parse_select(p, s)
     }
     if p_kw(p, "UPDATE") == 1 {
@@ -1357,8 +1619,41 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
 }
 
 function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
-    p_advance(p)   # SELECT
     s[0].kind = ST_SELECT
+    # WITH [RECURSIVE] name AS (subquery) [, ...]  — CTEs materialize into
+    # temp tables before the main SELECT runs (recursive bodies are not
+    # supported yet: they reference the CTE name, which has no table yet)
+    if p_accept_kw(p, "WITH") == 1 {
+        p_accept_kw(p, "RECURSIVE")
+        let mut ncte: i32 = 0
+        while true {
+            namearr_grow(&s[0].select.cte_names, &s[0].select.cte_cap, ncte + 1)
+            i32arr_grow(&s[0].select.cte_subs, &s[0].select.cte_subs_cap, ncte + 1)
+            if p_read_name(p, s[0].select.cte_names[ncte].b, 127) == 0 {
+                return 0
+            }
+            if p_accept_kw(p, "AS") == 0 {
+                p_set_err(p, "expected AS")
+                return 0
+            }
+            let sidx: i32 = p_parse_subquery(p)
+            if sidx < 0 {
+                return 0
+            }
+            s[0].select.cte_subs[ncte] = sidx
+            ncte = ncte + 1
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            break
+        }
+        s[0].select.cte_count = ncte
+        if p_kw(p, "SELECT") == 0 {
+            p_set_err(p, "expected SELECT after WITH")
+            return 0
+        }
+    }
+    p_advance(p)   # SELECT
     if p_accept_kw(p, "DISTINCT") == 1 {
         s[0].select.is_distinct = 1
     } elif p_accept_kw(p, "ALL") == 1 {
@@ -1424,9 +1719,10 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     s[0].select.col_count = ncols
     if p_accept_kw(p, "FROM") == 1 {
         # FROM a [, b [, c ...]]  —  also accepts [INNER|CROSS] JOIN b [ON expr]
-        # (comma and JOIN/ON are equivalent inner joins, like SQLite)
+        # (comma and JOIN/ON are equivalent inner joins, like SQLite); each
+        # entry may instead be a parenthesized subquery with an alias
         namearr_grow(&s[0].select.from_tables, &s[0].select.from_cap, 1)
-        if p_read_name(p, s[0].select.from_tables[0].b, 127) == 0 {
+        if p_read_from_entry(p, s, 0) == 0 {
             return 0
         }
         s[0].select.from_count = 1
@@ -1434,7 +1730,7 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         while true {
             if p_accept_op(p, ",") == 1 {
                 namearr_grow(&s[0].select.from_tables, &s[0].select.from_cap, s[0].select.from_count + 1)
-                if p_read_name(p, s[0].select.from_tables[s[0].select.from_count].b, 127) == 0 {
+                if p_read_from_entry(p, s, s[0].select.from_count) == 0 {
                     return 0
                 }
                 s[0].select.from_count = s[0].select.from_count + 1
@@ -1453,7 +1749,7 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                     return 0
                 }
                 namearr_grow(&s[0].select.from_tables, &s[0].select.from_cap, s[0].select.from_count + 1)
-                if p_read_name(p, s[0].select.from_tables[s[0].select.from_count].b, 127) == 0 {
+                if p_read_from_entry(p, s, s[0].select.from_count) == 0 {
                     return 0
                 }
                 s[0].select.from_count = s[0].select.from_count + 1
@@ -1571,8 +1867,9 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             return 0
         }
     }
-    # the statement must end here (EOF or ;) — sqlite3 rejects trailing garbage
-    if p_at_end(p) == 0 and p_op(p, ";") == 0 {
+    # the statement must end here (EOF, ;, or ) for a subquery/CTE body) —
+    # sqlite3 rejects trailing garbage
+    if p_at_end(p) == 0 and p_op(p, ";") == 0 and p_op(p, ")") == 0 {
         p_set_err(p, "syntax error")
         return 0
     }

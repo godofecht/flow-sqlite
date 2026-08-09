@@ -31,7 +31,8 @@ import sqlite.ast {
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    EX_CASE, EX_WHEN, EX_CAST,
+    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, SUBQ_VALUE, SUBQ_EXISTS, SUBQ_IN,
+    SUBQ_NOTIN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
     OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
@@ -45,7 +46,7 @@ import sqlite.dbtypes {
     db_init, db_set_err, find_table, find_index,
     to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
     resolve_expr_cols, resolve_select, resolve_select_full, ord_target,
-    db_set_err,
+    sel_tree_has_join, db_temp_make, db_drop_temps,
     row_alloc, row_free, row_clone, row_ensure_cells, rowarr_grow, rowarr_free,
     rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow
 }
@@ -128,6 +129,7 @@ export function db_reload(db: ptr<Database>) -> i32 {
         btree_next(&db[0].file, &cur)
     }
     db[0].seq = seq
+    db[0].temp_start = db[0].table_count
     return 0
 }
 
@@ -158,6 +160,7 @@ function db_free_storage(db: ptr<Database>) {
     db[0].indexes = null
     db[0].index_cap = 0
     db[0].table_count = 0
+    db[0].temp_start = 0
     db[0].index_count = 0
 }
 
@@ -1349,6 +1352,61 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
         }
         return v_scalar_apply(e.fnc, a, b, c, nargs)
     }
+    if e.kind == EX_SUBQ {
+        # subqueries are uncorrelated (no outer-column references): running
+        # once per evaluation is correct, just slower than the VDBE path's
+        # compile-time fold. p.db is wired up by db_run / the exec entries.
+        let dbp: ptr<Database> = p[0].db as ptr<Database>
+        let sub: SelectStmt = p[0].subs[e.col]
+        if sub.col_count != 1 and e.op != SUBQ_EXISTS {
+            db_set_err(dbp, "sub-select returns more than 1 column")
+            return v_null()
+        }
+        let mut sb: ResultBuf = rbuf_new()
+        let mut nsb: i32 = 0
+        if exec_select_stmt(dbp, p, sub, &sb, &nsb) != 0 {
+            rbuf_free(&sb)
+            return v_null()
+        }
+        let mut rv: Value = v_null()
+        if e.op == SUBQ_EXISTS {
+            if nsb > 0 {
+                rv = v_int(1)
+            } else {
+                rv = v_int(0)
+            }
+        } elif e.op == SUBQ_VALUE {
+            if nsb > 0 {
+                rv = sb.rows[0].cells[0]
+            }
+        } elif e.op == SUBQ_IN or e.op == SUBQ_NOTIN {
+            # x IN (sub): 1 if any match, NULL if no match but any operand was
+            # NULL, else 0 — exactly the OR-chain 3VL of the desugared list form
+            let probe: Value = eval_expr(p, row, e.left)
+            let mut matched: i32 = 0
+            let mut any_null: i32 = 0
+            let mut r: i32 = 0
+            while r < nsb {
+                let v: Value = sb.rows[r].cells[0]
+                if probe.t == TYPE_NULL or v.t == TYPE_NULL {
+                    any_null = 1
+                } elif v_compare(probe, v) == 0 {
+                    matched = 1
+                    break
+                }
+                r = r + 1
+            }
+            if matched == 1 {
+                rv = v_int(1)
+            } elif any_null == 1 {
+                rv = v_null()
+            } else {
+                rv = v_int(0)
+            }
+        }
+        rbuf_free(&sb)
+        return rv
+    }
     return v_null()
 }
 
@@ -1699,6 +1757,10 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel
 # in dbtypes.flow) so the two executors differ only in the evaluation engine.
 export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     nres[0] = 0
+    p[0].db = db as ptr<void>
+    if sel_materialize(db, p, sel) != 0 {
+        return 1
+    }
     # shared resolution: FROM lookup, per-tree column resolution, and the
     # aggregate-misuse checks (see dbtypes.flow)
     let mut ti: i32 = 0 - 1
@@ -2561,6 +2623,7 @@ function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
 # LIMIT work on joins exactly as on single tables.
 export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     nres[0] = 0
+    p[0].db = db as ptr<void>
     let mut sel_rows: ptr<Row> = null
     let mut sel_cap: i32 = 0
     let mut sel_idx: ptr<i32> = null
@@ -2800,6 +2863,7 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
 
 # dispatch one parsed statement (no transaction handling here)
 function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    p[0].db = db as ptr<void>
     if s[0].kind == ST_CREATE {
         return exec_create(db, &s[0].create)
     }
@@ -2821,9 +2885,11 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     if s[0].kind == ST_DELETE {
         return exec_delete(db, p, &s[0].delete)
     }
-    # SELECT: resolve the FROM list (handles joins), then run the executor.
-    # Multi-table FROM clauses run in the tree-walking join executor
-    # (nested-loop or hash); single-table queries compile to the VDBE.
+    # SELECT: materialize CTEs / FROM subqueries into temp tables, resolve the
+    # FROM list (handles joins), then run the executor. Multi-table FROM
+    # clauses — or any nested subquery with a join — run in the tree-walking
+    # join executor (nested-loop or hash); single-table join-free queries
+    # compile to the VDBE.
     let mut scratch: ResultBuf = rbuf_new()
     let mut nr: i32 = 0
     let sel: SelectStmt = s[0].select
@@ -2831,13 +2897,18 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     let mut tis: ptr<i32> = i32arr_alloc(sel.from_count + 1)
     let mut ntis: i32 = 0
     let mut bases: ptr<i32> = i32arr_alloc(sel.from_count + 1)
+    if sel_materialize(db, p, sel) != 0 {
+        mem_free(tis as ptr<void>)
+        mem_free(bases as ptr<void>)
+        return 1
+    }
     if resolve_select_full(db, p, sel, &ti, tis, &ntis, bases) != 0 {
         mem_free(tis as ptr<void>)
         mem_free(bases as ptr<void>)
         return 1
     }
     let mut rc: i32 = 0
-    if ntis >= 2 {
+    if ntis >= 2 or sel_tree_has_join(p, sel) == 1 {
         if mode == 1 {
             rc = exec_select_join(db, p, sel, tis, ntis, bases, res, nres)
         } else {
@@ -2870,8 +2941,64 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     return rc
 }
 
+# run one already-parsed SELECT statement and fill res (no printing). Used by
+# subquery evaluation: materializes the select's own CTEs / FROM subqueries,
+# resolves, and routes (join trees -> tree-walker, else VDBE). The top-level
+# statement path is exec_stmt; this is its mode-1 core wrapped for reuse.
+export function exec_select_stmt(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    let mut s: Stmt = zero_stmt()
+    s.kind = ST_SELECT
+    s.select = sel
+    return exec_stmt(db, p, &s, res, nres, 1)
+}
+
+# materialize a CTE body / FROM subquery into a temp table named `name`
+function materialize_one(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: SelectStmt) -> i32 {
+    # already materialized this statement? (a same-named temp table means a
+    # caller already created it; real tables are shadowed, not reused)
+    let ex: i32 = find_table(db, name)
+    if ex >= 0 and ex >= db[0].temp_start {
+        return 0
+    }
+    let mut sb: ResultBuf = rbuf_new()
+    let mut nsb: i32 = 0
+    if exec_select_stmt(db, p, sub, &sb, &nsb) != 0 {
+        rbuf_free(&sb)
+        return 1
+    }
+    if db_temp_make(db, p, name, sub, &sb, nsb) < 0 {
+        rbuf_free(&sb)
+        return 1
+    }
+    rbuf_free(&sb)
+    return 0
+}
+
+# materialize every CTE (in order — later bodies may reference earlier ones)
+# and FROM subquery of one select into temp tables, so column resolution and
+# the FROM lookup can find them. Recurses through the select's own nested
+# subqueries when they run.
+function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> i32 {
+    let mut i: i32 = 0
+    while i < sel.cte_count {
+        if materialize_one(db, p, sel.cte_names[i].b, p[0].subs[sel.cte_subs[i]]) != 0 {
+            return 1
+        }
+        i = i + 1
+    }
+    let mut f: i32 = 0
+    while f < sel.from_count {
+        if sel.from_subq[f] >= 0 and materialize_one(db, p, sel.from_tables[f].b, p[0].subs[sel.from_subq[f]]) != 0 {
+            return 1
+        }
+        f = f + 1
+    }
+    return 0
+}
+
 export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let mut p: Parser = new_parser()
+    p.db = db as ptr<void>
     let nt: i32 = parser_tokenize(&p, sql)
     if nt < 0 {
         db_set_err(db, "too many tokens")
@@ -2926,6 +3053,9 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres
                 db_reload(db)
             }
         } else {
+            # temp tables (CTE / FROM-subquery materializations) live only for
+            # this statement: everything from here on is dropped when it ends
+            db[0].temp_start = db[0].table_count
             let mut is_write: i32 = 0
             if s.kind == ST_CREATE or s.kind == ST_DROP or s.kind == ST_INSERT or s.kind == ST_UPDATE or s.kind == ST_DELETE or s.kind == ST_CREATE_INDEX or s.kind == ST_DROP_INDEX {
                 is_write = 1
@@ -2954,6 +3084,7 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres
                 rc = exec_stmt(db, &p, &s, res, nres, mode)
             }
         }
+        db_drop_temps(db)
         stmt_free(&s)
         if rc != 0 {
             break
@@ -3047,6 +3178,13 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].select.order_descs as ptr<void>)
     s[0].select.order_descs = null
     s[0].select.order_cap = 0
+    mem_free(s[0].select.from_subq as ptr<void>)
+    s[0].select.from_subq = null
+    mem_free(s[0].select.cte_names as ptr<void>)
+    s[0].select.cte_names = null
+    mem_free(s[0].select.cte_subs as ptr<void>)
+    s[0].select.cte_subs = null
+    s[0].select.cte_cap = 0
     mem_free(s[0].update.colnames as ptr<void>)
     s[0].update.colnames = null
     mem_free(s[0].update.exprs as ptr<void>)
@@ -3067,11 +3205,12 @@ export function zero_stmt() -> Stmt {
         },
         select: SelectStmt {
             col_count: 0, cols: null, col_cap: 0, from_count: 0, from_tables: null, from_cap: 0,
-            has_from: 0, has_where: 0, where_expr: 0,
+            from_subq: null, from_subq_cap: 0, has_from: 0, has_where: 0, where_expr: 0,
             has_group: 0, group_count: 0, group_exprs: null, group_cap: 0,
             has_having: 0, having_expr: 0,
             has_order: 0, order_count: 0, order_exprs: null, order_descs: null, order_cap: 0,
-            has_limit: 0, limit: 0, is_agg: 0, is_distinct: 0
+            has_limit: 0, limit: 0, is_agg: 0, is_distinct: 0,
+            cte_count: 0, cte_names: null, cte_subs: null, cte_cap: 0, cte_subs_cap: 0
         },
         drop: DropStmt { table: NameBuf { b: [] } },
         update: UpdateStmt {

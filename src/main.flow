@@ -967,6 +967,72 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "SELECT 'a' LIKE 'b' ESCAPE 5", "ESCAPE non-literal rejected")
 
+    # ---- milestone 7: subqueries + CTEs ----
+    db_exec(dbp, "CREATE TABLE m7a(x INTEGER, s TEXT);")
+    db_exec(dbp, "INSERT INTO m7a VALUES (1,'alpha');")
+    db_exec(dbp, "INSERT INTO m7a VALUES (2,'beta');")
+    db_exec(dbp, "INSERT INTO m7a VALUES (3,'gamma');")
+    db_exec(dbp, "INSERT INTO m7a VALUES (NULL,'delta');")
+    db_exec(dbp, "CREATE TABLE m7b(y INTEGER);")
+    db_exec(dbp, "INSERT INTO m7b VALUES (2);")
+    db_exec(dbp, "INSERT INTO m7b VALUES (4);")
+    pass = pass + run_check(dbp, "SELECT (SELECT MAX(x) FROM m7a)", 3, "scalar subquery max")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT x FROM m7a WHERE x = 2)", 2, "scalar subquery row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT COUNT(*) FROM m7a WHERE x > 1)", 2, "scalar subquery agg")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT 1 + 2)", 3, "no-FROM scalar subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT (SELECT 7))", 7, "nested subqueries")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m7a WHERE x IN (SELECT y FROM m7b)", 1, "IN subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m7a WHERE x NOT IN (SELECT y FROM m7b)", 2, "NOT IN subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m7a WHERE x NOT IN (SELECT y FROM m7b) OR x IS NULL", 3, "NOT IN subquery NULL")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m7a WHERE EXISTS (SELECT 1 FROM m7b)", 4, "EXISTS subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m7a WHERE NOT EXISTS (SELECT 1 FROM m7b WHERE y > 10)", 4, "NOT EXISTS subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT x FROM m7a) AS q", 4, "FROM subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(q.x) FROM (SELECT x FROM m7a WHERE x IS NOT NULL) AS q", 6, "FROM subquery agg")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT x FROM m7a) AS q WHERE q.x >= 2", 2, "FROM subquery filter")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH hi AS (SELECT x FROM m7a WHERE x >= 2) SELECT COUNT(*) FROM hi", 2, "CTE count")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH hi AS (SELECT x FROM m7a WHERE x >= 2) SELECT SUM(x) FROM hi", 5, "CTE aggregate")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH a AS (SELECT x FROM m7a), b AS (SELECT x FROM a WHERE x >= 2) SELECT COUNT(*) FROM b", 2, "chained CTEs")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT COUNT(*) FROM m7a, m7b)", 8, "join inside subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m7a WHERE x = (SELECT MAX(y) FROM m7b)", 0, "scalar in WHERE no match")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m7a WHERE x IN (SELECT y FROM m7b WHERE y > 3)", 0, "IN empty subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 3 IN (SELECT y FROM m7b)", 0, "IN subquery false")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 5 NOT IN (SELECT y FROM m7b)", 1, "NOT IN subquery true")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 3 NOT IN (SELECT y FROM m7b WHERE y > 10)", 1, "NOT IN empty subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m7a WHERE x IN (SELECT y FROM m7b) AND s = 'beta'", 1, "subquery with AND")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m7a GROUP BY (SELECT 1) HAVING COUNT(*) > 2", 4, "subquery in GROUP BY")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT COUNT(*) AS c FROM m7a GROUP BY (SELECT 1) HAVING COUNT(*) > 2) AS q", 1, "grouped subquery rows")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT (SELECT x, s FROM m7a)", "scalar multi-column rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT 1 IN (SELECT y, y FROM m7b)", "IN multi-column rejected")
+    total = total + 1
+    pass = pass + run_check(dbp, "UPDATE m7a SET x = x + (SELECT 1) WHERE x IS NOT NULL; SELECT COUNT(*) FROM m7a WHERE x > 2", 2, "subquery in UPDATE")
+    total = total + 1
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

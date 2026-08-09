@@ -223,6 +223,9 @@ function main() -> i32 {
     fail = fail + bench_one(dbp, "SELECT COUNT(DISTINCT tag), COUNT(DISTINCT qty % 10) FROM t", 500, "distinct agg")
     fail = fail + bench_one(dbp, "SELECT item FROM t ORDER BY 1", 200, "order by ordinal")
     fail = fail + bench_one(dbp, "SELECT DISTINCT qty % 5 FROM t ORDER BY 1", 500, "distinct expr order")
+    fail = fail + bench_one(dbp, "SELECT item FROM t WHERE qty IN (SELECT qty FROM t WHERE qty > 80)", 200, "in subquery")
+    fail = fail + bench_one(dbp, "SELECT item, (SELECT MAX(qty) FROM t) FROM t", 200, "scalar subquery")
+    fail = fail + bench_one(dbp, "WITH m AS (SELECT qty FROM t WHERE tag = 'y') SELECT item FROM t WHERE qty IN (SELECT qty FROM m)", 200, "cte + subquery")
     db_close(dbp)
     if fail != 0 {
         printf("BENCH FAILED (%lld mismatches)\n", fail as i64)

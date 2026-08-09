@@ -30,6 +30,7 @@ export const SZ_INSTR: i64 = 16
 export const SZ_AGGACC: i64 = 128
 export const SZ_TABLE: i64 = 192
 export const SZ_INDEX: i64 = 296
+export const SZ_SELECT: i64 = 176
 
 # free a heap block (null-safe)
 export function mem_free(p: ptr<void>) {

@@ -39,16 +39,25 @@ resolves to the result column, like `resolveOrderByTerm`). Two correctness
 fixes landed along the way: real literals now parse through C `strtod`
 (correctly-rounded — the old digit accumulator flipped `round(2.675, 2)` to
 2.68), and `round()` matches sqlite3's n==0 half-away-from-zero path instead
-of libc printf's banker's rounding. Nothing
+of libc printf's banker's rounding. Milestone 7 (this tag): **subqueries
+and CTEs** — scalar subqueries (`(SELECT max(x) FROM t)`), `IN`/`NOT IN
+(SELECT ...)` (semi-join), `EXISTS`, `FROM (SELECT ...)` derived tables
+(with optional alias, including unaliased), and `WITH` common table
+expressions (chained, and usable inside subqueries). Subqueries with a
+single FROM table run inside the VDBE (folded to literals at compile time
+when scalar, so the tree-walker only pays when a subquery joins); join
+subqueries materialize into temp tables. Nothing
 binds to the C `sqlite3` library: every token, AST node, instruction, record
-byte, journal record, index key, joined row, and page is Flow code.
+byte, journal record, index key, joined row, subquery result, and page is
+Flow code.
 
 ## Status
 
 | Piece | Status |
 |-------|--------|
 | SQL lexer (`src/tokenizer.flow`) | ✅ words, numbers, strings (`''` escapes), operators (`<>`), `--` and `/* */` comments |
-| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates) |
+| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)` |
+| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement) |
 | Value system (`src/value.flow`) | ✅ 5 storage classes, type affinity, comparison rules |
 | Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor |
 | **VDBE (`src/vdbe.flow`)** | ✅ AST → bytecode compiler + stack VM (`OP_Column`, `OP_IfNot`, `OP_AggStep`, `OP_ResultRow`, …), prepared execution, result-buffer sorter |
@@ -59,9 +68,9 @@ byte, journal record, index key, joined row, and page is Flow code.
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **183/183 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **211/211 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
-| **Differential tests (`tests/`)** | ✅ 29 SQL scripts — 25 hand-written (incl. transactions, indexes, joins, expression-completeness) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 31 SQL scripts — 27 hand-written (incl. transactions, indexes, joins, expression-completeness, **subqueries, CTEs**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -138,10 +147,10 @@ src/
 ```
 tests/
 ├── difftest.py    # differential harness: flow REPL binary vs system sqlite3
-└── corpus/*.sql   # 23 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
+└── corpus/*.sql   # 31 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
                    # grouping, NULLs, type ordering, arithmetic, strings,
                    # affinity, errors, PKs, aliases, qualified names,
-                   # transactions, indexes, joins
+                   # transactions, indexes, joins, subqueries, CTEs
 ```
 
 ### Differential testing (milestone 5)
@@ -188,6 +197,30 @@ flushing pages and closing while leaving the journal hot, which the next
 `db_open`'s recovery rolls back. Transaction semantics (`BEGIN` nested error,
 no-transaction `COMMIT`/`ROLLBACK` errors, statement-error behavior) are
 verified in the self-test demo and differential corpus.
+
+### Subqueries and CTEs (milestone 7)
+
+Subqueries come in four shapes and each is handled where it appears:
+
+- **Scalar** `(SELECT expr ...)` — evaluated on demand. In the VDBE path the
+  subquery is compiled and *executed at compile time*, folded into a literal
+  (or NULL for the empty case), so a scalar subquery in a hot loop costs one
+  run, not one per row (the bench shows 187× vs the tree-walker's
+  per-row evaluation). The tree-walker runs it per row via a shared
+  `exec_select_stmt` runner.
+- **`IN` / `NOT IN (SELECT ...)`** — the parser builds a left-`=`-values
+  chain from a materialized one-column result (a semi-join), preserving
+  SQLite's three-valued semantics for NULL keys.
+- **`EXISTS`** — a boolean over the subquery's non-emptiness.
+- **Derived tables** `FROM (SELECT ...)` and **`WITH` CTEs** — materialized
+  into in-memory *temp tables* appended to the catalog (prefixed with a
+  non-identifier byte so they can never collide with a user table, shadowing
+  a real table of the same name), dropped at statement end. Subqueries whose
+  body joins multiple tables route to the tree-walker; single-table bodies
+  run through the VDBE.
+
+Correlated subqueries (referencing the outer row) are not supported yet —
+the parser rejects column references that don't resolve.
 
 Known durability simplification: a crash in the tiny window between `COMMIT`'s
 final page flush and the journal deletion would, on reopen, roll back a
@@ -394,6 +427,13 @@ tree-walker before timing.
 
 ## Roadmap
 
+- **Subqueries, continued.** Correlated subqueries (outer-row references —
+  the parser currently rejects them), `IN` with multi-column subqueries,
+  subqueries in UPDATE/DELETE targets, `EXISTS` with correlated columns.
+- **Set operations and views.** `UNION`/`INTERSECT`/`EXCEPT`, `CREATE
+  VIEW`, `ALTER TABLE` (rename / add column), triggers.
+- **Constraints.** `FOREIGN KEY`, `CHECK`, `DEFAULT`, `UNIQUE`/`NOT NULL`
+  as full inline constraint syntax.
 - **Query planning.** Multi-column index prefix matches (`WHERE a = 1 AND
   b = 2` on `(a, b)`), which `idx_restrict` currently falls back to a full
   scan for; index-ordered GROUP BY plans; choosing the hash-join side by
