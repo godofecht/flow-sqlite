@@ -12,7 +12,11 @@ import sqlite.value {
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT
 }
 import sqlite.pager { DbFile, pager_init }
-import sqlite.ast { NameBuf, ColDef, Expr, SelectStmt, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR }
+import sqlite.ast {
+    NameBuf, ColDef, Expr, SelectStmt,
+    EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR, EX_CASE,
+    EX_WHEN, EX_CAST
+}
 import sqlite.parser { Parser }
 import sqlite.dynarr { SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, mem_free }
 
@@ -347,17 +351,64 @@ export function expr_has_col(p: ptr<Parser>, eidx: i32) -> i32 {
         }
         return expr_has_col(p, e.right)
     }
-    if e.kind == EX_UNARY or e.kind == EX_FUNC {
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
         return expr_has_col(p, e.right)
+    }
+    if e.kind == EX_FUNC {
+        if e.right >= 0 and expr_has_col(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_has_col(p, e.col) == 1 {
+            return 1
+        }
+        if e.left >= 0 and expr_has_col(p, e.left) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_CASE {
+        if e.left >= 0 and expr_has_col(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_has_col(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_has_col(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_WHEN {
+        if e.left >= 0 and expr_has_col(p, e.left) == 1 {
+            return 1
+        }
+        if expr_has_col(p, e.right) == 1 {
+            return 1
+        }
+        return expr_has_col(p, e.col)
     }
     return 0
 }
 
-# does this expression tree contain an aggregate function node?
+# does this expression tree contain an aggregate function node? Scalar
+# functions never mark a query aggregate, but an aggregate may hide inside
+# their arguments (coalesce(sum(x), 0)), so scalar args are still walked.
 export function expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
     let e: Expr = p[0].arena[eidx]
     if e.kind == EX_FUNC {
-        return 1
+        if e.fnc >= 1 and e.fnc <= 5 {
+            return 1
+        }
+        if e.right >= 0 and expr_has_func(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_has_func(p, e.col) == 1 {
+            return 1
+        }
+        if e.left >= 0 and expr_has_func(p, e.left) == 1 {
+            return 1
+        }
+        return 0
     }
     if e.kind == EX_BINARY {
         if expr_has_func(p, e.left) == 1 {
@@ -365,8 +416,29 @@ export function expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
         }
         return expr_has_func(p, e.right)
     }
-    if e.kind == EX_UNARY {
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
         return expr_has_func(p, e.right)
+    }
+    if e.kind == EX_CASE {
+        if e.left >= 0 and expr_has_func(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_has_func(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_has_func(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_WHEN {
+        if e.left >= 0 and expr_has_func(p, e.left) == 1 {
+            return 1
+        }
+        if expr_has_func(p, e.right) == 1 {
+            return 1
+        }
+        return expr_has_func(p, e.col)
     }
     return 0
 }
@@ -449,8 +521,41 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
         }
         return resolve_expr_cols_multi(p, db, tis, ntis, bases, e.right)
     }
-    if e.kind == EX_UNARY or e.kind == EX_FUNC {
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
         return resolve_expr_cols_multi(p, db, tis, ntis, bases, e.right)
+    }
+    if e.kind == EX_FUNC {
+        if e.right >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, e.right) != 0 {
+            return 1
+        }
+        if e.col >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, e.col) != 0 {
+            return 1
+        }
+        if e.left >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, e.left) != 0 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_CASE {
+        if e.left >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, e.left) != 0 {
+            return 1
+        }
+        if e.right >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, e.right) != 0 {
+            return 1
+        }
+        if e.col >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, e.col) != 0 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_WHEN {
+        if e.left >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, e.left) != 0 {
+            return 1
+        }
+        if resolve_expr_cols_multi(p, db, tis, ntis, bases, e.right) != 0 {
+            return 1
+        }
+        return resolve_expr_cols_multi(p, db, tis, ntis, bases, e.col)
     }
     return 0
 }
@@ -606,4 +711,59 @@ export function resolve_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStm
     let mut ntis: i32 = 0
     let mut bases: array<i32, 8> = []
     return resolve_select_full(db, p, sel, ti_out, tis, &ntis, bases)
+}
+
+# ORDER BY ordinal resolution (sqlite3's resolveOrderByTerm): a bare integer
+# literal N in ORDER BY refers to the Nth result column, not the constant N.
+# Maps 1-based ord onto the expanded result list (stars expand to the FROM
+# tables' columns). out_kind 0 = projection expression (out_idx = arena node);
+# out_kind 1 = star-expanded source column (out_idx = flat cell index
+# bases[t] + k). Returns 1 if ord is out of range.
+export function ord_target(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, ord: i64, out_kind: ptr<i32>, out_idx: ptr<i32>) -> i32 {
+    out_kind[0] = 0
+    out_idx[0] = 0
+    let mut width: i32 = 0
+    let mut c: i32 = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 1 and ntis > 0 {
+            let mut t: i32 = 0
+            while t < ntis {
+                width = width + db[0].tables[tis[t]].col_count
+                t = t + 1
+            }
+        } else {
+            width = width + 1
+        }
+        c = c + 1
+    }
+    if ord < 1 or ord > width as i64 {
+        return 1
+    }
+    let o: i32 = ord as i32
+    let mut acc: i32 = 0
+    c = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 1 and ntis > 0 {
+            let mut t: i32 = 0
+            while t < ntis {
+                let w2: i32 = db[0].tables[tis[t]].col_count
+                if o <= acc + w2 {
+                    out_kind[0] = 1
+                    out_idx[0] = bases[t] + (o - 1 - acc)
+                    return 0
+                }
+                acc = acc + w2
+                t = t + 1
+            }
+        } else {
+            if o <= acc + 1 {
+                out_kind[0] = 0
+                out_idx[0] = sel.cols[c].expr
+                return 0
+            }
+            acc = acc + 1
+        }
+        c = c + 1
+    }
+    return 1
 }

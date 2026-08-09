@@ -11,8 +11,8 @@ tables and rows **persist across runs** — plus the **full DML surface**
 milestone): the SELECT executor is a **VDBE-style bytecode program** — the
 AST compiles to a flat `OP_Column`/`OP_ResultRow`/... instruction stream
 executed by a stack VM, the way real SQLite compiles SQL — benchmarked
-on par with or faster than the tree-walking evaluator it replaced. Milestone 6:
-**transactions** — a rollback journal over the pager
+on par with or faster than the tree-walking evaluator it replaced. Milestone 2
+tag: **transactions** — a rollback journal over the pager
 (`BEGIN`/`COMMIT`/`ROLLBACK`, statement-level savepoints, crash recovery at
 open). Milestone 3 tag: **indexes** — SQLite-style index b-trees (unique +
 non-unique) with WHERE lookups. Milestone 4 tag: **joins** — `FROM a, b` and
@@ -27,7 +27,19 @@ queries), and the differential corpus gained a **sqllogictest port**
 `select/aggregates/groupby/select1` records, converted by
 `tests/sqllogictest_import.py` which filters to the supported SQL subset).
 Unary `+` and chained unary operators now parse, and expression headers can
-be 127 chars (up from 31). Nothing
+be 127 chars (up from 31). Milestone 6 (this tag): **expression
+completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
+`IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
+SQLite's integer/real semantics), **scalar functions** (`length`, `upper`,
+`lower`, `abs`, `round`, `coalesce`, `ifnull`, `nullif`, `typeof`,
+`substr`, `instr`, `replace`, `trim`/`ltrim`/`rtrim`, `hex`, scalar
+`min`/`max`), `SELECT DISTINCT`, `count(DISTINCT x)` and other
+DISTINCT aggregates, and `ORDER BY <ordinal>` (a bare integer in ORDER BY
+resolves to the result column, like `resolveOrderByTerm`). Two correctness
+fixes landed along the way: real literals now parse through C `strtod`
+(correctly-rounded — the old digit accumulator flipped `round(2.675, 2)` to
+2.68), and `round()` matches sqlite3's n==0 half-away-from-zero path instead
+of libc printf's banker's rounding. Nothing
 binds to the C `sqlite3` library: every token, AST node, instruction, record
 byte, journal record, index key, joined row, and page is Flow code.
 
@@ -36,7 +48,7 @@ byte, journal record, index key, joined row, and page is Flow code.
 | Piece | Status |
 |-------|--------|
 | SQL lexer (`src/tokenizer.flow`) | ✅ words, numbers, strings (`''` escapes), operators (`<>`), `--` and `/* */` comments |
-| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, expressions, WHERE, GROUP BY + HAVING, multi-column ORDER BY, LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON` |
+| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates) |
 | Value system (`src/value.flow`) | ✅ 5 storage classes, type affinity, comparison rules |
 | Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor |
 | **VDBE (`src/vdbe.flow`)** | ✅ AST → bytecode compiler + stack VM (`OP_Column`, `OP_IfNot`, `OP_AggStep`, `OP_ResultRow`, …), prepared execution, result-buffer sorter |
@@ -47,9 +59,9 @@ byte, journal record, index key, joined row, and page is Flow code.
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **135/135 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **183/183 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
-| **Differential tests (`tests/`)** | ✅ 27 SQL scripts — 23 hand-written (incl. transactions, indexes, joins) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 29 SQL scripts — 25 hand-written (incl. transactions, indexes, joins, expression-completeness) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -338,22 +350,29 @@ CLOCK_MONOTONIC, `flow_rt_monotonic_ns`):
 
 | Query | tree ns | vdbe ns | speedup |
 |-------|--------:|--------:|--------:|
-| `SELECT * FROM t` (scan) | ~31µs | ~45µs | 0.7× |
-| `... WHERE qty > 50` (filter) | ~35µs | ~45µs | 0.8× |
-| arithmetic + WHERE | ~97µs | ~99µs | 1.0× |
-| multi-column ORDER BY | ~1.54ms | ~0.83ms | **1.8×** |
-| aggregates (COUNT/SUM/AVG) | ~16µs | ~35µs | 0.5× |
-| GROUP BY | ~45µs | ~46µs | 1.0× |
-| GROUP BY + HAVING + ORDER BY | ~37µs | ~40µs | 0.9× |
+| `SELECT * FROM t` (scan) | ~12µs | ~15µs | 0.8× |
+| `... WHERE qty > 50` (filter) | ~20µs | ~20µs | 1.0× |
+| arithmetic + WHERE | ~43µs | ~45µs | 1.0× |
+| multi-column ORDER BY | ~1.32ms | ~0.33ms | **3.9×** |
+| aggregates (COUNT/SUM/AVG) | ~12µs | ~17µs | 0.7× |
+| GROUP BY | ~23µs | ~24µs | 1.0× |
+| GROUP BY + HAVING + ORDER BY | ~24µs | ~21µs | 1.1× |
+| `qty % 7` (modulo) | ~24µs | ~21µs | 1.1× |
+| `COUNT(DISTINCT ...)` | ~29µs | ~38µs | 0.8× |
+| `ORDER BY 1` (ordinal) | ~1.57ms | ~0.30ms | **5.3×** |
+| `DISTINCT expr ORDER BY 1` | ~3.58ms | ~0.30ms | **11.9×** |
 
-(Numbers from the current `-O2` build on this machine; µs per query, 200-row
+(Numbers from the current `-O2` build on this machine; ns per query, 200-row
 table.) The two executors are within ~2× of each other on most queries — the
-VDBE's flat stack ops and precomputed sort keys pay off on multi-column
-ORDER BY (1.8×), while the tree-walker's smaller per-row constant wins on
-simple scans. The real value of the VDBE is structural: prepared
-compile-once/step-many execution, which is how `db_exec` runs every query the
-corpus tests. The harness verifies every result row (the query's actual
-column count, via `v_compare`) matches the tree-walker before timing.
+VDBE's flat stack ops and precomputed sort keys pay off on ORDER BY (3.9×
+multi-column, 5.3× ordinals), while the tree-walker's smaller per-row
+constant wins on simple scans and aggregates. The tree-walker's DISTINCT is
+quadratic (dedup by full scan after a bubble sort), which is why
+`DISTINCT expr ORDER BY` is 11.9× slower there. The real value of the VDBE
+is structural: prepared compile-once/step-many execution, which is how
+`db_exec` runs every query the corpus tests. The harness verifies every
+result row (the query's actual column count, via `v_compare`) matches the
+tree-walker before timing.
 
 ### Design notes
 

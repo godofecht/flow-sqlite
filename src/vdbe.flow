@@ -19,18 +19,24 @@
 
 import sqlite.value {
     Value, v_null, v_int, v_real, v_compare, v_truth,
+    v_like, v_glob, v_cast, v_scalar_apply,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL
 }
 import sqlite.dbtypes {
     Database, Row, ResultBuf, to_number, to_sum_number, num_val, resolve_select,
-    row_alloc, row_ensure_cells, rowarr_grow, rowarr_free, rbuf_put
+    ord_target, db_set_err, row_alloc, row_ensure_cells, rowarr_grow, rowarr_free,
+    rbuf_put
 }
 import sqlite.ast {
     Expr, SelectStmt,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
-    OP_AND, OP_OR,
-    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX
+    EX_CASE, EX_WHEN, EX_CAST,
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
+    OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
+    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
+    FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
+    FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
+    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2
 }
 import sqlite.dynarr { valarr_grow, i32arr_grow, i32arr_alloc, mem_free, SZ_INSTR, SZ_AGGACC }
 import sqlite.parser { Parser }
@@ -66,6 +72,8 @@ export const OP_MEMBER_NEXT: i32 = 117
 export const OP_MEMBER_COLUMN: i32 = 118
 export const OP_ACC_RESET: i32 = 119
 export const OP_NOT: i32 = 120
+export const OP_SCALAR: i32 = 121
+export const OP_CAST: i32 = 122
 
 export struct Instr {
     op: i32,
@@ -92,8 +100,10 @@ export struct Program {
     aggfnc: ptr<i32>,
     aggarg: ptr<i32>,          # arena index of each aggregate's argument
     aggstar: ptr<i32>,         # 1 if the aggregate is COUNT(*)
+    aggdist: ptr<i32>,         # 1 if the aggregate is COUNT(DISTINCT x) etc.
     agg_cap: i32,
-    is_grouped: i32
+    is_grouped: i32,
+    is_distinct: i32           # SELECT DISTINCT: dedup rows at the gather
 }
 
 # per-accumulator state (SUM/AVG track int-vs-real accumulation like SQLite)
@@ -158,6 +168,7 @@ export function program_free(prog: ptr<Program>) {
     mem_free(prog[0].aggfnc as ptr<void>)
     mem_free(prog[0].aggarg as ptr<void>)
     mem_free(prog[0].aggstar as ptr<void>)
+    mem_free(prog[0].aggdist as ptr<void>)
     prog[0].instrs = null
     prog[0].instr_cap = 0
     prog[0].lits = null
@@ -167,6 +178,7 @@ export function program_free(prog: ptr<Program>) {
     prog[0].aggfnc = null
     prog[0].aggarg = null
     prog[0].aggstar = null
+    prog[0].aggdist = null
     prog[0].agg_cap = 0
 }
 
@@ -185,6 +197,14 @@ export function vm_free(vm: ptr<Vm>) {
     mem_free(vm[0].restrict as ptr<void>)
     mem_free(vm[0].acc as ptr<void>)
     mem_free(vm[0].gperm as ptr<void>)
+    let mut di: i32 = 0
+    while di < vm[0].dist_meta_cap {
+        mem_free(vm[0].dists[di] as ptr<void>)
+        di = di + 1
+    }
+    mem_free(vm[0].dists as ptr<void>)
+    mem_free(vm[0].dist_caps as ptr<void>)
+    mem_free(vm[0].dist_cnt as ptr<void>)
     rowarr_free(vm[0].gkeys, vm[0].gkeys_cap)
     rowarr_free(vm[0].rows, vm[0].rows_cap)
     vm[0].gkeys = null
@@ -241,7 +261,13 @@ export struct Vm {
     nrestrict: i32,             # length of the index-restricted scan list
     rpos: i32,                  # position in the restricted scan
     restrict: ptr<i32>,         # row indices the scan visits (index lookup)
-    restrict_cap: i32
+    restrict_cap: i32,
+    # DISTINCT-aggregate seen lists: one heap buffer per agg slot
+    # (distinct values are compared by v_compare, NULLs are never stored)
+    dists: ptr<ptr<Value> >,
+    dist_caps: ptr<i32>,
+    dist_cnt: ptr<i32>,
+    dist_meta_cap: i32
 }
 
 function emit(prog: ptr<Program>, op: i32, p1: i32, p2: i32, p3: i32) -> i32 {
@@ -280,11 +306,13 @@ function aggmeta_grow(prog: ptr<Program>, need: i32) {
     prog[0].aggfnc = realloc(prog[0].aggfnc as ptr<void>, (nc as i64) * 4) as ptr<i32>
     prog[0].aggarg = realloc(prog[0].aggarg as ptr<void>, (nc as i64) * 4) as ptr<i32>
     prog[0].aggstar = realloc(prog[0].aggstar as ptr<void>, (nc as i64) * 4) as ptr<i32>
+    prog[0].aggdist = realloc(prog[0].aggdist as ptr<void>, (nc as i64) * 4) as ptr<i32>
     let mut i: i32 = prog[0].agg_cap
     while i < nc {
         prog[0].aggfnc[i] = 0
         prog[0].aggarg[i] = 0
         prog[0].aggstar[i] = 0
+        prog[0].aggdist[i] = 0
         i = i + 1
     }
     prog[0].agg_cap = nc
@@ -301,11 +329,16 @@ function assign_agg(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: 
     let e: Expr = p[0].arena[eidx]
     prog[0].aggfnc[ns] = e.fnc
     prog[0].aggarg[ns] = e.right
-    # aggstar must be fully initialized: realloc'd slots are not zeroed, and a
-    # stale value would make a plain aggregate step in star mode (no argument)
+    # aggstar / aggdist must be fully initialized: realloc'd slots are not
+    # zeroed, and a stale value would make a plain aggregate step in star
+    # mode (no argument) or distinct mode (seen-list filtering)
     prog[0].aggstar[ns] = 0
+    prog[0].aggdist[ns] = 0
     if p[0].arena[e.right].kind == EX_STAR {
         prog[0].aggstar[ns] = 1
+    }
+    if e.op == 1 {
+        prog[0].aggdist[ns] = 1
     }
     aggmap[eidx] = ns
     prog[0].nagg = ns + 1
@@ -313,11 +346,24 @@ function assign_agg(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: 
 }
 
 # walk one expression tree, registering every aggregate node (for HAVING and
-# grouped ORDER BY, which may contain aggregates at any depth)
+# grouped ORDER BY, which may contain aggregates at any depth). Scalar
+# functions are skipped but their arguments are walked (an aggregate may hide
+# inside them, e.g. coalesce(sum(x), 0)).
 function collect_aggs(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i32) {
     let e: Expr = p[0].arena[eidx]
     if e.kind == EX_FUNC {
-        assign_agg(p, prog, aggmap, eidx)
+        if e.fnc >= 1 and e.fnc <= 5 {
+            assign_agg(p, prog, aggmap, eidx)
+        }
+        if e.right >= 0 {
+            collect_aggs(p, prog, aggmap, e.right)
+        }
+        if e.col >= 0 {
+            collect_aggs(p, prog, aggmap, e.col)
+        }
+        if e.left >= 0 {
+            collect_aggs(p, prog, aggmap, e.left)
+        }
         return
     }
     if e.kind == EX_BINARY {
@@ -325,9 +371,28 @@ function collect_aggs(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx
         collect_aggs(p, prog, aggmap, e.right)
         return
     }
-    if e.kind == EX_UNARY {
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
         collect_aggs(p, prog, aggmap, e.right)
         return
+    }
+    if e.kind == EX_CASE {
+        if e.left >= 0 {
+            collect_aggs(p, prog, aggmap, e.left)
+        }
+        if e.right >= 0 {
+            collect_aggs(p, prog, aggmap, e.right)
+        }
+        if e.col >= 0 {
+            collect_aggs(p, prog, aggmap, e.col)
+        }
+        return
+    }
+    if e.kind == EX_WHEN {
+        if e.left >= 0 {
+            collect_aggs(p, prog, aggmap, e.left)
+        }
+        collect_aggs(p, prog, aggmap, e.right)
+        collect_aggs(p, prog, aggmap, e.col)
     }
 }
 
@@ -362,12 +427,32 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
         return emit(prog, OP_NEG, 0, 0, 0)
     }
     if e.kind == EX_FUNC {
-        # aggregate: finalize from the current group's accumulator bank
-        let slot: i32 = aggmap[eidx]
-        if slot < 0 {
-            return emit(prog, OP_LITERAL, add_lit(prog, v_null()), 0, 0)
+        if e.fnc >= 1 and e.fnc <= 5 {
+            # aggregate: finalize from the current group's accumulator bank
+            let slot: i32 = aggmap[eidx]
+            if slot < 0 {
+                return emit(prog, OP_LITERAL, add_lit(prog, v_null()), 0, 0)
+            }
+            return emit(prog, OP_AGG_FINAL, prog[0].aggfnc[slot], slot, 0)
         }
-        return emit(prog, OP_AGG_FINAL, prog[0].aggfnc[slot], slot, 0)
+        # scalar function: push its arguments, then OP_SCALAR (p2 = arg count)
+        if e.right >= 0 and emit_expr(p, prog, aggmap, e.right, ctx) != 0 {
+            return 1
+        }
+        let mut na: i32 = 1
+        if e.col >= 0 {
+            if emit_expr(p, prog, aggmap, e.col, ctx) != 0 {
+                return 1
+            }
+            na = 2
+        }
+        if e.left >= 0 {
+            if emit_expr(p, prog, aggmap, e.left, ctx) != 0 {
+                return 1
+            }
+            na = 3
+        }
+        return emit(prog, OP_SCALAR, e.fnc, na, 0)
     }
     if e.kind == EX_BINARY {
         if emit_expr(p, prog, aggmap, e.left, ctx) != 0 {
@@ -376,12 +461,99 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
         if emit_expr(p, prog, aggmap, e.right, ctx) != 0 {
             return 1
         }
+        # LIKE carries the ESCAPE character in p2 (0 = none)
+        if e.op == OP_LIKE {
+            return emit(prog, OP_LIKE, e.lit.i as i32, 0, 0)
+        }
         # arithmetic/comparison/logic opcodes reuse the AST OP_* values
         return emit(prog, e.op, 0, 0, 0)
+    }
+    if e.kind == EX_CAST {
+        if emit_expr(p, prog, aggmap, e.right, ctx) != 0 {
+            return 1
+        }
+        return emit(prog, OP_CAST, e.op, 0, 0)
+    }
+    if e.kind == EX_CASE {
+        return emit_case(p, prog, aggmap, eidx, ctx)
     }
     if e.kind == EX_STAR {
         return emit(prog, OP_LITERAL, add_lit(prog, v_null()), 0, 0)
     }
+    return 0
+}
+
+# CASE compiles to a jump chain. For a simple CASE the base expression is
+# re-evaluated per WHEN (pure SQL: no observable difference, and it avoids a
+# DUP opcode). Searched CASE evaluates each condition directly.
+function emit_case(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i32, ctx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    let end_jumps: ptr<i32> = i32arr_alloc(8)
+    let mut ecap: i32 = 8
+    let mut nend: i32 = 0
+    let mut w: i32 = e.right
+    while w >= 0 {
+        let we: Expr = p[0].arena[w]
+        # condition: simple CASE compares the base expr to the WHEN value
+        if e.left >= 0 {
+            if emit_expr(p, prog, aggmap, e.left, ctx) != 0 {
+                mem_free(end_jumps as ptr<void>)
+                return 1
+            }
+        }
+        if emit_expr(p, prog, aggmap, we.right, ctx) != 0 {
+            mem_free(end_jumps as ptr<void>)
+            return 1
+        }
+        if e.left >= 0 and emit(prog, OP_EQ, 0, 0, 0) != 0 {
+            mem_free(end_jumps as ptr<void>)
+            return 1
+        }
+        # if the condition holds, skip to the result; else to the next WHEN
+        let cond_true: i32 = prog[0].n_instr
+        if emit(prog, OP_IF, 0, 0, 0) != 0 {
+            mem_free(end_jumps as ptr<void>)
+            return 1
+        }
+        let cond_false: i32 = prog[0].n_instr
+        if emit(prog, OP_JUMP, 0, 0, 0) != 0 {
+            mem_free(end_jumps as ptr<void>)
+            return 1
+        }
+        # result branch
+        prog[0].instrs[cond_true].p1 = prog[0].n_instr
+        if emit_expr(p, prog, aggmap, we.col, ctx) != 0 {
+            mem_free(end_jumps as ptr<void>)
+            return 1
+        }
+        i32arr_grow(&end_jumps, &ecap, nend + 1)
+        end_jumps[nend] = prog[0].n_instr
+        nend = nend + 1
+        if emit(prog, OP_JUMP, 0, 0, 0) != 0 {
+            mem_free(end_jumps as ptr<void>)
+            return 1
+        }
+        prog[0].instrs[cond_false].p1 = prog[0].n_instr
+        w = we.left
+    }
+    # no WHEN matched: ELSE or NULL
+    if e.col >= 0 {
+        if emit_expr(p, prog, aggmap, e.col, ctx) != 0 {
+            mem_free(end_jumps as ptr<void>)
+            return 1
+        }
+    } else {
+        if emit(prog, OP_LITERAL, add_lit(prog, v_null()), 0, 0) != 0 {
+            mem_free(end_jumps as ptr<void>)
+            return 1
+        }
+    }
+    let mut j: i32 = 0
+    while j < nend {
+        prog[0].instrs[end_jumps[j]].p1 = prog[0].n_instr
+        j = j + 1
+    }
+    mem_free(end_jumps as ptr<void>)
     return 0
 }
 
@@ -450,6 +622,43 @@ function emit_member_steps(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>,
     return emit(prog, OP_MEMBER_NEXT, mloop + 1, 0, 0)
 }
 
+# if the ORDER BY term is a bare integer literal, resolve it to its result
+# column target via ord_target (sqlite3 resolveOrderByTerm). Returns 1 if the
+# term IS an ordinal (target in out_kind/out_idx), 0 for a normal expression,
+# and -1 if the ordinal is out of range.
+function order_ordinal(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, ti: i32, eidx: i32, out_kind: ptr<i32>, out_idx: ptr<i32>) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER {
+        let mut tis: array<i32, 1> = []
+        let mut bases: array<i32, 1> = []
+        tis[0] = ti
+        bases[0] = 0
+        if ord_target(db, sel, tis, 1, bases, e.lit.i, out_kind, out_idx) != 0 {
+            return 0 - 1
+        }
+        return 1
+    }
+    return 0
+}
+
+# emit an ORDER BY sort key, resolving bare-integer ordinals to the result
+# column they name (a projection expression, or a star-expanded column)
+function emit_order_term(p: ptr<Parser>, db: ptr<Database>, prog: ptr<Program>, aggmap: ptr<i32>, sel: SelectStmt, ti: i32, eidx: i32, ctx: i32) -> i32 {
+    let mut ok: i32 = 0
+    let mut oi: i32 = 0
+    if order_ordinal(p, db, sel, ti, eidx, &ok, &oi) == 1 {
+        if ok == 0 {
+            return emit_expr(p, prog, aggmap, oi, ctx)
+        }
+        # star-expanded physical column of the single FROM table
+        if ctx == 0 {
+            return emit(prog, OP_COLUMN, oi, 0, 0)
+        }
+        return emit(prog, OP_GROUP_COLUMN, oi, 0, 0)
+    }
+    return emit_expr(p, prog, aggmap, eidx, ctx)
+}
+
 # compile a SELECT statement into a program. Columns must already be resolved
 # (call resolve_select first). Returns 0 on success.
 export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, ti: i32, prog: ptr<Program>) -> i32 {
@@ -482,6 +691,19 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
         cc = cc + 1
     }
     prog[0].ncols = oc
+    # ORDER BY ordinal terms: a bare integer literal N refers to the Nth
+    # result column (sqlite3 resolveOrderByTerm), so validate the range here
+    # (sqlite3: "1st ORDER BY term out of range") before compiling anything
+    t = 0
+    while t < sel.order_count {
+        let mut ok2: i32 = 0
+        let mut oi2: i32 = 0
+        if order_ordinal(p, db, sel, ti, sel.order_exprs[t], &ok2, &oi2) < 0 {
+            db_set_err(db, "ORDER BY term out of range")
+            return 1
+        }
+        t = t + 1
+    }
     # register aggregates from projection roots, HAVING, and ORDER BY
     # (aggmap is indexed by arena index, so it covers every expression)
     let mut aggmap: ptr<i32> = i32arr_alloc(p[0].nexpr + 1)
@@ -504,7 +726,15 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
     }
     t = 0
     while t < sel.order_count {
-        collect_aggs(p, prog, aggmap, sel.order_exprs[t])
+        # an ordinal resolves to the result column's expression, so aggregates
+        # inside that expression must be registered too
+        let mut ok3: i32 = 0
+        let mut oi3: i32 = 0
+        if order_ordinal(p, db, sel, ti, sel.order_exprs[t], &ok3, &oi3) == 1 and ok3 == 0 {
+            collect_aggs(p, prog, aggmap, oi3)
+        } else {
+            collect_aggs(p, prog, aggmap, sel.order_exprs[t])
+        }
         t = t + 1
     }
 
@@ -565,7 +795,7 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
         if sel.has_order == 1 {
             let mut ot: i32 = 0
             while ot < sel.order_count {
-                if emit_expr(p, prog, aggmap, sel.order_exprs[ot], 0) != 0 {
+                if emit_order_term(p, db, prog, aggmap, sel, ti, sel.order_exprs[ot], 0) != 0 {
                     return 1
                 }
                 ot = ot + 1
@@ -618,7 +848,7 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
             if sel.has_order == 1 {
                 let mut ot2: i32 = 0
                 while ot2 < sel.order_count {
-                    if emit_expr(p, prog, aggmap, sel.order_exprs[ot2], 1) != 0 {
+                    if emit_order_term(p, db, prog, aggmap, sel, ti, sel.order_exprs[ot2], 1) != 0 {
                         return 1
                     }
                     ot2 = ot2 + 1
@@ -760,6 +990,15 @@ function vm_binary(op: i32, l: Value, r: Value) -> Value {
             }
             return v_int(ln.i / rn.i)
         }
+        if op == OP_MOD {
+            if rn.i == 0 {
+                return v_null()
+            }
+            if rn.i == 0 - 1 {
+                return v_int(0)   # SMALLEST_INT64 % -1 would overflow
+            }
+            return v_int(ln.i % rn.i)
+        }
     }
     let lf: f64 = num_val(ln)
     let rf: f64 = num_val(rn)
@@ -777,6 +1016,25 @@ function vm_binary(op: i32, l: Value, r: Value) -> Value {
             return v_null()
         }
         return v_real(lf / rf)
+    }
+    if op == OP_MOD {
+        # sqlite's fp path: truncate both operands to integers, mod, REAL out
+        # (7.5 % 2 = 1.0, 123.456 % 100 = 23.0 — NOT fmod)
+        let mut ib: i64 = ln.i
+        if ln.t == TYPE_REAL {
+            ib = ln.r as i64
+        }
+        let mut ia: i64 = rn.i
+        if rn.t == TYPE_REAL {
+            ia = rn.r as i64
+        }
+        if ia == 0 {
+            return v_null()
+        }
+        if ia == 0 - 1 {
+            ia = 1
+        }
+        return v_real((ib % ia) as f64)
     }
     return v_null()
 }
@@ -1056,12 +1314,55 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
         }
         let ins: Instr = prog[0].instrs[vm[0].pc]
         let op: i32 = ins.op
-        # arithmetic/comparison/logic share the AST opcode values (1..12);
-        # checked first since expression-heavy queries issue them most
-        if op >= OP_ADD and op <= OP_OR {
+        # arithmetic/comparison/logic share the AST opcode values (1..12),
+        # plus OP_MOD (17, after the LIKE/GLOB/IS block); checked first since
+        # expression-heavy queries issue them most
+        if (op >= OP_ADD and op <= OP_OR) or op == OP_MOD {
             let r: Value = stk_pop(vm)
             let l: Value = stk_pop(vm)
             stk_push(vm, vm_binary(op, l, r))
+            vm[0].pc = vm[0].pc + 1
+            continue
+        }
+        # LIKE / GLOB / IS / IS NOT are binary opcodes 13-16, handled here
+        # (not by vm_binary, which stops at OP_OR)
+        if op == OP_LIKE or op == OP_GLOB or op == OP_IS or op == OP_ISNOT {
+            let r: Value = stk_pop(vm)
+            let l: Value = stk_pop(vm)
+            if op == OP_LIKE {
+                stk_push(vm, v_like(l, r, ins.p2))
+            } elif op == OP_GLOB {
+                stk_push(vm, v_glob(l, r))
+            } elif op == OP_IS or op == OP_ISNOT {
+                # IS / IS NOT treat NULL as a value: NULL IS NULL = 1
+                if l.t == TYPE_NULL and r.t == TYPE_NULL {
+                    if op == OP_IS {
+                        stk_push(vm, v_int(1))
+                    } else {
+                        stk_push(vm, v_int(0))
+                    }
+                } elif l.t == TYPE_NULL or r.t == TYPE_NULL {
+                    if op == OP_IS {
+                        stk_push(vm, v_int(0))
+                    } else {
+                        stk_push(vm, v_int(1))
+                    }
+                } else {
+                    let iseq: i32 = 0
+                    if v_compare(l, r) == 0 {
+                        iseq = 1
+                    }
+                    if op == OP_IS {
+                        stk_push(vm, v_int(iseq as i64))
+                    } else {
+                        if iseq == 1 {
+                            stk_push(vm, v_int(0))
+                        } else {
+                            stk_push(vm, v_int(1))
+                        }
+                    }
+                }
+            }
             vm[0].pc = vm[0].pc + 1
             continue
         }
@@ -1134,7 +1435,48 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             if ins.p3 == 0 {
                 arg = stk_pop(vm)
             }
-            acc_step(ins.p1, &vm[0].acc[ins.p2], arg, ins.p3)
+            let slot: i32 = ins.p2
+            if prog[0].aggdist[slot] == 1 and ins.p3 == 0 and arg.t != TYPE_NULL {
+                # DISTINCT aggregate: skip values already seen for this slot
+                # (NULLs never count — they never reach acc_step)
+                if slot >= vm[0].dist_meta_cap {
+                    let mut nc: i32 = vm[0].dist_meta_cap * 2
+                    if nc < 8 {
+                        nc = 8
+                    }
+                    while nc <= slot {
+                        nc = nc * 2
+                    }
+                    vm[0].dists = realloc(vm[0].dists as ptr<void>, (nc as i64) * 8) as ptr<ptr<Value> >
+                    vm[0].dist_caps = realloc(vm[0].dist_caps as ptr<void>, (nc as i64) * 4) as ptr<i32>
+                    vm[0].dist_cnt = realloc(vm[0].dist_cnt as ptr<void>, (nc as i64) * 4) as ptr<i32>
+                    let mut zi: i32 = vm[0].dist_meta_cap
+                    while zi < nc {
+                        vm[0].dists[zi] = null
+                        vm[0].dist_caps[zi] = 0
+                        vm[0].dist_cnt[zi] = 0
+                        zi = zi + 1
+                    }
+                    vm[0].dist_meta_cap = nc
+                }
+                let mut dup: i32 = 0
+                let mut sj: i32 = 0
+                while sj < vm[0].dist_cnt[slot] {
+                    if v_compare(arg, vm[0].dists[slot][sj]) == 0 {
+                        dup = 1
+                        break
+                    }
+                    sj = sj + 1
+                }
+                if dup == 0 {
+                    valarr_grow(&vm[0].dists[slot], &vm[0].dist_caps[slot], vm[0].dist_cnt[slot] + 1)
+                    vm[0].dists[slot][vm[0].dist_cnt[slot]] = arg
+                    vm[0].dist_cnt[slot] = vm[0].dist_cnt[slot] + 1
+                    acc_step(ins.p1, &vm[0].acc[slot], arg, ins.p3)
+                }
+            } else {
+                acc_step(ins.p1, &vm[0].acc[slot], arg, ins.p3)
+            }
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_AGG_FINAL {
             let v: Value = acc_final(ins.p1, &vm[0].acc[ins.p2])
@@ -1157,6 +1499,9 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             let mut as2: i32 = 0
             while as2 < prog[0].nagg {
                 acc_reset(&vm[0].acc[as2])
+                if as2 < vm[0].dist_meta_cap {
+                    vm[0].dist_cnt[as2] = 0
+                }
                 as2 = as2 + 1
             }
             if vm[0].mcnt == 0 {
@@ -1187,6 +1532,9 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             let mut as3: i32 = 0
             while as3 < prog[0].nagg {
                 acc_reset(&vm[0].acc[as3])
+                if as3 < vm[0].dist_meta_cap {
+                    vm[0].dist_cnt[as3] = 0
+                }
                 as3 = as3 + 1
             }
             vm[0].cur_group = 0
@@ -1270,26 +1618,99 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                 }
             }
             vm[0].pc = vm[0].pc + 1
+        } elif op == OP_CAST {
+            let v: Value = stk_pop(vm)
+            stk_push(vm, v_cast(v, ins.p1))
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_SCALAR {
+            # arguments were pushed in order arg1, arg2, arg3; p2 = arg count
+            let mut c: Value = v_null()
+            let mut b: Value = v_null()
+            let mut a: Value = v_null()
+            if ins.p2 >= 3 {
+                c = stk_pop(vm)
+            }
+            if ins.p2 >= 2 {
+                b = stk_pop(vm)
+            }
+            a = stk_pop(vm)
+            stk_push(vm, v_scalar_apply(ins.p1, a, b, c, ins.p2))
+            vm[0].pc = vm[0].pc + 1
         } elif op == OP_HALT {
             break
         } else {
             vm[0].pc = vm[0].pc + 1
         }
     }
-    # post-processing: LIMIT, then ORDER BY sorts the permutation and the
-    # ordered prefix is deep-copied into the caller's result buffer. Every
-    # result row is copied via rbuf_put, so the caller owns its cells and the
-    # VM can free its internal buffers afterwards.
+    # post-processing: ORDER BY sorts the permutation first, then DISTINCT
+    # dedups the ordered output (sqlite dedups after the sort), then LIMIT
+    # truncates. Every result row is copied via rbuf_put, so the caller owns
+    # its cells and the VM can free its internal buffers afterwards.
+    if prog[0].has_order == 1 and prog[0].nkeys > 0 {
+        vm_sort(vm, prog[0].order_descs, prog[0].nkeys)
+    }
+    if prog[0].is_distinct == 1 {
+        let mut kept: ptr<i32> = null
+        let mut kept_cap: i32 = 0
+        let mut nkept: i32 = 0
+        let mut prev: i32 = 0 - 1
+        let mut k: i32 = 0
+        while k < vm[0].nout {
+            let mut cand: i32 = k
+            if prog[0].has_order == 1 and prog[0].nkeys > 0 {
+                cand = vm[0].sortord[k]
+            }
+            if prog[0].has_order == 1 and prog[0].nkeys > 0 {
+                # sorted: equal rows are adjacent, so the previous kept row is
+                # the only possible duplicate
+                if prev >= 0 and rows_equal(vm[0].rows[prev], vm[0].rows[cand], prog[0].ncols) == 1 {
+                    k = k + 1
+                    continue
+                }
+            } else {
+                # unsorted: a duplicate may be anywhere, so scan every kept row
+                let mut dup: i32 = 0
+                let mut j: i32 = 0
+                while j < nkept {
+                    if rows_equal(vm[0].rows[kept[j]], vm[0].rows[cand], prog[0].ncols) == 1 {
+                        dup = 1
+                        break
+                    }
+                    j = j + 1
+                }
+                if dup == 1 {
+                    k = k + 1
+                    continue
+                }
+            }
+            i32arr_grow(&kept, &kept_cap, nkept + 1)
+            kept[nkept] = cand
+            nkept = nkept + 1
+            prev = cand
+            k = k + 1
+        }
+        let mut outn2: i32 = nkept
+        if prog[0].has_limit == 1 and prog[0].limit < outn2 as i64 {
+            outn2 = prog[0].limit as i32
+        }
+        let mut o: i32 = 0
+        while o < outn2 {
+            rbuf_put(res, o, vm[0].rows[kept[o]], prog[0].ncols)
+            o = o + 1
+        }
+        mem_free(kept as ptr<void>)
+        nres[0] = outn2
+        return 0
+    }
     let mut outn: i32 = vm[0].nout
     if prog[0].has_limit == 1 and prog[0].limit < outn as i64 {
         outn = prog[0].limit as i32
     }
     if prog[0].has_order == 1 and prog[0].nkeys > 0 {
-        vm_sort(vm, prog[0].order_descs, prog[0].nkeys)
-        let mut o: i32 = 0
-        while o < outn {
-            rbuf_put(res, o, vm[0].rows[vm[0].sortord[o]], prog[0].ncols)
-            o = o + 1
+        let mut o3: i32 = 0
+        while o3 < outn {
+            rbuf_put(res, o3, vm[0].rows[vm[0].sortord[o3]], prog[0].ncols)
+            o3 = o3 + 1
         }
     } else {
         let mut o2: i32 = 0
@@ -1300,6 +1721,18 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
     }
     nres[0] = outn
     return 0
+}
+
+# are two rows identical across their first ncols cells? (SELECT DISTINCT)
+function rows_equal(a: Row, b: Row, ncols: i32) -> i32 {
+    let mut i: i32 = 0
+    while i < ncols {
+        if v_compare(a.cells[i], b.cells[i]) != 0 {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
 }
 
 # entry point: resolve columns, compile, execute (mirrors exec_select_tree's
@@ -1315,13 +1748,13 @@ export function exec_select_vdbe_r(db: ptr<Database>, p: ptr<Parser>, sel: Selec
         instrs: null, instr_cap: 0, n_instr: 0, lits: null, lits_cap: 0, n_lits: 0,
         ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_cap: 0,
         has_limit: 0, limit: 0, nagg: 0, aggfnc: null, aggarg: null, aggstar: null,
-        agg_cap: 0, is_grouped: 0
+        aggdist: null, agg_cap: 0, is_grouped: 0, is_distinct: sel.is_distinct
     }
     if compile_select(p, db, sel, ti, &prog) != 0 {
         program_free(&prog)
         return 1
     }
-    let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0 }
+    let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0, dists: null, dist_caps: null, dist_cnt: null, dist_meta_cap: 0 }
     let rc: i32 = vdbe_run_r(db, ti, &prog, &vm, res, nres, restr, nrestr)
     program_free(&prog)
     vm_free(&vm)

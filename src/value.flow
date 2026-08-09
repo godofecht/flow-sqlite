@@ -6,6 +6,7 @@ extern {
     function snprintf(buf: ptr<u8>, size: i64, fmt: string, val: f64) -> i32
     function memcmp(a: ptr<u8>, b: ptr<u8>, n: i64) -> i32
     function strcmp(a: string, b: string) -> i32
+    function strtod(nptr: ptr<u8>, endptr: ptr<ptr<u8> >) -> f64
 }
 
 # ---- Storage classes (SQLite ordering: NULL < INTEGER/REAL < TEXT < BLOB) ----
@@ -196,55 +197,23 @@ export function parse_i64_span(src: ptr<u8>, start: i32, len: i32) -> i64 {
 }
 
 export function parse_f64_span(src: ptr<u8>, start: i32, len: i32) -> f64 {
-    let mut i: i32 = start
-    let mut sign: f64 = 1.0
-    if src[start] == 45 {
-        sign = -1.0
+    # delegate to C strtod for correctly-rounded conversion: the old manual
+    # digit accumulation produced values like 2.6750000000000003 where strtod
+    # gives 2.6749999999999998, which flipped round(2.675, 2) to 2.68
+    # (sqlite parses literals with its own correctly-rounded AtoF). Tokens
+    # are capped at 64 chars (copy_raw), so a 96-byte buffer always fits.
+    let mut buf: array<u8, 96> = []
+    let mut n: i32 = len
+    if n > 95 {
+        n = 95
+    }
+    let mut i: i32 = 0
+    while i < n {
+        buf[i] = src[start + i]
         i = i + 1
     }
-    let mut int_part: f64 = 0.0
-    let mut frac_part: f64 = 0.0
-    let mut scale: f64 = 0.1
-    let mut seen_dot: i32 = 0
-    let mut in_exp: i32 = 0
-    let mut exp_neg: i32 = 0
-    let mut exp_val: f64 = 0.0
-    while i < start + len {
-        let c: i32 = src[i] as i32
-        if c >= 48 and c <= 57 {
-            let d: f64 = (c - 48) as f64
-            if in_exp == 1 {
-                exp_val = exp_val * 10.0 + d
-            } elif seen_dot == 1 {
-                frac_part = frac_part + d * scale
-                scale = scale * 0.1
-            } else {
-                int_part = int_part * 10.0 + d
-            }
-        } elif c == 46 {
-            seen_dot = 1
-        } elif c == 101 or c == 69 {
-            in_exp = 1
-        } elif c == 45 {
-            exp_neg = 1
-        }
-        i = i + 1
-    }
-    let mut base: f64 = (int_part + frac_part) * sign
-    if in_exp == 1 {
-        let expi: i32 = exp_val as i32
-        let mut pow: f64 = 1.0
-        let mut e: i32 = 0
-        while e < expi {
-            pow = pow * 10.0
-            e = e + 1
-        }
-        if exp_neg == 1 {
-            pow = 1.0 / pow
-        }
-        base = base * pow
-    }
-    return base
+    buf[n] = 0
+    return strtod(buf, null)
 }
 
 # ============================================================================
@@ -664,4 +633,931 @@ export function v_print(v: Value) {
     v_format(v, buf, 96)
     let s: string = buf
     printf("%s", s)
+}
+
+# ============================================================================
+# LIKE / GLOB pattern matching (ported semantics from sqlite3's patternCompare)
+# ============================================================================
+
+# fold an ASCII byte to lowercase (SQLite LIKE is case-insensitive for ASCII)
+function fold_ascii(c: i32) -> i32 {
+    if c >= 65 and c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+# Is character class [..] matching? Returns 1 if the class matches the
+# character c. pos is the index of the byte after '['; advances past the
+# class (to the byte after ']') via end_pos.
+function class_match(p: ptr<u8>, plen: i32, pos: i32, c: i32, end_pos: ptr<i32>) -> i32 {
+    let mut i: i32 = pos
+    let mut neg: i32 = 0
+    if i < plen and (p[i] as i32) == 94 {   # ^
+        neg = 1
+        i = i + 1
+    }
+    let mut matched: i32 = 0
+    let mut first: i32 = 1
+    while i < plen {
+        let cc: i32 = p[i] as i32
+        if cc == 93 and first == 0 {   # ] closes the class
+            break
+        }
+        first = 0
+        if i + 2 < plen and (p[i + 1] as i32) == 45 and (p[i + 2] as i32) != 93 {
+            # a-b range
+            if c >= cc and c <= (p[i + 2] as i32) {
+                matched = 1
+            }
+            i = i + 3
+        } else {
+            if c == cc {
+                matched = 1
+            }
+            i = i + 1
+        }
+    }
+    end_pos[0] = i + 1   # past the ]
+    if neg == 1 {
+        if matched == 1 {
+            return 0
+        }
+        return 1
+    }
+    return matched
+}
+
+# One wildcard character match step. matchAll is '%' (LIKE) or '*' (GLOB);
+# matchOne is '_' (LIKE) or '?' (GLOB); no_case folds ASCII for LIKE.
+# Returns 1 on match, 0 on no-match, 2 on no-match-with-wildcards (keeps the
+# two cases separate so '*' can re-try with more consumed input).
+function match_char(pc: i32, sc: i32, no_case: i32) -> i32 {
+    if no_case == 1 {
+        return fold_ascii(pc) == fold_ascii(sc)
+    }
+    return pc == sc
+}
+
+# Recursive pattern matcher (SQLite patternCompare semantics). Returns 1 if
+# the whole string matches. is_glob selects GLOB (* ? [..] classes, case-
+# sensitive) vs LIKE (% _ with an optional ESCAPE char, case-insensitive).
+# Each '%'/'*' tries every possible string split via recursion, so patterns
+# with several stars backtrack correctly (the iterative single-star version
+# fails on e.g. '*ab*ab' against 'abxabab').
+export function pattern_match(p: ptr<u8>, plen: i32, s: ptr<u8>, slen: i32, is_glob: i32, esc: i32) -> i32 {
+    let mut match_all: i32 = 37   # %
+    let mut match_one: i32 = 95   # _
+    if is_glob == 1 {
+        match_all = 42   # *
+        match_one = 63   # ?
+    }
+    let no_case: i32 = 1 - is_glob
+    return pm_rec(p, plen, s, slen, is_glob, esc, match_all, match_one, no_case, 0, 0)
+}
+
+function pm_rec(p: ptr<u8>, plen: i32, s: ptr<u8>, slen: i32, is_glob: i32, esc: i32, match_all: i32, match_one: i32, no_case: i32, pi: i32, si: i32) -> i32 {
+    while pi < plen {
+        let pc: i32 = p[pi] as i32
+        if pc == 91 and is_glob == 1 {   # [..] class (GLOB)
+            if si >= slen {
+                return 0
+            }
+            let mut endp: i32 = 0
+            if class_match(p, plen, pi + 1, s[si] as i32, &endp) == 1 {
+                pi = endp
+                si = si + 1
+                continue
+            }
+            return 0
+        }
+        if pc == match_all {
+            # skip consecutive wildcards, consuming one char per '_'/'?'
+            pi = pi + 1
+            while pi < plen {
+                let c2: i32 = p[pi] as i32
+                if c2 == match_all {
+                    pi = pi + 1
+                } elif c2 == match_one {
+                    if si >= slen {
+                        return 0
+                    }
+                    si = si + 1
+                    pi = pi + 1
+                } else {
+                    break
+                }
+            }
+            if pi >= plen {
+                return 1   # trailing wildcard matches the rest
+            }
+            # try every split of the remaining string against the rest
+            let mut k: i32 = si
+            while k <= slen {
+                if pm_rec(p, plen, s, slen, is_glob, esc, match_all, match_one, no_case, pi, k) == 1 {
+                    return 1
+                }
+                k = k + 1
+            }
+            return 0
+        }
+        if pc == match_one {
+            if si >= slen {
+                return 0
+            }
+            si = si + 1
+            pi = pi + 1
+            continue
+        }
+        if is_glob == 0 and esc != 0 and pc == esc {
+            # escaped char: the next pattern char matches literally
+            pi = pi + 1
+            if pi >= plen {
+                return 0
+            }
+            if si < slen and (p[pi] as i32) == (s[si] as i32) {
+                si = si + 1
+                pi = pi + 1
+                continue
+            }
+            return 0
+        }
+        if si < slen and match_char(pc, s[si] as i32, no_case) == 1 {
+            si = si + 1
+            pi = pi + 1
+            continue
+        }
+        return 0
+    }
+    if si < slen {
+        return 0
+    }
+    return 1
+}
+
+# text representation of a value for LIKE/GLOB (numbers format like the CLI)
+function v_text_repr(v: Value, dst: ptr<u8>) -> i32 {
+    return v_format(v, dst, 63)
+}
+
+# LIKE: returns NULL if either operand is NULL, else 0/1. Escape: the ESCAPE
+# clause character (0 = none). Case-insensitive for ASCII.
+export function v_like(a: Value, b: Value, esc: i32) -> Value {
+    if a.t == TYPE_NULL or b.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut ab: array<u8, 64> = []
+    let mut bb: array<u8, 64> = []
+    let al: i32 = v_text_repr(a, ab)
+    let bl: i32 = v_text_repr(b, bb)
+    let m: i32 = pattern_match(bb, bl, ab, al, 0, esc)
+    return v_int(m as i64)
+}
+
+# GLOB: case-sensitive, * ? and [..] classes. NULL → NULL.
+export function v_glob(a: Value, b: Value) -> Value {
+    if a.t == TYPE_NULL or b.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut ab: array<u8, 64> = []
+    let mut bb: array<u8, 64> = []
+    let al: i32 = v_text_repr(a, ab)
+    let bl: i32 = v_text_repr(b, bb)
+    let m: i32 = pattern_match(bb, bl, ab, al, 1, 0)
+    return v_int(m as i64)
+}
+
+# ============================================================================
+# CAST(X AS type) — SQLite cast semantics (distinct from column affinity)
+# ============================================================================
+
+# parse a leading integer (SQLite CAST AS INTEGER): skip ws, optional sign,
+# digits; stop at the first non-digit; 0 if no digits
+function atoi_prefix(src: ptr<u8>, len: i32) -> i64 {
+    let mut i: i32 = 0
+    while i < len {
+        let c: i32 = src[i] as i32
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    let mut neg: i64 = 0
+    if i < len and ((src[i] as i32) == 43 or (src[i] as i32) == 45) {
+        if (src[i] as i32) == 45 {
+            neg = 1
+        }
+        i = i + 1
+    }
+    let mut v: i64 = 0
+    let mut any: i32 = 0
+    while i < len {
+        let c: i32 = src[i] as i32
+        if c >= 48 and c <= 57 {
+            v = v * 10 + (c - 48) as i64
+            any = 1
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if any == 0 {
+        return 0
+    }
+    if neg == 1 {
+        return 0 - v
+    }
+    return v
+}
+
+# parse a leading float (SQLite CAST AS REAL): standard C strtod prefix rules
+function atof_prefix(src: ptr<u8>, len: i32) -> f64 {
+    let mut i: i32 = 0
+    while i < len {
+        let c: i32 = src[i] as i32
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    let mut end: i32 = i
+    if end < len and ((src[end] as i32) == 43 or (src[end] as i32) == 45) {
+        end = end + 1
+    }
+    let mut any: i32 = 0
+    while end < len {
+        let c: i32 = src[end] as i32
+        if c >= 48 and c <= 57 {
+            end = end + 1
+            any = 1
+        } else {
+            break
+        }
+    }
+    if end < len and (src[end] as i32) == 46 {
+        end = end + 1
+        while end < len {
+            let c: i32 = src[end] as i32
+            if c >= 48 and c <= 57 {
+                end = end + 1
+                any = 1
+            } else {
+                break
+            }
+        }
+    }
+    if any == 0 {
+        return 0.0
+    }
+    if end < len and ((src[end] as i32) == 101 or (src[end] as i32) == 69) {
+        # exponent — parse it with the full-span parser on a temp copy
+        let mut j: i32 = end
+        let mut ok: i32 = 1
+        if j + 1 < len and ((src[j + 1] as i32) == 43 or (src[j + 1] as i32) == 45) {
+            j = j + 1
+        }
+        if j + 1 < len and (src[j + 1] as i32) >= 48 and (src[j + 1] as i32) <= 57 {
+            end = j + 2
+            while end < len and (src[end] as i32) >= 48 and (src[end] as i32) <= 57 {
+                end = end + 1
+            }
+        } else {
+            ok = 0
+        }
+        if ok == 1 {
+            let mut tmp: array<u8, 64> = []
+            let mut k: i32 = 0
+            let mut w: i32 = i
+            while w < end and k < 63 {
+                tmp[k] = src[w]
+                k = k + 1
+                w = w + 1
+            }
+            tmp[k] = 0
+            return parse_f64_span(tmp, 0, k)
+        }
+    }
+    let mut tmp2: array<u8, 64> = []
+    let mut k2: i32 = 0
+    let mut w2: i32 = i
+    while w2 < end and k2 < 63 {
+        tmp2[k2] = src[w2]
+        k2 = k2 + 1
+        w2 = w2 + 1
+    }
+    tmp2[k2] = 0
+    return parse_f64_span(tmp2, 0, k2)
+}
+
+# CAST(X AS type). Casting semantics differ from affinity: AS INTEGER
+# truncates real 12.7 → 12 and text '12.7' → 12; AS REAL parses text or 0;
+# AS TEXT renders numbers as the CLI does; AS NUMERIC parses text losslessly.
+export function v_cast(v: Value, aff: i32) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    if aff == AFF_INTEGER {
+        if v.t == TYPE_INTEGER {
+            return v
+        }
+        if v.t == TYPE_REAL {
+            return v_int(v.r as i64)
+        }
+        return v_int(atoi_prefix(v.txt, v.tlen))
+    }
+    if aff == AFF_REAL {
+        if v.t == TYPE_REAL {
+            return v
+        }
+        if v.t == TYPE_INTEGER {
+            return v_real(v.i as f64)
+        }
+        return v_real(atof_prefix(v.txt, v.tlen))
+    }
+    if aff == AFF_TEXT {
+        if v.t == TYPE_TEXT {
+            return v
+        }
+        let mut buf: array<u8, 64> = []
+        let n: i32 = v_format(v, buf, 63)
+        return v_text(buf, 0, n)
+    }
+    # NUMERIC (and BLOB, a no-op on our text model)
+    if v.t == TYPE_TEXT {
+        # parse as number; integer if the text was an exact integer
+        if span_is_int(v.txt, 0, v.tlen) == 1 {
+            return v_int(parse_i64_span(v.txt, 0, v.tlen))
+        }
+        if span_is_num_text(v.txt, 0, v.tlen) == 1 {
+            return real_to_int_lossless(parse_f64_span(v.txt, 0, v.tlen))
+        }
+        # sqlite CAST: non-numeric text under NUMERIC affinity becomes 0
+        return v_int(0)
+    }
+    return v
+}
+
+# ============================================================================
+# Scalar functions (SQLite semantics, ASCII-only case folding like the
+# default build). All return NULL for NULL input except where noted.
+# ============================================================================
+
+export function v_scalar_len(v: Value) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    if v.t == TYPE_TEXT {
+        return v_int(v.tlen as i64)
+    }
+    let mut buf: array<u8, 64> = []
+    let n: i32 = v_format(v, buf, 63)
+    return v_int(n as i64)
+}
+
+function v_scalar_fold(v: Value, to_upper: i32) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut buf: array<u8, 64> = []
+    let mut n: i32 = 0
+    if v.t == TYPE_TEXT {
+        n = v.tlen
+        let mut i: i32 = 0
+        while i < n and i < 63 {
+            buf[i] = v.txt[i]
+            i = i + 1
+        }
+    } else {
+        n = v_format(v, buf, 63)
+    }
+    let mut i2: i32 = 0
+    while i2 < n {
+        let c: i32 = buf[i2] as i32
+        if to_upper == 1 {
+            if c >= 97 and c <= 122 {
+                buf[i2] = (c - 32) as u8
+            }
+        } else {
+            if c >= 65 and c <= 90 {
+                buf[i2] = (c + 32) as u8
+            }
+        }
+        i2 = i2 + 1
+    }
+    return v_text(buf, 0, n)
+}
+
+export function v_scalar_abs(v: Value) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    if v.t == TYPE_INTEGER {
+        if v.i < 0 {
+            return v_int(0 - v.i)
+        }
+        return v
+    }
+    if v.t == TYPE_REAL {
+        if v.r < 0.0 {
+            return v_real(0.0 - v.r)
+        }
+        return v
+    }
+    # text: coerced via double like sqlite's absFunc, so the result is always
+    # REAL (abs('7') = 7.0, abs('abc') = 0.0)
+    let n: Value = v_to_num(v)
+    let mut f: f64 = 0.0
+    if n.t == TYPE_REAL {
+        f = n.r
+    } elif n.t == TYPE_INTEGER {
+        f = n.i as f64
+    }
+    if f < 0.0 {
+        return v_real(0.0 - f)
+    }
+    return v_real(f)
+}
+
+# round to n digits (SQLite roundFunc): n==0 uses the int64 trick, n>0 uses
+# printf %.*f semantics (round-half-away reproduced via the scaled floor)
+export function v_scalar_round(v: Value, n: i32) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut r: f64 = 0.0
+    if v.t == TYPE_INTEGER {
+        r = v.i as f64
+    } elif v.t == TYPE_REAL {
+        r = v.r
+    } else {
+        r = atof_prefix(v.txt, v.tlen)
+    }
+    if n < 0 {
+        n = 0
+    }
+    if n > 30 {
+        n = 30
+    }
+    if r < -4503599627370496.0 or r > 4503599627370496.0 {
+        # no fractional part — nothing to round (sqlite3 roundFunc)
+        return v_real(r)
+    }
+    if n == 0 {
+        # round half away from zero — libc printf does round-half-even, so
+        # sqlite special-cases n==0: r + (r<0 ? -0.5 : 0.5) truncated to i64
+        let mut rr: f64 = r
+        if r < 0.0 {
+            rr = r - 0.5
+        } else {
+            rr = r + 0.5
+        }
+        return v_real((rr as i64) as f64)
+    }
+    # round via the C library's printf, exactly like sqlite's roundFunc
+    # ("%.nf" then parse back): this matches sqlite's tie behavior (the
+    # same libc on the same platform).
+    let mut fmt: array<u8, 16> = []
+    fmt[0] = 37   # %
+    fmt[1] = 46   # .
+    let mut nbuf: array<u8, 4> = []
+    let mut nd: i32 = 0
+    if n == 0 {
+        nbuf[0] = 48
+        nd = 1
+    } else {
+        let mut nn: i32 = n
+        let mut digits: array<u8, 4> = []
+        let mut dcount: i32 = 0
+        while nn > 0 {
+            digits[dcount] = (48 + (nn % 10)) as u8
+            dcount = dcount + 1
+            nn = nn / 10
+        }
+        let mut di: i32 = 0
+        while di < dcount {
+            nbuf[di] = digits[dcount - 1 - di]
+            di = di + 1
+        }
+        nd = dcount
+    }
+    let mut fi: i32 = 0
+    while fi < nd {
+        fmt[2 + fi] = nbuf[fi]
+        fi = fi + 1
+    }
+    fmt[2 + nd] = 102   # f
+    fmt[3 + nd] = 0
+    let mut buf: array<u8, 96> = []
+    let w: i32 = snprintf(buf, 96, fmt, r)
+    return v_real(parse_f64_span(buf, 0, w))
+}
+
+# text of a value (numbers render like the CLI) — for substr/instr/replace
+function v_text_of(v: Value, buf: ptr<u8>) -> i32 {
+    if v.t == TYPE_TEXT {
+        let mut i: i32 = 0
+        while i < v.tlen and i < 63 {
+            buf[i] = v.txt[i]
+            i = i + 1
+        }
+        buf[i] = 0
+        return i
+    }
+    return v_format(v, buf, 63)
+}
+
+# SQLite substr(X, Y, Z) — byte-based, 1-indexed; the p1/p2 juggling from
+# func.c (substrFunc) reproduced exactly (verified against sqlite3 edge cases)
+export function v_scalar_substr(v: Value, y: i64, z: i64, has_z: i32) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut buf: array<u8, 64> = []
+    let n: i32 = v_text_of(v, buf)
+    let mut p1: i64 = y
+    let mut p2: i64 = 0
+    if has_z == 1 {
+        p2 = z
+    } else {
+        p2 = 1000000000
+    }
+    if p1 < 0 {
+        p1 = p1 + (n as i64)
+        if p1 < 0 {
+            if p2 < 0 {
+                p2 = 0
+            } else {
+                p2 = p2 + p1
+            }
+            p1 = 0
+        }
+    } elif p1 > 0 {
+        p1 = p1 - 1
+    } elif p2 > 0 {
+        p2 = p2 - 1
+    }
+    if p2 < 0 {
+        if p2 < 0 - p1 {
+            p2 = p1
+        } else {
+            p2 = 0 - p2
+        }
+        p1 = p1 - p2
+    }
+    if p1 < 0 {
+        p1 = 0
+    }
+    if p2 < 0 {
+        p2 = 0
+    }
+    if p1 >= (n as i64) {
+        return v_text(buf, 0, 0)
+    }
+    if p2 > (n as i64) - p1 {
+        p2 = (n as i64) - p1
+    }
+    let mut out: array<u8, 64> = []
+    let mut k: i32 = 0
+    while k < p2 and k < 63 {
+        out[k] = buf[p1 as i64 + k]
+        k = k + 1
+    }
+    out[k] = 0
+    return v_text(out, 0, k)
+}
+
+# instr(haystack, needle): 1-based byte index, 0 if not found, 1 for '' needle
+export function v_scalar_instr(h: Value, n: Value) -> Value {
+    if h.t == TYPE_NULL or n.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut hb: array<u8, 64> = []
+    let mut nb: array<u8, 64> = []
+    let hl: i32 = v_text_of(h, hb)
+    let nl: i32 = v_text_of(n, nb)
+    if nl == 0 {
+        return v_int(1)
+    }
+    let mut i: i32 = 0
+    while i + nl <= hl {
+        let mut k: i32 = 0
+        let mut eq: i32 = 1
+        while k < nl {
+            if hb[i + k] != nb[k] {
+                eq = 0
+                break
+            }
+            k = k + 1
+        }
+        if eq == 1 {
+            return v_int((i + 1) as i64)
+        }
+        i = i + 1
+    }
+    return v_int(0)
+}
+
+# replace(X, A, B): replace every occurrence of A in X with B ('' A = no-op)
+export function v_scalar_replace(x: Value, a: Value, b: Value) -> Value {
+    if x.t == TYPE_NULL or a.t == TYPE_NULL or b.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut xb: array<u8, 64> = []
+    let mut ab: array<u8, 64> = []
+    let mut bb: array<u8, 64> = []
+    let xl: i32 = v_text_of(x, xb)
+    let al: i32 = v_text_of(a, ab)
+    let bl: i32 = v_text_of(b, bb)
+    if al == 0 {
+        return v_text(xb, 0, xl)
+    }
+    let mut out: array<u8, 64> = []
+    let mut oi: i32 = 0
+    let mut i: i32 = 0
+    while i < xl {
+        if i + al <= xl {
+            let mut k: i32 = 0
+            let mut eq: i32 = 1
+            while k < al {
+                if xb[i + k] != ab[k] {
+                    eq = 0
+                    break
+                }
+                k = k + 1
+            }
+            if eq == 1 {
+                let mut kb: i32 = 0
+                while kb < bl and oi < 63 {
+                    out[oi] = bb[kb]
+                    oi = oi + 1
+                    kb = kb + 1
+                }
+                i = i + al
+                continue
+            }
+        }
+        if oi < 63 {
+            out[oi] = xb[i]
+            oi = oi + 1
+        }
+        i = i + 1
+    }
+    out[oi] = 0
+    return v_text(out, 0, oi)
+}
+
+# trim a value's leading/trailing chars from a set (default ' ')
+function v_scalar_trim(v: Value, chars: Value, left: i32, right: i32) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut buf: array<u8, 64> = []
+    let n: i32 = v_text_of(v, buf)
+    let mut set: array<u8, 64> = []
+    let mut sl: i32 = 0
+    if chars.t == TYPE_NULL {
+        set[0] = 32
+        sl = 1
+    } else {
+        sl = v_text_of(chars, set)
+    }
+    let mut lo: i32 = 0
+    let mut hi: i32 = n
+    if left == 1 {
+        while lo < hi {
+            let mut k: i32 = 0
+            let mut in_set: i32 = 0
+            while k < sl {
+                if buf[lo] == set[k] {
+                    in_set = 1
+                    break
+                }
+                k = k + 1
+            }
+            if in_set == 0 {
+                break
+            }
+            lo = lo + 1
+        }
+    }
+    if right == 1 {
+        while hi > lo {
+            let mut k2: i32 = 0
+            let mut in_set2: i32 = 0
+            while k2 < sl {
+                if buf[hi - 1] == set[k2] {
+                    in_set2 = 1
+                    break
+                }
+                k2 = k2 + 1
+            }
+            if in_set2 == 0 {
+                break
+            }
+            hi = hi - 1
+        }
+    }
+    return v_text(buf, lo, hi - lo)
+}
+
+# hex(X): uppercase hex of the bytes of the text value
+export function v_scalar_hex(v: Value) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut buf: array<u8, 64> = []
+    let n: i32 = v_text_of(v, buf)
+    let mut out: array<u8, 64> = []
+    let mut oi: i32 = 0
+    let mut i: i32 = 0
+    while i < n and oi < 62 {
+        let c: i32 = buf[i] as i32
+        let hi: i32 = c >> 4
+        let lo: i32 = c & 15
+        if hi < 10 {
+            out[oi] = (48 + hi) as u8
+        } else {
+            out[oi] = (55 + hi) as u8
+        }
+        if lo < 10 {
+            out[oi + 1] = (48 + lo) as u8
+        } else {
+            out[oi + 1] = (55 + lo) as u8
+        }
+        oi = oi + 2
+        i = i + 1
+    }
+    out[oi] = 0
+    return v_text(out, 0, oi)
+}
+
+# scalar min/max(a, b): NULL if any arg is NULL, else the min/max by value order
+export function v_scalar_minmax(a: Value, b: Value, is_max: i32) -> Value {
+    if a.t == TYPE_NULL or b.t == TYPE_NULL {
+        return v_null()
+    }
+    let cmp: i32 = v_compare(a, b)
+    if is_max == 1 {
+        if cmp >= 0 {
+            return a
+        }
+        return b
+    }
+    if cmp <= 0 {
+        return a
+    }
+    return b
+}
+
+# typeof(X)
+export function v_scalar_typeof(v: Value) -> Value {
+    let mut t: array<u8, 8> = []
+    if v.t == TYPE_NULL {
+        buf_set_str(t, 7, "null")
+    } elif v.t == TYPE_INTEGER {
+        buf_set_str(t, 7, "integer")
+    } elif v.t == TYPE_REAL {
+        buf_set_str(t, 7, "real")
+    } elif v.t == TYPE_TEXT {
+        buf_set_str(t, 7, "text")
+    } else {
+        buf_set_str(t, 7, "blob")
+    }
+    return v_text(t, 0, buf_len(t))
+}
+
+# coalesce/ifnull: first non-NULL arg; all NULL → NULL
+export function v_scalar_coalesce(a: Value, b: Value, c: Value, nargs: i32) -> Value {
+    if a.t != TYPE_NULL {
+        return a
+    }
+    if nargs >= 2 and b.t != TYPE_NULL {
+        return b
+    }
+    if nargs >= 3 and c.t != TYPE_NULL {
+        return c
+    }
+    return v_null()
+}
+
+# nullif(a, b): NULL if a == b (by value), else a
+export function v_scalar_nullif(a: Value, b: Value) -> Value {
+    if v_compare(a, b) == 0 {
+        return v_null()
+    }
+    return a
+}
+
+# ============================================================================
+# Scalar dispatch — one entry point shared by the VDBE VM and the tree-walker.
+# The FN_* codes must stay in sync with the FN_* constants in ast.flow (value
+# cannot import ast without a cycle; both define the same numbers).
+# ============================================================================
+
+export const FN_SCALAR_LENGTH: i32 = 100
+export const FN_SCALAR_UPPER: i32 = 101
+export const FN_SCALAR_LOWER: i32 = 102
+export const FN_SCALAR_ABS: i32 = 103
+export const FN_SCALAR_ROUND: i32 = 104
+export const FN_SCALAR_COALESCE: i32 = 105
+export const FN_SCALAR_IFNULL: i32 = 106
+export const FN_SCALAR_NULLIF: i32 = 107
+export const FN_SCALAR_TYPEOF: i32 = 108
+export const FN_SCALAR_SUBSTR: i32 = 109
+export const FN_SCALAR_INSTR: i32 = 110
+export const FN_SCALAR_REPLACE: i32 = 111
+export const FN_SCALAR_TRIM: i32 = 112
+export const FN_SCALAR_LTRIM: i32 = 113
+export const FN_SCALAR_RTRIM: i32 = 114
+export const FN_SCALAR_HEX: i32 = 115
+export const FN_SCALAR_MIN2: i32 = 116
+export const FN_SCALAR_MAX2: i32 = 117
+
+# coerce a value to a number for numeric function args (substr/round/instr's
+# position args): text parses as int or real, non-numeric text is 0
+function v_to_num(v: Value) -> Value {
+    if v.t == TYPE_INTEGER or v.t == TYPE_REAL or v.t == TYPE_NULL {
+        return v
+    }
+    let pv: ptr<u8> = v.txt
+    if span_is_int(pv, 0, v.tlen) == 1 {
+        return v_int(parse_i64_span(pv, 0, v.tlen))
+    }
+    if span_is_num_text(pv, 0, v.tlen) == 1 {
+        return v_real(parse_f64_span(pv, 0, v.tlen))
+    }
+    return v_int(0)
+}
+
+# apply scalar function fnc to args a/b/c (nargs used by coalesce). a is always
+# the first argument; unset args are v_null(). Returns NULL for NULL input per
+# SQLite (except coalesce/ifnull/min/max, which handle NULLs explicitly).
+export function v_scalar_apply(fnc: i32, a: Value, b: Value, c: Value, nargs: i32) -> Value {
+    if fnc == FN_SCALAR_LENGTH {
+        return v_scalar_len(a)
+    }
+    if fnc == FN_SCALAR_UPPER {
+        return v_scalar_fold(a, 1)
+    }
+    if fnc == FN_SCALAR_LOWER {
+        return v_scalar_fold(a, 0)
+    }
+    if fnc == FN_SCALAR_ABS {
+        return v_scalar_abs(a)
+    }
+    if fnc == FN_SCALAR_ROUND {
+        # round(X, NULL) is NULL; round(X) with no second arg is n = 0
+        if nargs >= 2 and b.t == TYPE_NULL {
+            return v_null()
+        }
+        let nv: Value = v_to_num(b)
+        if nv.t == TYPE_REAL {
+            return v_scalar_round(a, nv.r as i32)
+        }
+        return v_scalar_round(a, nv.i as i32)
+    }
+    if fnc == FN_SCALAR_COALESCE or fnc == FN_SCALAR_IFNULL {
+        return v_scalar_coalesce(a, b, c, nargs)
+    }
+    if fnc == FN_SCALAR_NULLIF {
+        return v_scalar_nullif(a, b)
+    }
+    if fnc == FN_SCALAR_TYPEOF {
+        return v_scalar_typeof(a)
+    }
+    if fnc == FN_SCALAR_SUBSTR {
+        let yv: Value = v_to_num(b)
+        if nargs >= 3 {
+            let zv: Value = v_to_num(c)
+            return v_scalar_substr(a, yv.i, zv.i, 1)
+        }
+        return v_scalar_substr(a, yv.i, 0, 0)
+    }
+    if fnc == FN_SCALAR_INSTR {
+        return v_scalar_instr(a, b)
+    }
+    if fnc == FN_SCALAR_REPLACE {
+        return v_scalar_replace(a, b, c)
+    }
+    if fnc == FN_SCALAR_TRIM {
+        return v_scalar_trim(a, b, 1, 1)
+    }
+    if fnc == FN_SCALAR_LTRIM {
+        return v_scalar_trim(a, b, 1, 0)
+    }
+    if fnc == FN_SCALAR_RTRIM {
+        return v_scalar_trim(a, b, 0, 1)
+    }
+    if fnc == FN_SCALAR_HEX {
+        return v_scalar_hex(a)
+    }
+    if fnc == FN_SCALAR_MIN2 {
+        return v_scalar_minmax(a, b, 0)
+    }
+    if fnc == FN_SCALAR_MAX2 {
+        return v_scalar_minmax(a, b, 1)
+    }
+    return v_null()
 }

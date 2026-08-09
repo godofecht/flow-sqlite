@@ -8,6 +8,7 @@
 import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_eq_ci, buf_set_str, buf_len,
     buf_copy, apply_affinity, col_affinity, v_compare, v_truth, v_format,
+    v_like, v_glob, v_cast, v_scalar_apply,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT,
     AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT
 }
@@ -29,17 +30,22 @@ import sqlite.ast {
     DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
-    EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
-    OP_AND, OP_OR,
-    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX
+    EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
+    EX_CASE, EX_WHEN, EX_CAST,
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
+    OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
+    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
+    FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
+    FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
+    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2
 }
 import sqlite.parser { Parser, new_parser, parse_statement }
 import sqlite.dbtypes {
     Database, Row, Table, Index, ResultBuf,
     db_init, db_set_err, find_table, find_index,
     to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
-    resolve_expr_cols, resolve_select, resolve_select_full,
+    resolve_expr_cols, resolve_select, resolve_select_full, ord_target,
+    db_set_err,
     row_alloc, row_free, row_clone, row_ensure_cells, rowarr_grow, rowarr_free,
     rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow
 }
@@ -1102,6 +1108,41 @@ function eval_binary(p: ptr<Parser>, row: Row, e: Expr) -> Value {
         }
         return v_int(res as i64)
     }
+    # LIKE / GLOB / IS / IS NOT (NULL semantics: LIKE/GLOB return NULL on a
+    # NULL operand; IS/IS NOT treat NULL as a value)
+    if op == OP_LIKE or op == OP_GLOB or op == OP_IS or op == OP_ISNOT {
+        let l: Value = eval_expr(p, row, e.left)
+        let r: Value = eval_expr(p, row, e.right)
+        if op == OP_LIKE {
+            return v_like(l, r, e.lit.i as i32)
+        }
+        if op == OP_GLOB {
+            return v_glob(l, r)
+        }
+        if l.t == TYPE_NULL and r.t == TYPE_NULL {
+            if op == OP_IS {
+                return v_int(1)
+            }
+            return v_int(0)
+        }
+        if l.t == TYPE_NULL or r.t == TYPE_NULL {
+            if op == OP_IS {
+                return v_int(0)
+            }
+            return v_int(1)
+        }
+        let iseq: i32 = 0
+        if v_compare(l, r) == 0 {
+            iseq = 1
+        }
+        if op == OP_IS {
+            return v_int(iseq as i64)
+        }
+        if iseq == 1 {
+            return v_int(0)
+        }
+        return v_int(1)
+    }
     # arithmetic
     let l: Value = eval_expr(p, row, e.left)
     let r: Value = eval_expr(p, row, e.right)
@@ -1129,6 +1170,15 @@ function eval_binary(p: ptr<Parser>, row: Row, e: Expr) -> Value {
             }
             return v_int(ln.i / rn.i)
         }
+        if op == OP_MOD {
+            if rn.i == 0 {
+                return v_null()
+            }
+            if rn.i == 0 - 1 {
+                return v_int(0)   # SMALLEST_INT64 % -1 would overflow
+            }
+            return v_int(ln.i % rn.i)
+        }
     }
     let lf: f64 = num_val(ln)
     let rf: f64 = num_val(rn)
@@ -1146,6 +1196,88 @@ function eval_binary(p: ptr<Parser>, row: Row, e: Expr) -> Value {
             return v_null()
         }
         return v_real(lf / rf)
+    }
+    if op == OP_MOD {
+        # sqlite's fp path: truncate both operands to integers, mod, REAL out
+        let mut ib: i64 = ln.i
+        if ln.t == TYPE_REAL {
+            ib = ln.r as i64
+        }
+        let mut ia: i64 = rn.i
+        if rn.t == TYPE_REAL {
+            ia = rn.r as i64
+        }
+        if ia == 0 {
+            return v_null()
+        }
+        if ia == 0 - 1 {
+            ia = 1
+        }
+        return v_real((ib % ia) as f64)
+    }
+    return v_null()
+}
+
+# searched/simple CASE evaluation against a single row
+function eval_case(p: ptr<Parser>, row: Row, idx: i32) -> Value {
+    let e: Expr = p[0].arena[idx]
+    let mut w: i32 = e.right
+    while w >= 0 {
+        let we: Expr = p[0].arena[w]
+        let mut cond: Value = v_null()
+        if e.left >= 0 {
+            # simple CASE: compare the base value to this WHEN value
+            let base: Value = eval_expr(p, row, e.left)
+            let wv: Value = eval_expr(p, row, we.right)
+            if base.t != TYPE_NULL and wv.t != TYPE_NULL {
+                if v_compare(base, wv) == 0 {
+                    cond = v_int(1)
+                } else {
+                    cond = v_int(0)
+                }
+            }
+        } else {
+            cond = eval_expr(p, row, we.right)
+        }
+        if v_truth(cond) == 1 {
+            return eval_expr(p, row, we.col)
+        }
+        w = we.left
+    }
+    if e.col >= 0 {
+        return eval_expr(p, row, e.col)
+    }
+    return v_null()
+}
+
+# group-aware CASE: every sub-expression may contain aggregates, so all are
+# evaluated with eval_expr_group over the group's member rows
+function eval_case_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, rows: ptr<i32>, start: i32, nrows: i32, idx: i32) -> Value {
+    let e: Expr = p[0].arena[idx]
+    let mut w: i32 = e.right
+    while w >= 0 {
+        let we: Expr = p[0].arena[w]
+        let mut cond: Value = v_null()
+        if e.left >= 0 {
+            let base: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.left)
+            let wv: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, we.right)
+            if base.t != TYPE_NULL and wv.t != TYPE_NULL {
+                if v_compare(base, wv) == 0 {
+                    cond = v_int(1)
+                } else {
+                    cond = v_int(0)
+                }
+            }
+        } else {
+            cond = eval_expr_group(p, db, src_rows, rows, start, nrows, we.right)
+        }
+        if v_truth(cond) == 1 {
+            return eval_expr_group(p, db, src_rows, rows, start, nrows, we.col)
+        }
+        w = we.left
+    }
+    if e.col >= 0 {
+        return eval_expr_group(p, db, src_rows, rows, start, nrows, e.col)
     }
     return v_null()
 }
@@ -1194,6 +1326,28 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
     }
     if e.kind == EX_BINARY {
         return eval_binary(p, row, e)
+    }
+    if e.kind == EX_CAST {
+        return v_cast(eval_expr(p, row, e.right), e.op)
+    }
+    if e.kind == EX_CASE {
+        return eval_case(p, row, idx)
+    }
+    if e.kind == EX_FUNC {
+        # scalar function (aggregates are handled by the group path)
+        let a: Value = eval_expr(p, row, e.right)
+        let mut b: Value = v_null()
+        let mut c: Value = v_null()
+        let mut nargs: i32 = 1
+        if e.col >= 0 {
+            b = eval_expr(p, row, e.col)
+            nargs = 2
+        }
+        if e.left >= 0 {
+            c = eval_expr(p, row, e.left)
+            nargs = 3
+        }
+        return v_scalar_apply(e.fnc, a, b, c, nargs)
     }
     return v_null()
 }
@@ -1268,6 +1422,40 @@ function eval_binary_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>
         }
         return v_int(res as i64)
     }
+    # LIKE / GLOB / IS / IS NOT (group-aware operands)
+    if op == OP_LIKE or op == OP_GLOB or op == OP_IS or op == OP_ISNOT {
+        let l: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.left)
+        let r: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.right)
+        if op == OP_LIKE {
+            return v_like(l, r, e.lit.i as i32)
+        }
+        if op == OP_GLOB {
+            return v_glob(l, r)
+        }
+        if l.t == TYPE_NULL and r.t == TYPE_NULL {
+            if op == OP_IS {
+                return v_int(1)
+            }
+            return v_int(0)
+        }
+        if l.t == TYPE_NULL or r.t == TYPE_NULL {
+            if op == OP_IS {
+                return v_int(0)
+            }
+            return v_int(1)
+        }
+        let iseq: i32 = 0
+        if v_compare(l, r) == 0 {
+            iseq = 1
+        }
+        if op == OP_IS {
+            return v_int(iseq as i64)
+        }
+        if iseq == 1 {
+            return v_int(0)
+        }
+        return v_int(1)
+    }
     # arithmetic
     let l: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.left)
     let r: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.right)
@@ -1295,6 +1483,15 @@ function eval_binary_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>
             }
             return v_int(ln.i / rn.i)
         }
+        if op == OP_MOD {
+            if rn.i == 0 {
+                return v_null()
+            }
+            if rn.i == 0 - 1 {
+                return v_int(0)   # SMALLEST_INT64 % -1 would overflow
+            }
+            return v_int(ln.i % rn.i)
+        }
     }
     let lf: f64 = num_val(ln)
     let rf: f64 = num_val(rn)
@@ -1313,6 +1510,24 @@ function eval_binary_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>
         }
         return v_real(lf / rf)
     }
+    if op == OP_MOD {
+        # sqlite's fp path: truncate both operands to integers, mod, REAL out
+        let mut ib: i64 = ln.i
+        if ln.t == TYPE_REAL {
+            ib = ln.r as i64
+        }
+        let mut ia: i64 = rn.i
+        if rn.t == TYPE_REAL {
+            ia = rn.r as i64
+        }
+        if ia == 0 {
+            return v_null()
+        }
+        if ia == 0 - 1 {
+            ia = 1
+        }
+        return v_real((ib % ia) as f64)
+    }
     return v_null()
 }
 
@@ -1326,7 +1541,29 @@ function eval_expr_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, 
         return eval_binary_group(p, db, src_rows, rows, start, nrows, e)
     }
     if e.kind == EX_FUNC {
-        return eval_agg_one(p, db, src_rows, rows, start, nrows, idx)
+        if e.fnc >= 1 and e.fnc <= 5 {
+            return eval_agg_one(p, db, src_rows, rows, start, nrows, idx)
+        }
+        # scalar function: evaluate its arguments over the group
+        let a: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.right)
+        let mut b: Value = v_null()
+        let mut c: Value = v_null()
+        let mut nargs: i32 = 1
+        if e.col >= 0 {
+            b = eval_expr_group(p, db, src_rows, rows, start, nrows, e.col)
+            nargs = 2
+        }
+        if e.left >= 0 {
+            c = eval_expr_group(p, db, src_rows, rows, start, nrows, e.left)
+            nargs = 3
+        }
+        return v_scalar_apply(e.fnc, a, b, c, nargs)
+    }
+    if e.kind == EX_CAST {
+        return v_cast(eval_expr_group(p, db, src_rows, rows, start, nrows, e.right), e.op)
+    }
+    if e.kind == EX_CASE {
+        return eval_case_group(p, db, src_rows, rows, start, nrows, idx)
     }
     return eval_expr(p, src_rows[rows[start]], idx)
 }
@@ -1341,46 +1578,71 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel
         return v_null()
     }
     let fnc: i32 = e.fnc
-    if fnc == FN_COUNT {
-        if p[0].arena[e.right].kind == EX_STAR {
-            return v_int(nsel as i64)
-        }
-        let mut cnt: i64 = 0
-        let mut i: i32 = 0
-        while i < nsel {
-            let v: Value = eval_expr(p, src_rows[sel_idx[start + i]], e.right)
-            if v.t != TYPE_NULL {
-                cnt = cnt + 1
-            }
+    if fnc == FN_COUNT and p[0].arena[e.right].kind == EX_STAR {
+        return v_int(nsel as i64)
+    }
+    # collect the group's non-NULL argument values, filtering duplicates for
+    # DISTINCT aggregates (count(DISTINCT x) etc.; sqlite never counts NULLs
+    # and compares distinctness by value equality)
+    let is_distinct: i32 = e.op
+    let mut vals: ptr<Value> = null
+    let mut vals_cap: i32 = 0
+    let mut nvals: i32 = 0
+    let mut i: i32 = 0
+    while i < nsel {
+        let v: Value = eval_expr(p, src_rows[sel_idx[start + i]], e.right)
+        if v.t == TYPE_NULL {
             i = i + 1
+            continue
         }
-        return v_int(cnt)
+        if is_distinct == 1 {
+            let mut dup: i32 = 0
+            let mut j: i32 = 0
+            while j < nvals {
+                if v_compare(v, vals[j]) == 0 {
+                    dup = 1
+                    break
+                }
+                j = j + 1
+            }
+            if dup == 1 {
+                i = i + 1
+                continue
+            }
+        }
+        valarr_grow(&vals, &vals_cap, nvals + 1)
+        vals[nvals] = v
+        nvals = nvals + 1
+        i = i + 1
+    }
+    if fnc == FN_COUNT {
+        let c: i64 = nvals as i64
+        mem_free(vals as ptr<void>)
+        return v_int(c)
     }
     if fnc == FN_MIN or fnc == FN_MAX {
         let mut best: Value = v_null()
         let mut seen: i32 = 0
-        let mut i: i32 = 0
-        while i < nsel {
-            let v: Value = eval_expr(p, src_rows[sel_idx[start + i]], e.right)
-            if v.t != TYPE_NULL {
-                if seen == 0 {
-                    best = v
-                    seen = 1
+        let mut k: i32 = 0
+        while k < nvals {
+            if seen == 0 {
+                best = vals[k]
+                seen = 1
+            } else {
+                let cmp: i32 = v_compare(vals[k], best)
+                if fnc == FN_MIN {
+                    if cmp < 0 {
+                        best = vals[k]
+                    }
                 } else {
-                    let cmp: i32 = v_compare(v, best)
-                    if fnc == FN_MIN {
-                        if cmp < 0 {
-                            best = v
-                        }
-                    } else {
-                        if cmp > 0 {
-                            best = v
-                        }
+                    if cmp > 0 {
+                        best = vals[k]
                     }
                 }
             }
-            i = i + 1
+            k = k + 1
         }
+        mem_free(vals as ptr<void>)
         return best
     }
     # SUM / AVG: coerce text like SQLite's sumStep (numeric text contributes
@@ -1391,29 +1653,27 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel
     let mut isum: i64 = 0
     let mut fsum: f64 = 0.0
     let mut count: i64 = 0
-    let mut i: i32 = 0
-    while i < nsel {
-        let v: Value = eval_expr(p, src_rows[sel_idx[start + i]], e.right)
-        if v.t != TYPE_NULL {
-            let n: Value = to_sum_number(v)
-            if n.t == TYPE_REAL {
-                if all_int == 1 {
-                    fsum = fsum + (isum as f64)
-                    isum = 0
-                }
-                all_int = 0
-                fsum = fsum + n.r
-            } elif n.t == TYPE_INTEGER {
-                if all_int == 1 {
-                    isum = isum + n.i
-                } else {
-                    fsum = fsum + (n.i as f64)
-                }
+    let mut k: i32 = 0
+    while k < nvals {
+        let n: Value = to_sum_number(vals[k])
+        if n.t == TYPE_REAL {
+            if all_int == 1 {
+                fsum = fsum + (isum as f64)
+                isum = 0
             }
-            count = count + 1
+            all_int = 0
+            fsum = fsum + n.r
+        } elif n.t == TYPE_INTEGER {
+            if all_int == 1 {
+                isum = isum + n.i
+            } else {
+                fsum = fsum + (n.i as f64)
+            }
         }
-        i = i + 1
+        count = count + 1
+        k = k + 1
     }
+    mem_free(vals as ptr<void>)
     if count == 0 {
         return v_null()
     }
@@ -1522,10 +1782,67 @@ function select_width(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i
     return w
 }
 
+# validate ORDER BY ordinals against the expanded result width; sets the db
+# error and returns 1 on an out-of-range bare-integer term (sqlite3
+# "ORDER BY term out of range")
+function check_order_range(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>) -> i32 {
+    let mut t: i32 = 0
+    while t < sel.order_count {
+        let e: Expr = p[0].arena[sel.order_exprs[t]]
+        if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER {
+            let mut ok: i32 = 0
+            let mut oi: i32 = 0
+            if ord_target(db, sel, tis, ntis, bases, e.lit.i, &ok, &oi) != 0 {
+                db_set_err(db, "ORDER BY term out of range")
+                return 1
+            }
+        }
+        t = t + 1
+    }
+    return 0
+}
+
+# evaluate an ORDER BY term, resolving bare-integer ordinals to the result
+# column they name (a projection expression, or a star-expanded source column)
+function eval_order(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, row: Row, eidx: i32) -> Value {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER {
+        let mut ok: i32 = 0
+        let mut oi: i32 = 0
+        if ord_target(db, sel, tis, ntis, bases, e.lit.i, &ok, &oi) == 0 {
+            if ok == 0 {
+                return eval_expr(p, row, oi)
+            }
+            return row.cells[oi]
+        }
+    }
+    return eval_expr(p, row, eidx)
+}
+
+# grouped variant of eval_order (ordinal to a star-expanded column reads the
+# group's first member row, matching how eval_expr_group evaluates columns)
+function eval_order_group(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, src_rows: ptr<Row>, rows: ptr<i32>, start: i32, nrows: i32, eidx: i32) -> Value {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER {
+        let mut ok: i32 = 0
+        let mut oi: i32 = 0
+        if ord_target(db, sel, tis, ntis, bases, e.lit.i, &ok, &oi) == 0 {
+            if ok == 0 {
+                return eval_expr_group(p, db, src_rows, rows, start, nrows, oi)
+            }
+            return src_rows[rows[start]].cells[oi]
+        }
+    }
+    return eval_expr_group(p, db, src_rows, rows, start, nrows, eidx)
+}
+
 function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: i32, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     # GROUP BY produces one result row per group
     if sel.has_group == 1 {
         return finish_group(db, p, sel, src_rows, sel_idx, nsel, tis, ntis, bases, res, nres)
+    }
+    if check_order_range(p, db, sel, tis, ntis, bases) != 0 {
+        return 1
     }
     let width: i32 = select_width(db, sel, tis, ntis)
     # aggregate queries (no GROUP BY) produce exactly one row. Each column
@@ -1579,8 +1896,8 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
                 let mut cmp: i32 = 0
                 let mut t: i32 = 0
                 while t < sel.order_count and cmp == 0 {
-                    let ka: Value = eval_expr(p, src_rows[sel_idx[order[b + 1]]], sel.order_exprs[t])
-                    let kb: Value = eval_expr(p, src_rows[sel_idx[order[b]]], sel.order_exprs[t])
+                    let ka: Value = eval_order(p, db, sel, tis, ntis, bases, src_rows[sel_idx[order[b + 1]]], sel.order_exprs[t])
+                    let kb: Value = eval_order(p, db, sel, tis, ntis, bases, src_rows[sel_idx[order[b]]], sel.order_exprs[t])
                     cmp = v_compare(ka, kb)
                     if sel.order_descs[t] == 1 {
                         cmp = 0 - cmp
@@ -1596,6 +1913,76 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
             }
             a = a + 1
         }
+    }
+    # DISTINCT: project every row first, dedup by full width (after the sort,
+    # like sqlite), then LIMIT.
+    if sel.is_distinct == 1 {
+        let mut built: ptr<Row> = null
+        let mut built_cap: i32 = 0
+        let mut nb: i32 = 0
+        let mut ob: i32 = 0
+        while ob < nsel {
+            let ridx: i32 = sel_idx[order[ob]]
+            let mut out: Row = row_alloc(width)
+            let mut ci: i32 = 0
+            let mut c: i32 = 0
+            while c < sel.col_count {
+                if sel.cols[c].is_star == 1 and ntis > 0 {
+                    let mut t: i32 = 0
+                    while t < ntis {
+                        let mut k: i32 = 0
+                        while k < db[0].tables[tis[t]].col_count {
+                            out.cells[ci] = src_rows[ridx].cells[bases[t] + k]
+                            ci = ci + 1
+                            k = k + 1
+                        }
+                        t = t + 1
+                    }
+                } else {
+                    if ntis > 0 {
+                        out.cells[ci] = eval_expr(p, src_rows[ridx], sel.cols[c].expr)
+                    } else {
+                        out.cells[ci] = eval_expr(p, src_rows[0], sel.cols[c].expr)
+                    }
+                    ci = ci + 1
+                }
+                c = c + 1
+            }
+            rowarr_grow(&built, &built_cap, nb + 1)
+            built[nb] = out
+            nb = nb + 1
+            ob = ob + 1
+        }
+        let mut kept: ptr<i32> = null
+        let mut kept_cap: i32 = 0
+        let mut nkept: i32 = 0
+        let mut prev: i32 = 0 - 1
+        let mut di: i32 = 0
+        while di < nb {
+            if prev >= 0 and t_rows_equal(built[prev], built[di], width) == 1 {
+                di = di + 1
+                continue
+            }
+            i32arr_grow(&kept, &kept_cap, nkept + 1)
+            kept[nkept] = di
+            nkept = nkept + 1
+            prev = di
+            di = di + 1
+        }
+        let mut outn2: i32 = nkept
+        if sel.has_limit == 1 and sel.limit < outn2 as i64 {
+            outn2 = sel.limit as i32
+        }
+        let mut o2: i32 = 0
+        while o2 < outn2 {
+            rbuf_put(res, o2, built[kept[o2]], width)
+            o2 = o2 + 1
+        }
+        mem_free(kept as ptr<void>)
+        rowarr_free(built, nb)
+        mem_free(order as ptr<void>)
+        nres[0] = outn2
+        return 0
     }
     # LIMIT
     let mut outn: i32 = nsel
@@ -1638,6 +2025,18 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
     mem_free(order as ptr<void>)
     nres[0] = outn
     return 0
+}
+
+# are two rows identical across their first ncols cells? (SELECT DISTINCT)
+function t_rows_equal(a: Row, b: Row, ncols: i32) -> i32 {
+    let mut i: i32 = 0
+    while i < ncols {
+        if v_compare(a.cells[i], b.cells[i]) != 0 {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
 }
 
 # grouped SELECT: partition the selected rows by the GROUP BY expressions,
@@ -1817,6 +2216,9 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
         g4 = g4 + 1
     }
     # ORDER BY on groups: order expressions evaluate over each group
+    if check_order_range(p, db, sel, tis, ntis, bases) != 0 {
+        return 1
+    }
     if sel.has_order == 1 and sel.order_count > 0 {
         let mut a: i32 = 0
         while a < nout {
@@ -1827,8 +2229,8 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
                 while t < sel.order_count and cmp == 0 {
                     let ga: i32 = og[b + 1]
                     let gb2: i32 = og[b]
-                    let va: Value = eval_expr_group(p, db, src_rows, gmembers, gstart[ga], gcount[ga], sel.order_exprs[t])
-                    let vb: Value = eval_expr_group(p, db, src_rows, gmembers, gstart[gb2], gcount[gb2], sel.order_exprs[t])
+                    let va: Value = eval_order_group(p, db, sel, tis, ntis, bases, src_rows, gmembers, gstart[ga], gcount[ga], sel.order_exprs[t])
+                    let vb: Value = eval_order_group(p, db, sel, tis, ntis, bases, src_rows, gmembers, gstart[gb2], gcount[gb2], sel.order_exprs[t])
                     cmp = v_compare(va, vb)
                     if sel.order_descs[t] == 1 {
                         cmp = 0 - cmp
@@ -1848,15 +2250,45 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
             a = a + 1
         }
     }
-    # LIMIT, then deep-copy the (sorted) rows into the caller's buffer
+    # DISTINCT dedups the sorted groups by full width, then LIMIT, then
+    # deep-copy the (sorted) rows into the caller's buffer
     let mut outn: i32 = nout
-    if sel.has_limit == 1 and sel.limit < outn as i64 {
-        outn = sel.limit as i32
-    }
-    let mut o: i32 = 0
-    while o < outn {
-        rbuf_put(res, o, out[o], width)
-        o = o + 1
+    if sel.is_distinct == 1 {
+        let mut kept: ptr<i32> = null
+        let mut kept_cap: i32 = 0
+        let mut nkept: i32 = 0
+        let mut prev: i32 = 0 - 1
+        let mut di: i32 = 0
+        while di < nout {
+            if prev >= 0 and t_rows_equal(out[prev], out[di], width) == 1 {
+                di = di + 1
+                continue
+            }
+            i32arr_grow(&kept, &kept_cap, nkept + 1)
+            kept[nkept] = di
+            nkept = nkept + 1
+            prev = di
+            di = di + 1
+        }
+        outn = nkept
+        if sel.has_limit == 1 and sel.limit < outn as i64 {
+            outn = sel.limit as i32
+        }
+        let mut on: i32 = 0
+        while on < outn {
+            rbuf_put(res, on, out[kept[on]], width)
+            on = on + 1
+        }
+        mem_free(kept as ptr<void>)
+    } else {
+        if sel.has_limit == 1 and sel.limit < outn as i64 {
+            outn = sel.limit as i32
+        }
+        let mut o: i32 = 0
+        while o < outn {
+            rbuf_put(res, o, out[o], width)
+            o = o + 1
+        }
     }
     nres[0] = outn
     # free the scratch (the result buffer owns its copies)
@@ -2639,7 +3071,7 @@ export function zero_stmt() -> Stmt {
             has_group: 0, group_count: 0, group_exprs: null, group_cap: 0,
             has_having: 0, having_expr: 0,
             has_order: 0, order_count: 0, order_exprs: null, order_descs: null, order_cap: 0,
-            has_limit: 0, limit: 0, is_agg: 0
+            has_limit: 0, limit: 0, is_agg: 0, is_distinct: 0
         },
         drop: DropStmt { table: NameBuf { b: [] } },
         update: UpdateStmt {

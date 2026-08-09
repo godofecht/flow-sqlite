@@ -6,7 +6,8 @@
 import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_set_str, buf_copy, buf_len,
     span_is_int, parse_i64_span, parse_f64_span, col_affinity, str_eq,
-    AFF_NONE, TYPE_NULL
+    AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT, AFF_NUMERIC,
+    TYPE_NULL, TYPE_TEXT
 }
 import sqlite.tokenizer {
     Token, tokenize, tok_kind, tok_is_kw, tok_is_op, tok_raw_copy,
@@ -22,9 +23,13 @@ import sqlite.ast {
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
+    EX_CASE, EX_WHEN, EX_CAST,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
-    OP_AND, OP_OR,
-    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX
+    OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
+    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
+    FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
+    FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
+    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2
 }
 
 export struct Parser {
@@ -159,7 +164,7 @@ function p_new_expr(p: ptr<Parser>) -> i32 {
 }
 
 function op_prec(op: i32) -> i32 {
-    # OR < AND < comparisons < + - < * /
+    # OR < AND < comparisons (incl. LIKE/GLOB/IS/IN/BETWEEN) < + - < * /
     if op == OP_OR {
         return 1
     }
@@ -169,10 +174,13 @@ function op_prec(op: i32) -> i32 {
     if op == OP_EQ or op == OP_NE or op == OP_LT or op == OP_LE or op == OP_GT or op == OP_GE {
         return 3
     }
+    if op == OP_LIKE or op == OP_GLOB or op == OP_IS or op == OP_ISNOT {
+        return 3
+    }
     if op == OP_ADD or op == OP_SUB {
         return 4
     }
-    if op == OP_MUL or op == OP_DIV {
+    if op == OP_MUL or op == OP_DIV or op == OP_MOD {
         return 5
     }
     return 0
@@ -190,6 +198,9 @@ function op_from_op_tok(p: ptr<Parser>) -> i32 {
     }
     if p_op(p, "/") {
         return OP_DIV
+    }
+    if p_op(p, "%") {
+        return OP_MOD
     }
     if p_op(p, "=") {
         return OP_EQ
@@ -241,33 +252,239 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
         return 0
     }
     while true {
-        let mut op: i32 = op_from_op_tok(p)
-        if op == 0 and p_kw(p, "AND") == 1 {
-            op = OP_AND
+        # postfix NOT modifier: NOT IN / NOT LIKE / NOT GLOB / NOT BETWEEN
+        let mut neg: i32 = 0
+        if p_kw(p, "NOT") == 1 {
+            let nt: Token = p_peek_next(p)
+            if nt.kind == TK_WORD {
+                if tok_is_kw(p[0].toks, p[0].pos + 1, "IN") == 1 or
+                   tok_is_kw(p[0].toks, p[0].pos + 1, "LIKE") == 1 or
+                   tok_is_kw(p[0].toks, p[0].pos + 1, "GLOB") == 1 or
+                   tok_is_kw(p[0].toks, p[0].pos + 1, "BETWEEN") == 1 {
+                    neg = 1
+                }
+            }
         }
-        if op == 0 and p_kw(p, "OR") == 1 {
-            op = OP_OR
+        let mut node: i32 = 0 - 1
+        if neg == 1 and tok_is_kw(p[0].toks, p[0].pos + 1, "BETWEEN") == 1 {
+            # x NOT BETWEEN a AND b  ->  NOT(x >= a AND x <= b)
+            if op_prec(OP_GE) < min_prec {
+                break
+            }
+            p_advance(p)   # NOT
+            p_advance(p)   # BETWEEN
+            node = p_build_between(p, left)
+            if p[0].ok == 0 {
+                return 0
+            }
+        } elif neg == 1 and tok_is_kw(p[0].toks, p[0].pos + 1, "IN") == 1 {
+            # x NOT IN (list)  ->  NOT(OR chain of x = v)
+            if op_prec(OP_EQ) < min_prec {
+                break
+            }
+            p_advance(p)   # NOT
+            p_advance(p)   # IN
+            node = p_build_in(p, left)
+            if p[0].ok == 0 {
+                return 0
+            }
+        } elif neg == 1 and (tok_is_kw(p[0].toks, p[0].pos + 1, "LIKE") == 1 or tok_is_kw(p[0].toks, p[0].pos + 1, "GLOB") == 1) {
+            if op_prec(OP_LIKE) < min_prec {
+                break
+            }
+            p_advance(p)   # NOT
+            let mut nop: i32 = OP_LIKE
+            if tok_is_kw(p[0].toks, p[0].pos, "GLOB") == 1 {
+                nop = OP_GLOB
+            }
+            p_advance(p)   # LIKE/GLOB
+            let right: i32 = p_parse_expr(p, op_prec(OP_LIKE) + 1)
+            if p[0].ok == 0 {
+                return 0
+            }
+            let bin: i32 = p_new_expr(p)
+            p[0].arena[bin].kind = EX_BINARY
+            p[0].arena[bin].op = nop
+            p[0].arena[bin].left = left
+            p[0].arena[bin].right = right
+            node = p_new_expr(p)
+            p[0].arena[node].kind = EX_UNARY
+            p[0].arena[node].op = 1
+            p[0].arena[node].right = bin
+        } elif neg == 0 and p_kw(p, "BETWEEN") == 1 {
+            # x BETWEEN a AND b  ->  x >= a AND x <= b
+            if op_prec(OP_GE) < min_prec {
+                break
+            }
+            p_advance(p)   # BETWEEN
+            node = p_build_between(p, left)
+            if p[0].ok == 0 {
+                return 0
+            }
+        } elif neg == 0 and p_kw(p, "IN") == 1 {
+            # x IN (v1, v2, ...)  ->  OR chain of x = v
+            if op_prec(OP_EQ) < min_prec {
+                break
+            }
+            p_advance(p)   # IN
+            node = p_build_in(p, left)
+            if p[0].ok == 0 {
+                return 0
+            }
+        } elif neg == 1 {
+            break   # NOT followed by something else: leave it for the caller
+        } else {
+            # LIKE / GLOB / IS [NOT] / symbolic operators
+            let mut op: i32 = op_from_op_tok(p)
+            if op == 0 and p_kw(p, "AND") == 1 {
+                op = OP_AND
+            }
+            if op == 0 and p_kw(p, "OR") == 1 {
+                op = OP_OR
+            }
+            if op == 0 and p_kw(p, "LIKE") == 1 {
+                op = OP_LIKE
+            }
+            if op == 0 and p_kw(p, "GLOB") == 1 {
+                op = OP_GLOB
+            }
+            if op == 0 and p_kw(p, "IS") == 1 {
+                op = OP_IS
+                if p_peek_next(p).kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "NOT") == 1 {
+                    op = OP_ISNOT
+                }
+            }
+            if op == 0 {
+                break
+            }
+            let prec: i32 = op_prec(op)
+            if prec < min_prec {
+                break
+            }
+            p_advance(p)
+            if op == OP_ISNOT {
+                p_advance(p)
+            }
+            let right: i32 = p_parse_expr(p, prec + 1)
+            if p[0].ok == 0 {
+                return 0
+            }
+            node = p_new_expr(p)
+            p[0].arena[node].kind = EX_BINARY
+            p[0].arena[node].op = op
+            p[0].arena[node].left = left
+            p[0].arena[node].right = right
+            # LIKE ... ESCAPE 'c' — store the escape char in the node's lit
+            if op == OP_LIKE and p_kw(p, "ESCAPE") == 1 {
+                p_advance(p)
+                let esc: i32 = p_parse_expr(p, 4)
+                if p[0].ok == 0 {
+                    return 0
+                }
+                let ee: Expr = p[0].arena[esc]
+                if ee.kind == EX_LITERAL and ee.lit.t == TYPE_TEXT and ee.lit.tlen == 1 {
+                    p[0].arena[node].lit = v_int(ee.lit.txt[0] as i64)
+                } elif ee.kind == EX_LITERAL and ee.lit.t == TYPE_NULL {
+                    p[0].arena[node].lit = v_int(0)
+                } else {
+                    p_set_err(p, "ESCAPE expression must be a single character")
+                    return 0
+                }
+            }
         }
-        if op == 0 {
+        if node < 0 {
             break
         }
-        let prec: i32 = op_prec(op)
-        if prec < min_prec {
-            break
+        if neg == 1 and p[0].arena[node].kind != EX_UNARY {
+            # NOT IN / NOT BETWEEN: wrap the desugared tree in NOT
+            let wrap: i32 = p_new_expr(p)
+            p[0].arena[wrap].kind = EX_UNARY
+            p[0].arena[wrap].op = 1
+            p[0].arena[wrap].right = node
+            node = wrap
         }
-        p_advance(p)
-        let right: i32 = p_parse_expr(p, prec + 1)
-        if p[0].ok == 0 {
-            return 0
-        }
-        let node: i32 = p_new_expr(p)
-        p[0].arena[node].kind = EX_BINARY
-        p[0].arena[node].op = op
-        p[0].arena[node].left = left
-        p[0].arena[node].right = right
         left = node
     }
     return left
+}
+
+# x BETWEEN a AND b  ->  (x >= a) AND (x <= b). Operands parse at comparison
+# precedence so the AND inside BETWEEN binds to it (SQLite semantics).
+function p_build_between(p: ptr<Parser>, left: i32) -> i32 {
+    let lo: i32 = p_parse_expr(p, 3)
+    if p[0].ok == 0 {
+        return 0
+    }
+    if p_accept_kw(p, "AND") == 0 {
+        p_set_err(p, "expected AND")
+        return 0
+    }
+    let hi: i32 = p_parse_expr(p, 3)
+    if p[0].ok == 0 {
+        return 0
+    }
+    let ge: i32 = p_new_expr(p)
+    p[0].arena[ge].kind = EX_BINARY
+    p[0].arena[ge].op = OP_GE
+    p[0].arena[ge].left = left
+    p[0].arena[ge].right = lo
+    let le: i32 = p_new_expr(p)
+    p[0].arena[le].kind = EX_BINARY
+    p[0].arena[le].op = OP_LE
+    p[0].arena[le].left = left
+    p[0].arena[le].right = hi
+    let node: i32 = p_new_expr(p)
+    p[0].arena[node].kind = EX_BINARY
+    p[0].arena[node].op = OP_AND
+    p[0].arena[node].left = ge
+    p[0].arena[node].right = le
+    return node
+}
+
+# x IN (v1, v2, ...)  ->  OR chain of (x = v). Elements parse as full
+# expressions (comma-separated); NULL elements give NULL comparison rows,
+# matching SQLite's IN semantics via ordinary three-valued OR.
+function p_build_in(p: ptr<Parser>, left: i32) -> i32 {
+    if p_accept_op(p, "(") == 0 {
+        p_set_err(p, "expected ( after IN")
+        return 0
+    }
+    if p_accept_op(p, ")") == 1 {
+        p_set_err(p, "empty IN list")
+        return 0
+    }
+    let elem: i32 = p_parse_expr(p, 0)
+    if p[0].ok == 0 {
+        return 0
+    }
+    let eq: i32 = p_new_expr(p)
+    p[0].arena[eq].kind = EX_BINARY
+    p[0].arena[eq].op = OP_EQ
+    p[0].arena[eq].left = left
+    p[0].arena[eq].right = elem
+    let mut node: i32 = eq
+    while p_accept_op(p, ",") == 1 {
+        let e2: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        let eq2: i32 = p_new_expr(p)
+        p[0].arena[eq2].kind = EX_BINARY
+        p[0].arena[eq2].op = OP_EQ
+        p[0].arena[eq2].left = left
+        p[0].arena[eq2].right = e2
+        let or2: i32 = p_new_expr(p)
+        p[0].arena[or2].kind = EX_BINARY
+        p[0].arena[or2].op = OP_OR
+        p[0].arena[or2].left = node
+        p[0].arena[or2].right = eq2
+        node = or2
+    }
+    if p_accept_op(p, ")") == 0 {
+        p_set_err(p, "expected )")
+        return 0
+    }
+    return node
 }
 
 function p_parse_unary(p: ptr<Parser>) -> i32 {
@@ -329,6 +546,64 @@ function p_parse_primary(p: ptr<Parser>) -> i32 {
         }
         return inner
     }
+    if p_kw(p, "CASE") == 1 {
+        # CASE [base] WHEN cond THEN result [WHEN ...] [ELSE result] END
+        # EX_CASE: left = base (-1 searched), right = first EX_WHEN, col = ELSE
+        # each EX_WHEN: left = next WHEN (-1 ends), right = cond, col = result
+        p_advance(p)
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_CASE
+        p[0].arena[node].left = 0 - 1
+        p[0].arena[node].right = 0 - 1
+        p[0].arena[node].col = 0 - 1
+        if p_kw(p, "WHEN") == 0 {
+            p[0].arena[node].left = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+        }
+        let mut prev: i32 = 0 - 1
+        while p_accept_kw(p, "WHEN") == 1 {
+            let cond: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            if p_accept_kw(p, "THEN") == 0 {
+                p_set_err(p, "expected THEN")
+                return 0
+            }
+            let res: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            let wn: i32 = p_new_expr(p)
+            p[0].arena[wn].kind = EX_WHEN
+            p[0].arena[wn].left = 0 - 1
+            p[0].arena[wn].right = cond
+            p[0].arena[wn].col = res
+            if prev >= 0 {
+                p[0].arena[prev].left = wn
+            } else {
+                p[0].arena[node].right = wn
+            }
+            prev = wn
+        }
+        if prev < 0 {
+            p_set_err(p, "expected WHEN")
+            return 0
+        }
+        if p_accept_kw(p, "ELSE") == 1 {
+            p[0].arena[node].col = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+        }
+        if p_accept_kw(p, "END") == 0 {
+            p_set_err(p, "expected END")
+            return 0
+        }
+        return node
+    }
     if t.kind == TK_WORD {
         # aggregate function?
         if p[0].toks[p[0].pos + 1].kind == TK_OPERATOR and tok_is_op(p[0].toks, p[0].pos + 1, "(") == 1 {
@@ -361,7 +636,74 @@ function p_parse_primary(p: ptr<Parser>) -> i32 {
     return 0
 }
 
+# map a CAST type name to its affinity (SQLite rules: INT* -> INTEGER,
+# CHAR/CLOB/TEXT* -> TEXT, BLOB* -> NUMERIC no-op, REAL/FLOA/DOUB* -> REAL,
+# anything else -> NUMERIC). The name is matched as a prefix, case-insensitively.
+function p_cast_affinity(w: ptr<u8>, n: i32) -> i32 {
+    if n >= 3 and ((w[0] as i32) == 73 or (w[0] as i32) == 105) and ((w[1] as i32) == 78 or (w[1] as i32) == 110) and ((w[2] as i32) == 84 or (w[2] as i32) == 116) {
+        return AFF_INTEGER
+    }
+    if n >= 4 and ((w[0] as i32) == 67 or (w[0] as i32) == 99) and ((w[1] as i32) == 72 or (w[1] as i32) == 104) and ((w[2] as i32) == 65 or (w[2] as i32) == 97) and ((w[3] as i32) == 82 or (w[3] as i32) == 114) {
+        return AFF_TEXT
+    }
+    if n >= 4 and ((w[0] as i32) == 67 or (w[0] as i32) == 99) and ((w[1] as i32) == 76 or (w[1] as i32) == 108) and ((w[2] as i32) == 79 or (w[2] as i32) == 111) and ((w[3] as i32) == 66 or (w[3] as i32) == 98) {
+        return AFF_TEXT
+    }
+    if n >= 4 and ((w[0] as i32) == 84 or (w[0] as i32) == 116) and ((w[1] as i32) == 69 or (w[1] as i32) == 101) and ((w[2] as i32) == 88 or (w[2] as i32) == 120) and ((w[3] as i32) == 84 or (w[3] as i32) == 116) {
+        return AFF_TEXT
+    }
+    if n >= 4 and ((w[0] as i32) == 66 or (w[0] as i32) == 98) and ((w[1] as i32) == 76 or (w[1] as i32) == 108) and ((w[2] as i32) == 79 or (w[2] as i32) == 111) and ((w[3] as i32) == 66 or (w[3] as i32) == 98) {
+        return AFF_NUMERIC
+    }
+    if n >= 4 and ((w[0] as i32) == 82 or (w[0] as i32) == 114) and ((w[1] as i32) == 69 or (w[1] as i32) == 101) and ((w[2] as i32) == 65 or (w[2] as i32) == 97) and ((w[3] as i32) == 76 or (w[3] as i32) == 108) {
+        return AFF_REAL
+    }
+    if n >= 4 and ((w[0] as i32) == 70 or (w[0] as i32) == 102) and ((w[1] as i32) == 76 or (w[1] as i32) == 108) and ((w[2] as i32) == 79 or (w[2] as i32) == 111) and ((w[3] as i32) == 65 or (w[3] as i32) == 97) {
+        return AFF_REAL
+    }
+    if n >= 4 and ((w[0] as i32) == 68 or (w[0] as i32) == 100) and ((w[1] as i32) == 79 or (w[1] as i32) == 111) and ((w[2] as i32) == 85 or (w[2] as i32) == 117) and ((w[3] as i32) == 66 or (w[3] as i32) == 98) {
+        return AFF_REAL
+    }
+    return AFF_NUMERIC
+}
+
 function p_parse_func(p: ptr<Parser>) -> i32 {
+    # CAST(expr AS type) is function-like but has its own grammar
+    if p_kw(p, "CAST") == 1 {
+        p_advance(p)   # CAST
+        if p_accept_op(p, "(") == 0 {
+            p_set_err(p, "expected ( after CAST")
+            return 0
+        }
+        let inner: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        if p_accept_kw(p, "AS") == 0 {
+            p_set_err(p, "expected AS")
+            return 0
+        }
+        let tt: Token = p_peek(p)
+        if tt.kind != TK_WORD {
+            p_set_err(p, "expected type name")
+            return 0
+        }
+        let aff: i32 = p_cast_affinity(tt.raw, tt.len)
+        p_advance(p)   # type word
+        # skip an optional (n[,m]) precision suffix up to the closing paren
+        while p_op(p, ")") == 0 and p_at_end(p) == 0 {
+            p_advance(p)
+        }
+        if p_accept_op(p, ")") == 0 {
+            p_set_err(p, "expected )")
+            return 0
+        }
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_CAST
+        p[0].arena[node].op = aff
+        p[0].arena[node].right = inner
+        return node
+    }
     let fname: string = "NONE"
     if p_kw(p, "COUNT") {
         fname = "COUNT"
@@ -378,6 +720,54 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     if p_kw(p, "MAX") {
         fname = "MAX"
     }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LENGTH") {
+        fname = "LENGTH"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "UPPER") {
+        fname = "UPPER"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LOWER") {
+        fname = "LOWER"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ABS") {
+        fname = "ABS"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ROUND") {
+        fname = "ROUND"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "COALESCE") {
+        fname = "COALESCE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "IFNULL") {
+        fname = "IFNULL"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "NULLIF") {
+        fname = "NULLIF"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "TYPEOF") {
+        fname = "TYPEOF"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SUBSTR") {
+        fname = "SUBSTR"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "INSTR") {
+        fname = "INSTR"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "REPLACE") {
+        fname = "REPLACE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "TRIM") {
+        fname = "TRIM"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LTRIM") {
+        fname = "LTRIM"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "RTRIM") {
+        fname = "RTRIM"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "HEX") {
+        fname = "HEX"
+    }
     if str_eq(fname, "NONE") == 1 {
         p_set_err(p, "unsupported function")
         return 0
@@ -388,43 +778,162 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     p[0].arena[node].kind = EX_FUNC
     # stash the function name so the projection header can show it
     buf_set_str(p[0].arena[node].colname.b, 127, fname)
+    let mut fnc: i32 = 0
     if str_eq(fname, "COUNT") {
-        p[0].arena[node].fnc = FN_COUNT
+        fnc = FN_COUNT
     }
     if str_eq(fname, "SUM") {
-        p[0].arena[node].fnc = FN_SUM
+        fnc = FN_SUM
     }
     if str_eq(fname, "AVG") {
-        p[0].arena[node].fnc = FN_AVG
+        fnc = FN_AVG
     }
     if str_eq(fname, "MIN") {
-        p[0].arena[node].fnc = FN_MIN
+        fnc = FN_MIN
     }
     if str_eq(fname, "MAX") {
-        p[0].arena[node].fnc = FN_MAX
+        fnc = FN_MAX
     }
+    if str_eq(fname, "LENGTH") {
+        fnc = FN_LENGTH
+    }
+    if str_eq(fname, "UPPER") {
+        fnc = FN_UPPER
+    }
+    if str_eq(fname, "LOWER") {
+        fnc = FN_LOWER
+    }
+    if str_eq(fname, "ABS") {
+        fnc = FN_ABS
+    }
+    if str_eq(fname, "ROUND") {
+        fnc = FN_ROUND
+    }
+    if str_eq(fname, "COALESCE") {
+        fnc = FN_COALESCE
+    }
+    if str_eq(fname, "IFNULL") {
+        fnc = FN_IFNULL
+    }
+    if str_eq(fname, "NULLIF") {
+        fnc = FN_NULLIF
+    }
+    if str_eq(fname, "TYPEOF") {
+        fnc = FN_TYPEOF
+    }
+    if str_eq(fname, "SUBSTR") {
+        fnc = FN_SUBSTR
+    }
+    if str_eq(fname, "INSTR") {
+        fnc = FN_INSTR
+    }
+    if str_eq(fname, "REPLACE") {
+        fnc = FN_REPLACE
+    }
+    if str_eq(fname, "TRIM") {
+        fnc = FN_TRIM
+    }
+    if str_eq(fname, "LTRIM") {
+        fnc = FN_LTRIM
+    }
+    if str_eq(fname, "RTRIM") {
+        fnc = FN_RTRIM
+    }
+    if str_eq(fname, "HEX") {
+        fnc = FN_HEX
+    }
+    if fnc == 0 {
+        p_set_err(p, "unsupported function")
+        return 0
+    }
+    p[0].arena[node].fnc = fnc
+    p[0].arena[node].right = 0 - 1
+    p[0].arena[node].col = 0 - 1
+    p[0].arena[node].left = 0 - 1
+    let mut nargs: i32 = 0
     if p_op(p, "*") == 1 {
         let star: i32 = p_new_expr(p)
         p[0].arena[star].kind = EX_STAR
         p[0].arena[node].right = star
+        nargs = 1
         p_advance(p)
-    } else {
-        let arg: i32 = p_parse_expr(p, 0)
-        p[0].arena[node].right = arg
+    } elif p_kw(p, "DISTINCT") == 1 {
+        p_advance(p)   # DISTINCT
+        if fnc < FN_COUNT or fnc > FN_MAX {
+            p_set_err(p, "DISTINCT is not allowed in a non-aggregate function")
+            return 0
+        }
+        p[0].arena[node].op = 1   # distinct flag (Expr.op is free for EX_FUNC)
+        # parse exactly one argument; the trailing ) is consumed below
+        let a1: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        p[0].arena[node].right = a1
+        nargs = 1
+        if p_accept_op(p, ",") == 1 {
+            p_set_err(p, "DISTINCT aggregates must have exactly one argument")
+            return 0
+        }
+    } elif p_accept_op(p, ")") == 0 {
+        let a1: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        p[0].arena[node].right = a1
+        nargs = 1
+        if p_accept_op(p, ",") == 1 {
+            let a2: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            p[0].arena[node].col = a2
+            nargs = 2
+            if p_accept_op(p, ",") == 1 {
+                let a3: i32 = p_parse_expr(p, 0)
+                if p[0].ok == 0 {
+                    return 0
+                }
+                p[0].arena[node].left = a3
+                nargs = 3
+            }
+        }
+    }
+    # MIN/MAX with 2+ args are the scalar min()/max() functions
+    if (fnc == FN_MIN or fnc == FN_MAX) and nargs >= 2 {
+        if fnc == FN_MIN {
+            p[0].arena[node].fnc = FN_MIN2
+        } else {
+            p[0].arena[node].fnc = FN_MAX2
+        }
     }
     if p_accept_op(p, ")") == 0 {
         p_set_err(p, "expected )")
+        return 0
     }
     return node
 }
 
-# does this expression tree contain an aggregate function node?
-# (local copy of dbtypes.expr_has_func — parser cannot import dbtypes, which
-# imports the parser)
+# does this expression tree contain an aggregate function node? Scalar
+# functions never mark a query as aggregate, but an aggregate may hide inside
+# their arguments (coalesce(sum(x), 0)). (local copy of dbtypes.expr_has_func
+# — parser cannot import dbtypes, which imports the parser)
 function p_expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
     let e: Expr = p[0].arena[eidx]
     if e.kind == EX_FUNC {
-        return 1
+        if e.fnc >= 1 and e.fnc <= 5 {
+            return 1
+        }
+        if e.right >= 0 and p_expr_has_func(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and p_expr_has_func(p, e.col) == 1 {
+            return 1
+        }
+        if e.left >= 0 and p_expr_has_func(p, e.left) == 1 {
+            return 1
+        }
+        return 0
     }
     if e.kind == EX_BINARY {
         if p_expr_has_func(p, e.left) == 1 {
@@ -432,8 +941,29 @@ function p_expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
         }
         return p_expr_has_func(p, e.right)
     }
-    if e.kind == EX_UNARY {
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
         return p_expr_has_func(p, e.right)
+    }
+    if e.kind == EX_CASE {
+        if e.left >= 0 and p_expr_has_func(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and p_expr_has_func(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and p_expr_has_func(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_WHEN {
+        if e.left >= 0 and p_expr_has_func(p, e.left) == 1 {
+            return 1
+        }
+        if p_expr_has_func(p, e.right) == 1 {
+            return 1
+        }
+        return p_expr_has_func(p, e.col)
     }
     return 0
 }
@@ -829,6 +1359,11 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
 function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     p_advance(p)   # SELECT
     s[0].kind = ST_SELECT
+    if p_accept_kw(p, "DISTINCT") == 1 {
+        s[0].select.is_distinct = 1
+    } elif p_accept_kw(p, "ALL") == 1 {
+        # ALL is the default; nothing to do
+    }
     let mut ncols: i32 = 0
     let mut saw_star: i32 = 0
     while true {

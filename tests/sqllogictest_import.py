@@ -31,23 +31,20 @@ import sys
 # sql features flow-sqlite does not implement; a record mentioning any of them
 # is dropped. Applied case-insensitively to the whole SQL text.
 UNSUPPORTED = [
-    r"\bCASE\b", r"\bBETWEEN\b", r"\bLIKE\b", r"\bGLOB\b", r"\bREGEXP\b",
-    r"\bIS\s+(NOT\s+)?NULL\b", r"\bIN\s*\(", r"\bEXISTS\b", r"\bDISTINCT\b",
+    # CASE / BETWEEN / LIKE / GLOB / IS [NOT] NULL / IN (list) / DISTINCT /
+    # CAST / scalar functions are all implemented since milestone 6 — only
+    # the constructs below remain unsupported
+    r"\bREGEXP\b", r"\bEXISTS\b",
     r"\bUNION\b", r"\bINTERSECT\b", r"\bEXCEPT\b", r"\bVIEW\b",
-    r"\bCOLLATE\b", r"\bCAST\s*\(", r"\bDEFAULT\b", r"\bAUTOINCREMENT\b",
+    r"\bCOLLATE\b", r"\bDEFAULT\b", r"\bAUTOINCREMENT\b",
     r"\bFOREIGN\s+KEY\b", r"\bREFERENCES\b", r"\bCHECK\s*\(",
     r"\bTOTAL\s*\(", r"\bGROUP_CONCAT\s*\(", r"\bCOUNT\s*\(\s*DISTINCT",
-    # scalar functions we don't ship (MIN/MAX are supported aggregates)
-    r"\b(?:ABS|ROUND|LENGTH|SUBSTR|UPPER|LOWER|TRIM|LTRIM|RTRIM|COALESCE|"
-    r"NULLIF|HEX|QUOTE|ZEROBLEN|RANDOM|RANDOMBLOB)",
+    # scalar functions we don't ship (MIN/MAX with 2+ args are supported)
+    r"\b(?:QUOTE|ZEROBLEN|RANDOM|RANDOMBLOB)",
     # subqueries: SELECT nested inside parentheses
     r"\(\s*SELECT\b",
-    # ordinal ORDER BY (ORDER BY 1 sorts by a constant in flow-sqlite)
-    r"ORDER\s+BY\s+\d",
     # LIMIT offset form (flow-sqlite parses a single LIMIT value)
     r"LIMIT\s+\d+\s*,",
-    # SELECT ALL modifier (not implemented)
-    r"\bSELECT\s+ALL\b",
     # table aliases in FROM (flow-sqlite parses table names only): any `AS
     # name` after the FROM keyword is a table alias, e.g. `FROM t AS a`,
     # `FROM ( t AS a JOIN u AS b )` — column aliases only occur before FROM

@@ -27,6 +27,9 @@ export const EX_BINARY: i32 = 2
 export const EX_UNARY: i32 = 3
 export const EX_FUNC: i32 = 4
 export const EX_STAR: i32 = 5
+export const EX_CASE: i32 = 6
+export const EX_WHEN: i32 = 7
+export const EX_CAST: i32 = 8
 
 # ---- Binary operator codes ----
 export const OP_ADD: i32 = 1
@@ -41,13 +44,47 @@ export const OP_GT: i32 = 9
 export const OP_GE: i32 = 10
 export const OP_AND: i32 = 11
 export const OP_OR: i32 = 12
+export const OP_LIKE: i32 = 13
+export const OP_GLOB: i32 = 14
+export const OP_IS: i32 = 15
+export const OP_ISNOT: i32 = 16
+export const OP_MOD: i32 = 17
 
-# ---- Aggregate functions ----
+# ---- Aggregate functions (fnc <= FN_MAX are aggregates) ----
 export const FN_COUNT: i32 = 1
 export const FN_SUM: i32 = 2
 export const FN_AVG: i32 = 3
 export const FN_MIN: i32 = 4
 export const FN_MAX: i32 = 5
+
+# ---- Scalar functions (fnc >= 100 are scalar, never aggregates) ----
+export const FN_LENGTH: i32 = 100
+export const FN_UPPER: i32 = 101
+export const FN_LOWER: i32 = 102
+export const FN_ABS: i32 = 103
+export const FN_ROUND: i32 = 104
+export const FN_COALESCE: i32 = 105
+export const FN_IFNULL: i32 = 106
+export const FN_NULLIF: i32 = 107
+export const FN_TYPEOF: i32 = 108
+export const FN_SUBSTR: i32 = 109
+export const FN_INSTR: i32 = 110
+export const FN_REPLACE: i32 = 111
+export const FN_TRIM: i32 = 112
+export const FN_LTRIM: i32 = 113
+export const FN_RTRIM: i32 = 114
+export const FN_HEX: i32 = 115
+export const FN_MIN2: i32 = 116
+export const FN_MAX2: i32 = 117
+
+# EX_CASE encodes the branch chain in the fixed 9-field Expr:
+#   left  = base expr index, or -1 for a searched CASE
+#   right = index of the first EX_WHEN node in the chain
+#   col   = ELSE expr index, or -1 if none
+# Each EX_WHEN node: left = next WHEN (-1 ends the chain), right = condition,
+# col = result.
+# EX_CAST: right = inner expr, op = target affinity (AFF_*).
+# EX_FUNC (scalar): right = arg 1, col = arg 2 (-1 none), left = arg 3 (-1 none).
 
 export struct NameBuf {
     b: array<u8, 128>
@@ -119,7 +156,8 @@ export struct SelectStmt {
     order_cap: i32,
     has_limit: i32,
     limit: i64,
-    is_agg: i32
+    is_agg: i32,
+    is_distinct: i32
 }
 
 export struct DropStmt {

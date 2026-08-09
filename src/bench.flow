@@ -114,13 +114,13 @@ function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> 
         instrs: null, instr_cap: 0, n_instr: 0, lits: null, lits_cap: 0, n_lits: 0,
         ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_cap: 0,
         has_limit: 0, limit: 0, nagg: 0, aggfnc: null, aggarg: null, aggstar: null,
-        agg_cap: 0, is_grouped: 0
+        aggdist: null, agg_cap: 0, is_grouped: 0, is_distinct: sel.is_distinct
     }
     if compile_select(&p, db, sel, ti, &prog) != 0 {
         printf("COMPILE ERR %s\n", name)
         return 1
     }
-    let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0 }
+    let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0, dists: null, dist_caps: null, dist_cnt: null, dist_meta_cap: 0 }
 
     # --- time the tree-walking evaluator (full calls) ---
     let t0: i64 = flow_rt_monotonic_ns()
@@ -219,6 +219,10 @@ function main() -> i32 {
     fail = fail + bench_one(dbp, "SELECT COUNT(*), SUM(qty), AVG(qty) FROM t", 1000, "aggregates")
     fail = fail + bench_one(dbp, "SELECT item, SUM(qty), COUNT(*) FROM t GROUP BY item", 1000, "group by")
     fail = fail + bench_one(dbp, "SELECT item FROM t GROUP BY item HAVING SUM(qty) > 200 ORDER BY item DESC", 500, "having + order")
+    fail = fail + bench_one(dbp, "SELECT item, qty % 7 FROM t", 200, "mod op")
+    fail = fail + bench_one(dbp, "SELECT COUNT(DISTINCT tag), COUNT(DISTINCT qty % 10) FROM t", 500, "distinct agg")
+    fail = fail + bench_one(dbp, "SELECT item FROM t ORDER BY 1", 200, "order by ordinal")
+    fail = fail + bench_one(dbp, "SELECT DISTINCT qty % 5 FROM t ORDER BY 1", 500, "distinct expr order")
     db_close(dbp)
     if fail != 0 {
         printf("BENCH FAILED (%lld mismatches)\n", fail as i64)
