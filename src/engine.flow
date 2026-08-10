@@ -49,6 +49,7 @@ import sqlite.dbtypes {
     db_init, db_set_err, find_table, find_index, find_view,
     to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
     resolve_expr_cols, resolve_select, resolve_select_full, ord_target,
+    star_range, limit_apply,
     sel_tree_has_join, db_temp_make, db_temp_make_schema, db_drop_temps,
     row_alloc, row_free, row_clone, row_ensure_cells, rowarr_grow, rowarr_free,
     rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow,
@@ -2326,8 +2327,11 @@ function select_width(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i
     let mut c: i32 = 0
     while c < sel.col_count {
         if sel.cols[c].is_star == 1 and ntis > 0 {
-            let mut t: i32 = 0
-            while t < ntis {
+            let mut st0: i32 = 0
+            let mut st1: i32 = 0
+            star_range(db, sel, c, tis, ntis, &st0, &st1)
+            let mut t: i32 = st0
+            while t < st1 {
                 w = w + db[0].tables[tis[t]].col_count
                 t = t + 1
             }
@@ -2526,13 +2530,11 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
             prev = di
             di = di + 1
         }
-        let mut outn2: i32 = nkept
-        if sel.has_limit == 1 and sel.limit < outn2 as i64 {
-            outn2 = sel.limit as i32
-        }
+        let mut skip2: i32 = 0
+        let mut outn2: i32 = limit_apply(sel, nkept, &skip2)
         let mut o2: i32 = 0
         while o2 < outn2 {
-            rbuf_put(res, o2, built[kept[o2]], width)
+            rbuf_put(res, o2, built[kept[skip2 + o2]], width)
             o2 = o2 + 1
         }
         mem_free(kept as ptr<void>)
@@ -2541,22 +2543,23 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
         nres[0] = outn2
         return 0
     }
-    # LIMIT
-    let mut outn: i32 = nsel
-    if sel.has_limit == 1 and sel.limit < outn as i64 {
-        outn = sel.limit as i32
-    }
+    # LIMIT/OFFSET
+    let mut skip: i32 = 0
+    let mut outn: i32 = limit_apply(sel, nsel, &skip)
     # project
     let mut o: i32 = 0
     while o < outn {
-        let ridx: i32 = sel_idx[order[o]]
+        let ridx: i32 = sel_idx[order[skip + o]]
         let mut out: Row = row_alloc(width)
         let mut ci: i32 = 0
         let mut c: i32 = 0
         while c < sel.col_count {
             if sel.cols[c].is_star == 1 and ntis > 0 {
-                let mut t: i32 = 0
-                while t < ntis {
+                let mut st0: i32 = 0
+                let mut st1: i32 = 0
+                star_range(db, sel, c, tis, ntis, &st0, &st1)
+                let mut t: i32 = st0
+                while t < st1 {
                     let mut k: i32 = 0
                     while k < db[0].tables[tis[t]].col_count {
                         out.cells[ci] = src_rows[ridx].cells[bases[t] + k]
@@ -2827,23 +2830,20 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
             prev = di
             di = di + 1
         }
-        outn = nkept
-        if sel.has_limit == 1 and sel.limit < outn as i64 {
-            outn = sel.limit as i32
-        }
+        let mut skipk: i32 = 0
+        outn = limit_apply(sel, nkept, &skipk)
         let mut on: i32 = 0
         while on < outn {
-            rbuf_put(res, on, out[kept[on]], width)
+            rbuf_put(res, on, out[kept[skipk + on]], width)
             on = on + 1
         }
         mem_free(kept as ptr<void>)
     } else {
-        if sel.has_limit == 1 and sel.limit < outn as i64 {
-            outn = sel.limit as i32
-        }
+        let mut skipo: i32 = 0
+        outn = limit_apply(sel, outn, &skipo)
         let mut o: i32 = 0
         while o < outn {
-            rbuf_put(res, o, out[o], width)
+            rbuf_put(res, o, out[skipo + o], width)
             o = o + 1
         }
     }
@@ -3178,8 +3178,11 @@ function print_result(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i
     let mut c: i32 = 0
     while c < sel.col_count {
         if sel.cols[c].is_star == 1 and ntis > 0 {
-            let mut t: i32 = 0
-            while t < ntis {
+            let mut st0: i32 = 0
+            let mut st1: i32 = 0
+            star_range(db, sel, c, tis, ntis, &st0, &st1)
+            let mut t: i32 = st0
+            while t < st1 {
                 out_cols = out_cols + db[0].tables[tis[t]].col_count
                 t = t + 1
             }
@@ -3194,8 +3197,11 @@ function print_result(db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i
     let mut ch: i32 = 0
     while ch < sel.col_count {
         if sel.cols[ch].is_star == 1 and ntis > 0 {
-            let mut t: i32 = 0
-            while t < ntis {
+            let mut st2: i32 = 0
+            let mut st3: i32 = 0
+            star_range(db, sel, ch, tis, ntis, &st2, &st3)
+            let mut t: i32 = st2
+            while t < st3 {
                 let mut k: i32 = 0
                 while k < db[0].tables[tis[t]].col_count {
                     let nb: NameBuf = db[0].tables[tis[t]].cols[k].name
@@ -3693,7 +3699,7 @@ function compound_arm_width(db: ptr<Database>, p: ptr<Parser>, arm: SelectStmt, 
 
 # apply the last arm's ORDER BY (ordinals or output-column names) and LIMIT to
 # the merged rows: validate the terms, sort an index array, emit into res.
-function compound_order_limit(p: ptr<Parser>, db: ptr<Database>, arm0: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, last_order: i32, last_oc: i32, last_oe: ptr<i32>, last_od: ptr<i32>, last_limit: i32, last_lim: i64, merged: ptr<ResultBuf>, nm: i32, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+function compound_order_limit(p: ptr<Parser>, db: ptr<Database>, arm0: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, last_order: i32, last_oc: i32, last_oe: ptr<i32>, last_od: ptr<i32>, last_limit: i32, last_lim: i64, last_off: i32, last_ofs: i64, merged: ptr<ResultBuf>, nm: i32, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     nres[0] = 0
     let w: i32 = compound_arm_width(db, p, arm0, tis, bases, &ntis)
     if w < 0 {
@@ -3720,8 +3726,11 @@ function compound_order_limit(p: ptr<Parser>, db: ptr<Database>, arm0: SelectStm
                 let mut pos: i32 = 0
                 while c < arm0.col_count and found < 0 {
                     if arm0.cols[c].is_star == 1 and ntis > 0 {
-                        let mut tt: i32 = 0
-                        while tt < ntis and found < 0 {
+                        let mut st4: i32 = 0
+                        let mut st5: i32 = 0
+                        star_range(db, arm0, c, tis, ntis, &st4, &st5)
+                        let mut tt: i32 = st4
+                        while tt < st5 and found < 0 {
                             let mut kk: i32 = 0
                             while kk < db[0].tables[tis[tt]].col_count and found < 0 {
                                 if buf_eq_ci(e.colname.b, db[0].tables[tis[tt]].cols[kk].name.b) == 1 {
@@ -3782,13 +3791,24 @@ function compound_order_limit(p: ptr<Parser>, db: ptr<Database>, arm0: SelectStm
             }
             a = a + 1
         }
+        let mut skipc: i32 = 0
+        if last_off == 1 and last_ofs > 0 {
+            if last_ofs >= nm as i64 {
+                nres[0] = 0
+                mem_free(order as ptr<void>)
+                mem_free(outs as ptr<void>)
+                return 0
+            }
+            skipc = last_ofs as i32
+            nm = nm - last_ofs as i32
+        }
         let mut lim: i32 = nm
         if last_limit == 1 and last_lim < lim as i64 {
             lim = last_lim as i32
         }
         let mut k2: i32 = 0
         while k2 < lim {
-            rbuf_put(res, k2, merged[0].rows[order[k2]], w)
+            rbuf_put(res, k2, merged[0].rows[order[skipc + k2]], w)
             k2 = k2 + 1
         }
         nres[0] = lim
@@ -3796,14 +3816,23 @@ function compound_order_limit(p: ptr<Parser>, db: ptr<Database>, arm0: SelectStm
         mem_free(outs as ptr<void>)
         return 0
     }
-    # no ORDER BY: plain LIMIT (SQLite keeps the merge order)
+    # no ORDER BY: plain LIMIT/OFFSET (SQLite keeps the merge order)
+    let mut skipd: i32 = 0
+    if last_off == 1 and last_ofs > 0 {
+        if last_ofs >= nm as i64 {
+            nres[0] = 0
+            return 0
+        }
+        skipd = last_ofs as i32
+        nm = nm - last_ofs as i32
+    }
     let mut lim2: i32 = nm
     if last_limit == 1 and last_lim < lim2 as i64 {
         lim2 = last_lim as i32
     }
     let mut k3: i32 = 0
     while k3 < lim2 {
-        rbuf_put(res, k3, merged[0].rows[k3], w)
+        rbuf_put(res, k3, merged[0].rows[skipd + k3], w)
         k3 = k3 + 1
     }
     nres[0] = lim2
@@ -3867,6 +3896,8 @@ export function exec_compound(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt
     let last_od: ptr<i32> = last.order_descs
     let last_limit: i32 = last.has_limit
     let last_lim: i64 = last.limit
+    let last_off: i32 = last.has_offset
+    let last_ofs: i64 = last.offset
     # per-arm working set: result buffers + row counts + resolved width info
     let mut arms: ptr<ResultBuf> = malloc((n as i64) * SZ_RBUF) as ptr<ResultBuf>
     let mut counts: ptr<i32> = i32arr_alloc(n)
@@ -3982,11 +4013,11 @@ export function exec_compound(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt
     mem_free(widths as ptr<void>)
     let mut rc2: i32 = 0
     if mode == 1 {
-        rc2 = compound_order_limit(p, db, arm0, tis, ntis, bases, last_order, last_oc, last_oe, last_od, last_limit, last_lim, &merged, nm, res, nres)
+        rc2 = compound_order_limit(p, db, arm0, tis, ntis, bases, last_order, last_oc, last_oe, last_od, last_limit, last_lim, last_off, last_ofs, &merged, nm, res, nres)
     } else {
         let mut scratch: ResultBuf = rbuf_new()
         let mut nr: i32 = 0
-        rc2 = compound_order_limit(p, db, arm0, tis, ntis, bases, last_order, last_oc, last_oe, last_od, last_limit, last_lim, &merged, nm, &scratch, &nr)
+        rc2 = compound_order_limit(p, db, arm0, tis, ntis, bases, last_order, last_oc, last_oe, last_od, last_limit, last_lim, last_off, last_ofs, &merged, nm, &scratch, &nr)
         if rc2 == 0 {
             print_result(db, arm0, tis, ntis, bases, &scratch, nr)
         }

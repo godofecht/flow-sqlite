@@ -141,7 +141,8 @@ export struct SelCol {
     is_star: i32,
     is_agg: i32,
     expr: i32,
-    out: NameBuf
+    out: NameBuf,
+    star_tab: NameBuf    # qualifier of a t.* star (empty = expand all tables)
 }
 
 export struct CreateStmt {
@@ -192,6 +193,9 @@ export struct SelectStmt {
     has_from: i32,
     from_subq: ptr<i32>,    # parallel to from_tables: -1 = table name, else Parser.subs index
     from_subq_cap: i32,
+    from_alias: ptr<NameBuf>,  # parallel to from_tables: per-entry alias
+                               # (empty = none); qualifiers match the alias
+    from_alias_cap: i32,
     has_where: i32,
     where_expr: i32,
     has_group: i32,
@@ -207,6 +211,8 @@ export struct SelectStmt {
     order_cap: i32,
     has_limit: i32,
     limit: i64,
+    has_offset: i32,
+    offset: i64,
     is_agg: i32,
     is_distinct: i32,
     cte_count: i32,         # WITH name AS (subquery) list attached to this SELECT

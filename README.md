@@ -66,10 +66,44 @@ backed by implicit `sqlite_autoindex_*` unique b-trees (named exactly like
 real SQLite). `INSERT ... VALUES (...), (...)` multi-row forms (atomic per
 statement — a failing tuple aborts the whole insert) and `INSERT ... DEFAULT
 VALUES` are supported, and a `sqlite_master` pseudo-table now exposes the
-catalog (type/name/tbl_name/rootpage/sql) for introspection. Nothing binds to
-the C `sqlite3` library: every token, AST node, instruction, record byte,
+catalog (type/name/tbl_name/rootpage/sql) for introspection. Milestone 10
+(this tag): **FROM table aliases and LIMIT/OFFSET** — `FROM t AS a` and
+SQLite's implicit `FROM t a` aliases, table-qualified column references
+(`a.x`) and qualified stars (`a.*`) that expand only that table's columns,
+alias-aware resolution in WHERE/GROUP BY/HAVING/ORDER BY, joins, subqueries
+and set operations (with the real table name hidden behind an alias, exactly
+like SQLite), plus `LIMIT n OFFSET m` and the legacy `LIMIT m, n` form
+applied after sorting, in subqueries, and on compound SELECTs. Nothing binds
+to the C `sqlite3` library: every token, AST node, instruction, record byte,
 journal record, index key, joined row, subquery result, view body, and page
 is Flow code.
+
+### Table aliases and LIMIT/OFFSET (milestone 10)
+
+**FROM aliases** are a per-entry parallel array on the SelectStmt
+(`from_alias`, empty = none): the parser accepts `AS name` and SQLite's
+implicit `FROM t name` form (guarded against clause keywords, so `FROM t
+WHERE ...` is not misread as an alias). Resolution is alias-aware everywhere
+through one choke point — `resolve_select_full` passes `from_alias` into
+`resolve_expr_cols_multi`, whose qualifier match tries the alias first and
+the real table name only when the entry is unaliased, so `SELECT t.a FROM t
+AS a` fails with "no such column" exactly like SQLite. Subquery aliases
+reuse the same machinery (they already lived in `from_tables`).
+
+**Qualified stars** (`a.*`) carry the qualifier on the SelCol
+(`star_tab`). A `star_range` helper resolves a star to the FROM-index range
+it expands to (one entry for a qualified star, all entries for `*`), and
+all twelve expansion sites — width calcs, row copies, headers, ORDER BY
+ordinals, compound arm widths, and the VDBE compiler (single-table, where
+the qualifier must name the table or its alias) — funnel through it.
+Unknown qualifiers are rejected at resolution time with "no such table".
+
+**LIMIT/OFFSET** parse `LIMIT n OFFSET m` and the legacy `LIMIT m, n`
+(offset m, limit n). A `limit_apply(sel, count, &skip)` helper computes the
+kept count and the first kept row; every executor — tree-walker, VDBE, and
+the compound merge (whose ORDER BY/LIMIT/OFFSET come from the last arm) —
+applies the skip before copying, so offset semantics are uniform: rows
+`[offset, offset + limit)`, 0 rows when the offset is past the end.
 
 ### Constraints (milestone 9)
 
@@ -528,7 +562,7 @@ tree-walker before timing.
   CONFLICT` clauses, `CURRENT_TIMESTAMP` defaults (needs a wall clock).
 - **Compound depth.** `INTERSECT ALL` / `EXCEPT ALL` (implemented, but the
   system sqlite3 here rejects the syntax so the corpus skips them);
-  per-arm aggregates; table aliases in FROM.
+  per-arm aggregates.
 - **Query planning.** Multi-column index prefix matches (`WHERE a = 1 AND
   b = 2` on `(a, b)`), which `idx_restrict` currently falls back to a full
   scan for; index-ordered GROUP BY plans; choosing the hash-join side by
