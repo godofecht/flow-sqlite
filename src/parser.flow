@@ -24,12 +24,14 @@ import sqlite.ast {
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER,
     ALTER_RENAME_TABLE, ALTER_ADD_COLUMN, ALTER_RENAME_COLUMN, ALTER_DROP_COLUMN,
+    OR_NONE, OR_REPLACE, OR_IGNORE, OR_ABORT, OR_FAIL, OR_ROLLBACK,
+    CONFLICT_NONE, CONFLICT_NOTHING, CONFLICT_UPDATE,
     SET_UNION_ALL, SET_UNION, SET_INTERSECT_ALL, SET_INTERSECT,
     SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
     EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
-    OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
+    OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT, OP_CONCAT,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
@@ -437,6 +439,9 @@ function op_prec(op: i32) -> i32 {
     if op == OP_MUL or op == OP_DIV or op == OP_MOD {
         return 5
     }
+    if op == OP_CONCAT {
+        return 6
+    }
     return 0
 }
 
@@ -455,6 +460,9 @@ function op_from_op_tok(p: ptr<Parser>) -> i32 {
     }
     if p_op(p, "%") {
         return OP_MOD
+    }
+    if p_op(p, "||") {
+        return OP_CONCAT
     }
     if p_op(p, "=") {
         return OP_EQ
@@ -2248,6 +2256,28 @@ function parse_drop(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
 
 function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     p_advance(p)   # INSERT
+    # INSERT OR <REPLACE|IGNORE|ABORT|FAIL|ROLLBACK> INTO ...
+    if p_accept_kw(p, "OR") == 1 {
+        if p_kw(p, "REPLACE") == 1 {
+            s[0].insert.or_clause = OR_REPLACE
+            p_advance(p)
+        } elif p_kw(p, "IGNORE") == 1 {
+            s[0].insert.or_clause = OR_IGNORE
+            p_advance(p)
+        } elif p_kw(p, "ABORT") == 1 {
+            s[0].insert.or_clause = OR_ABORT
+            p_advance(p)
+        } elif p_kw(p, "FAIL") == 1 {
+            s[0].insert.or_clause = OR_FAIL
+            p_advance(p)
+        } elif p_kw(p, "ROLLBACK") == 1 {
+            s[0].insert.or_clause = OR_ROLLBACK
+            p_advance(p)
+        } else {
+            p_set_err(p, "expected REPLACE, IGNORE, ABORT, FAIL, or ROLLBACK")
+            return 0
+        }
+    }
     if p_accept_kw(p, "INTO") == 0 {
         p_set_err(p, "expected INTO")
         return 0
@@ -2352,6 +2382,77 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         break
     }
     s[0].insert.val_count = nvals
+    # INSERT ... ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE ...]
+    if p_accept_kw(p, "ON") == 1 {
+        if p_accept_kw(p, "CONFLICT") == 0 {
+            p_set_err(p, "expected CONFLICT")
+            return 0
+        }
+        # optional conflict target: ON CONFLICT (col, ...)
+        if p_accept_op(p, "(") == 1 {
+            while true {
+                namearr_grow(&s[0].insert.conf_cols, &s[0].insert.conf_cap, s[0].insert.conf_count + 1)
+                if p_read_name(p, s[0].insert.conf_cols[s[0].insert.conf_count].b, 127) == 0 {
+                    return 0
+                }
+                s[0].insert.conf_count = s[0].insert.conf_count + 1
+                if p_accept_op(p, ",") == 1 {
+                    continue
+                }
+                break
+            }
+            if p_accept_op(p, ")") == 0 {
+                p_set_err(p, "expected )")
+                return 0
+            }
+        }
+        if p_accept_kw(p, "DO") == 0 {
+            p_set_err(p, "expected DO")
+            return 0
+        }
+        if p_accept_kw(p, "NOTHING") == 1 {
+            s[0].insert.on_conflict = CONFLICT_NOTHING
+        } elif p_accept_kw(p, "UPDATE") == 1 {
+            s[0].insert.on_conflict = CONFLICT_UPDATE
+            if p_accept_kw(p, "SET") == 0 {
+                p_set_err(p, "expected SET")
+                return 0
+            }
+            let mut nu: i32 = 0
+            while true {
+                name_i32_grow(&s[0].insert.upd_cols, &s[0].insert.upd_exprs, &s[0].insert.upd_cap, nu + 1)
+                if p_read_name(p, s[0].insert.upd_cols[nu].b, 127) == 0 {
+                    return 0
+                }
+                if p_accept_op(p, "=") == 0 {
+                    p_set_err(p, "expected =")
+                    return 0
+                }
+                let e: i32 = p_parse_expr(p, 0)
+                if p[0].ok == 0 {
+                    return 0
+                }
+                s[0].insert.upd_exprs[nu] = e
+                nu = nu + 1
+                if p_accept_op(p, ",") == 1 {
+                    continue
+                }
+                break
+            }
+            s[0].insert.upd_count = nu
+            if p_accept_kw(p, "WHERE") == 1 {
+                let w: i32 = p_parse_expr(p, 0)
+                if p[0].ok == 0 {
+                    return 0
+                }
+                s[0].insert.upd_where = w
+                s[0].insert.has_upd_where = 1
+            }
+        } else {
+            p_set_err(p, "expected NOTHING or UPDATE")
+            return 0
+        }
+    }
     return 1
 }
 

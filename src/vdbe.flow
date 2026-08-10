@@ -19,7 +19,7 @@
 
 import sqlite.value {
     Value, v_null, v_int, v_real, v_compare, v_truth,
-    v_like, v_glob, v_cast, v_scalar_apply, buf_eq_ci,
+    v_like, v_glob, v_cast, v_scalar_apply, v_scalar_concat, buf_eq_ci,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL
 }
 import sqlite.dbtypes {
@@ -1064,9 +1064,12 @@ function vm_binary(op: i32, l: Value, r: Value) -> Value {
         }
         return v_int(res as i64)
     }
-    # arithmetic
+    # arithmetic (and || concatenation, which shares the NULL propagation)
     if l.t == TYPE_NULL or r.t == TYPE_NULL {
         return v_null()
+    }
+    if op == OP_CONCAT {
+        return v_scalar_concat(l, r)
     }
     let ln: Value = to_number(l)
     let rn: Value = to_number(r)
@@ -1414,9 +1417,9 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
         let ins: Instr = prog[0].instrs[vm[0].pc]
         let op: i32 = ins.op
         # arithmetic/comparison/logic share the AST opcode values (1..12),
-        # plus OP_MOD (17, after the LIKE/GLOB/IS block); checked first since
-        # expression-heavy queries issue them most
-        if (op >= OP_ADD and op <= OP_OR) or op == OP_MOD {
+        # plus OP_MOD (17) and OP_CONCAT (18, after the LIKE/GLOB/IS block);
+        # checked first since expression-heavy queries issue them most
+        if (op >= OP_ADD and op <= OP_OR) or op == OP_MOD or op == OP_CONCAT {
             let r: Value = stk_pop(vm)
             let l: Value = stk_pop(vm)
             stk_push(vm, vm_binary(op, l, r))

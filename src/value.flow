@@ -1168,6 +1168,52 @@ function v_text_of(v: Value, buf: ptr<u8>) -> i32 {
     return v_format(v, buf, 63)
 }
 
+# SQLite `||` concatenation: NULL with anything is NULL; otherwise both
+# operands render as text (numbers like the CLI) and are joined. Matches
+# sqlite3's concatFunc (text/binary affinity on both operands).
+export function v_scalar_concat(a: Value, b: Value) -> Value {
+    if a.t == TYPE_NULL or b.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut buf: array<u8, 128> = []
+    let mut n: i32 = 0
+    let mut ia: i32 = 0
+    if a.t == TYPE_TEXT {
+        let alen: i32 = a.tlen
+        while ia < alen and n < 127 {
+            buf[n] = a.txt[ia]
+            n = n + 1
+            ia = ia + 1
+        }
+    } else {
+        let mut ab: array<u8, 64> = []
+        let an: i32 = v_format(a, ab, 63)
+        while ia < an and n < 127 {
+            buf[n] = ab[ia]
+            n = n + 1
+            ia = ia + 1
+        }
+    }
+    let mut ib: i32 = 0
+    if b.t == TYPE_TEXT {
+        let blen: i32 = b.tlen
+        while ib < blen and n < 127 {
+            buf[n] = b.txt[ib]
+            n = n + 1
+            ib = ib + 1
+        }
+    } else {
+        let mut bb: array<u8, 64> = []
+        let bn: i32 = v_format(b, bb, 63)
+        while ib < bn and n < 127 {
+            buf[n] = bb[ib]
+            n = n + 1
+            ib = ib + 1
+        }
+    }
+    return v_text(buf, 0, n)
+}
+
 # SQLite substr(X, Y, Z) — byte-based, 1-indexed; the p1/p2 juggling from
 # func.c (substrFunc) reproduced exactly (verified against sqlite3 edge cases)
 export function v_scalar_substr(v: Value, y: i64, z: i64, has_z: i32) -> Value {

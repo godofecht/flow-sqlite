@@ -229,6 +229,9 @@ export function tokenize(sql: string, toks: ptr<Token>, max_toks: i32) -> i32 {
                     # <> is a single not-equal operator
                     len = 2
                 }
+            } elif c == 124 and p[i + 1] as i32 == 124 {
+                # || is a single concatenation operator
+                len = 2
             }
             let mut t: Token = empty_token()
             t.kind = TK_OPERATOR

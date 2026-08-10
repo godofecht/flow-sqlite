@@ -29,6 +29,21 @@ export const ALTER_ADD_COLUMN: i32 = 2
 export const ALTER_RENAME_COLUMN: i32 = 3
 export const ALTER_DROP_COLUMN: i32 = 4
 
+# ---- INSERT conflict resolution (milestone 12) ----
+# INSERT OR <res> INTO ... : the on-conflict behavior for any unique/rowid
+# violation (SQLite's ON CONFLICT clause algorithms)
+export const OR_NONE: i32 = 0
+export const OR_REPLACE: i32 = 1
+export const OR_IGNORE: i32 = 2
+export const OR_ABORT: i32 = 3
+export const OR_FAIL: i32 = 4
+export const OR_ROLLBACK: i32 = 5
+
+# INSERT ... ON CONFLICT [(cols)] DO NOTHING / DO UPDATE SET ...
+export const CONFLICT_NONE: i32 = 0
+export const CONFLICT_NOTHING: i32 = 1
+export const CONFLICT_UPDATE: i32 = 2
+
 # ---- Compound SELECT set operators (milestone 8) ----
 # A compound select is a flat list of arms: arm 0 is the SelectStmt itself;
 # for each arm i >= 1, set_ops[i-1] is the operator joining arm i-1 to arm i
@@ -78,6 +93,7 @@ export const OP_GLOB: i32 = 14
 export const OP_IS: i32 = 15
 export const OP_ISNOT: i32 = 16
 export const OP_MOD: i32 = 17
+export const OP_CONCAT: i32 = 18
 
 # ---- Aggregate functions (fnc <= FN_MAX are aggregates) ----
 export const FN_COUNT: i32 = 1
@@ -189,7 +205,19 @@ export struct InsertStmt {
     tuple_count: i32,      # number of VALUE tuples (0 for DEFAULT VALUES)
     tuple_offs: ptr<i32>,  # start offset of each tuple (tuple i spans
     tuple_cap: i32,        #   vals[offs[i] .. offs[i+1]) — one per tuple + 1)
-    is_default_values: i32 # INSERT ... DEFAULT VALUES
+    is_default_values: i32, # INSERT ... DEFAULT VALUES
+    or_clause: i32,         # OR_NONE / OR_REPLACE / OR_IGNORE / OR_ABORT /
+                            # OR_FAIL / OR_ROLLBACK
+    on_conflict: i32,       # CONFLICT_NONE / CONFLICT_NOTHING / CONFLICT_UPDATE
+    conf_count: i32,        # ON CONFLICT (col, ...) target columns (0 = any)
+    conf_cols: ptr<NameBuf>,
+    conf_cap: i32,
+    upd_count: i32,         # DO UPDATE SET list
+    upd_cols: ptr<NameBuf>,
+    upd_exprs: ptr<i32>,    # SET expression arena indices
+    upd_cap: i32,
+    has_upd_where: i32,
+    upd_where: i32          # DO UPDATE WHERE expression arena index
 }
 
 export struct SelectStmt {

@@ -84,6 +84,17 @@ catalog rows store column *indices*, so indexes stay valid with no rewrite),
 and `DROP COLUMN` (every row's record is rewritten, PK/UNIQUE/only-column
 drops are refused; indexes referencing the dropped column are removed — the
 one deliberate divergence, where SQLite leaves a dangling broken index).
+Milestone 12 (this tag): **INSERT conflict resolution** — the `OR
+IGNORE / REPLACE / ABORT / FAIL / ROLLBACK` clauses with SQLite's exact
+multi-row semantics (IGNORE skips just the conflicting tuple, REPLACE
+overwrites, FAIL keeps the tuples already written and errors, ABORT rolls
+back the whole statement, ROLLBACK aborts the entire transaction), plus the
+`ON CONFLICT [(target)] DO NOTHING / DO UPDATE` upsert with `excluded.*`
+references and a `WHERE` filter. The conflict target is validated at prepare
+time exactly like SQLite: it must match a PRIMARY KEY or UNIQUE constraint
+by name list, order, and count, and a non-matching target errors before any
+row is touched. The `||` string-concatenation operator was added (it was
+missing from the tokenizer) and works in all three evaluators.
 Nothing binds to the C `sqlite3` library: every token, AST node, instruction,
 record byte, journal record, index key, joined row, subquery result, view
 body, and page is Flow code.
@@ -356,6 +367,30 @@ a 64-level expansion guard (SQLite: "too many levels of view expansion").
 `DROP VIEW` removes the catalog row; `DROP TABLE v` on a view errors with
 "use DROP VIEW to delete view" like SQLite.
 
+### INSERT conflict resolution (milestone 12)
+
+`INSERT OR <resolution> INTO ...` accepts IGNORE, REPLACE, ABORT, FAIL, and
+ROLLBACK, and the trailing `ON CONFLICT` upsert clause is parsed and executed
+with SQLite's semantics. For a multi-row insert, each tuple is processed in
+order and the conflict mode decides the outcome: **IGNORE** skips the tuple
+and keeps going; **REPLACE** deletes the conflicting row(s) and inserts the
+new one (indexes included); **FAIL** leaves the tuples already written intact
+and errors; **ABORT** rolls back the whole statement; **ROLLBACK** aborts the
+entire enclosing transaction (rc 3 propagates up through `db_run`).
+
+The upsert form `INSERT ... ON CONFLICT [(col, ...)] DO NOTHING` / `DO
+UPDATE SET col = expr, ... [WHERE cond]` reuses the UPDATE SET grammar and
+its expression evaluator: inside the SET and WHERE expressions, a column
+reference resolves to the *new* (proposed) value, and `excluded.col` names
+the conflicting row's columns — both are folded into a synthetic row before
+evaluation, so `b = b || '!'` concatenates the old value. The optional
+conflict target must name a PRIMARY KEY or UNIQUE constraint exactly — same
+columns, same order, same count — validated before the first row is
+processed, so `ON CONFLICT (a, b)` against a single-column PK errors with
+"ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
+before any write, exactly like SQLite. `OR IGNORE` combined with `DO
+UPDATE` follows SQLite: the upsert's DO UPDATE wins over the OR clause.
+
 ### ALTER TABLE (milestone 11)
 
 All four operations rewrite the table's catalog row on page 1 (so they
@@ -596,8 +631,8 @@ tree-walker before timing.
   `INSERT`/`UPDATE`/`DELETE` through views (SQLite routes those via
   INSTEAD OF triggers, which we don't have yet).
 - **Constraints.** `FOREIGN KEY` (parse-only today, matching sqlite's
-  default `foreign_keys=OFF` behavior) with real enforcement, `ON
-  CONFLICT` clauses, `CURRENT_TIMESTAMP` defaults (needs a wall clock).
+  default `foreign_keys=OFF` behavior) with real enforcement,
+  `CURRENT_TIMESTAMP` defaults (needs a wall clock), `RETURNING` clauses.
 - **Compound depth.** `INTERSECT ALL` / `EXCEPT ALL` (implemented, but the
   system sqlite3 here rejects the syntax so the corpus skips them);
   per-arm aggregates.

@@ -1340,6 +1340,66 @@ function main() -> i32 {
     pass = pass + run_check_err(dbp, "ALTER TABLE m11u DROP COLUMN zz;", "drop nonexistent column")
     total = total + 1
 
+    # ---- M12: INSERT conflict resolution (OR clauses + ON CONFLICT upsert) ----
+    header("")
+    header("M12: conflict resolution — OR IGNORE / REPLACE / ABORT / FAIL / ROLLBACK + upsert:")
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m12c(a INTEGER PRIMARY KEY, b TEXT)", "m12 create")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m12c VALUES (1,'one'),(2,'two')", "m12 seed")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT OR IGNORE INTO m12c VALUES (2,'TWO')", "m12 or-ignore runs")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m12c", 2, "or-ignore skips dup")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT OR REPLACE INTO m12c VALUES (2,'TWO')", "m12 or-replace runs")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m12c WHERE a=2", "TWO", "or-replace overwrites")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT OR ABORT INTO m12c VALUES (3,'three'),(1,'ONE')", "m12 or-abort errors")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m12c", 2, "or-abort rolls back stmt")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT OR FAIL INTO m12c VALUES (4,'four'),(1,'ONE')", "m12 or-fail errors")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m12c", 3, "or-fail keeps prior tuples")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m12c VALUES (5,'five'),(1,'ONE') ON CONFLICT DO NOTHING", "m12 do-nothing runs")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m12c", 4, "do-nothing skips conflict")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m12c VALUES (6,'six'),(1,'SIX') ON CONFLICT(a) DO UPDATE SET b=excluded.b", "m12 upsert runs")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m12c WHERE a=1", "SIX", "upsert uses excluded")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m12c", 5, "upsert inserts new row")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m12c VALUES (2,'TWO') ON CONFLICT(a) DO UPDATE SET b=b||'!' WHERE excluded.a>0", "m12 upsert-where runs")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m12c WHERE a=2", "TWO!", "upsert where filters update")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m12c VALUES (7,'seven') ON CONFLICT(a) DO UPDATE SET b='x' WHERE excluded.a<0", "m12 upsert-where-false runs")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m12c WHERE a=7", "seven", "upsert where false inserts")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m12c", 6, "m12 row count")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m12c VALUES (8,'eight') ON CONFLICT(b) DO NOTHING", "m12 bad target rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m12c VALUES (9,'nine') ON CONFLICT(a,b) DO NOTHING", "m12 wrong target arity rejected")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT 'a'||'+'||1", "a+1", "m12 concat op")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "BEGIN", "m12 begin")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m12c VALUES (10,'ten')", "m12 tx insert")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m12c", 7, "m12 uncommitted count")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT OR ROLLBACK INTO m12c VALUES (11,'eleven'),(1,'ONE')", "m12 or-rollback errors")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m12c", 6, "or-rollback aborts tx")
+    total = total + 1
+
     # ---- M11 persistence: the ALTERed schema must survive a reopen ----
     header("")
     header("Closing flow_test.db ...")
