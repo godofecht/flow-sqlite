@@ -56,9 +56,57 @@ and `CREATE VIEW` / `DROP VIEW` with select-through-view queries: view
 bodies are stored as raw SQL text in the catalog (like `sqlite_master.sql`),
 re-parsed lazily on reference, and expanded into temp tables — so views
 chain (a view over a view), work in joins, subqueries, and set operations,
-and survive across runs. Nothing binds to the C `sqlite3` library: every
-token, AST node, instruction, record byte, journal record, index key, joined
-row, subquery result, view body, and page is Flow code.
+and survive across runs. Milestone 9 (this tag): **constraints** — `DEFAULT
+(expr)` (constant expressions only, matching sqlite's "not constant" error),
+`NOT NULL`, column- and table-level `CHECK`, column/table-level `UNIQUE`, and
+`PRIMARY KEY` in all three flavors (the INTEGER rowid alias, non-integer
+columns, and composite `PRIMARY KEY (a, b)`), enforced on INSERT and UPDATE
+with sqlite's exact constraint-failure messages. UNIQUE/PK constraints are
+backed by implicit `sqlite_autoindex_*` unique b-trees (named exactly like
+real SQLite). `INSERT ... VALUES (...), (...)` multi-row forms (atomic per
+statement — a failing tuple aborts the whole insert) and `INSERT ... DEFAULT
+VALUES` are supported, and a `sqlite_master` pseudo-table now exposes the
+catalog (type/name/tbl_name/rootpage/sql) for introspection. Nothing binds to
+the C `sqlite3` library: every token, AST node, instruction, record byte,
+journal record, index key, joined row, subquery result, view body, and page
+is Flow code.
+
+### Constraints (milestone 9)
+
+**Column defs** carry their constraints inline: `ColDef` gained
+`pk`/`pk_rowid` (rowid-alias flag), `notnull`, `unique`, `has_default`, and
+a `dflt` text buffer; the `CreateStmt` carries table-level `PRIMARY KEY
+(a, b)` and `UNIQUE (a, b)` column groups plus a `CHECK (expr)` list. The
+catalog record on page 1 was extended with these per-column fields and the
+table's check texts, so constraints survive a close/reopen (verified by the
+self-check's reopen section and the corpus). `DEFAULT` values are stored as
+raw SQL text and evaluated at INSERT time — a small constant-expression
+walk rejects column references at CREATE (sqlite's "default value of column
+[...] is not constant"), and `CURRENT_*` defaults fail loudly since the
+engine has no wall clock. `CHECK` texts are re-parsed against the candidate
+row (`eval_expr` on the pre-insert/update row) for both INSERT and UPDATE.
+
+**Enforcement order** mirrors SQLite: affinity is applied to provided
+values first, then rowid assignment (an INTEGER PRIMARY KEY NULL
+auto-assigns from `next_rowid`), then NOT NULL, then CHECK, then the rowid
+uniqueness guard, then the implicit unique indexes (which also reject the
+composite cases — the error names all columns, `UNIQUE constraint failed:
+u.a, u.b`, like sqlite). Rowid allocation skips explicit high values
+(`next = max + 1`), so `INSERT INTO t(id) VALUES (2)` then a NULL-rowid
+insert lands on 3, never colliding. Each constraint group becomes a
+`sqlite_autoindex_<table>_<n>` b-tree (numbered per-table like SQLite,
+zero-padding-free), created at CREATE TABLE time and dropped with the table.
+
+**Multi-row `VALUES`** inserts tuple by tuple into the same statement-scoped
+transaction: a constraint failure on any tuple returns the error and rolls
+back the whole statement, leaving the table unchanged (sqlite semantics, and
+pinned by a corpus check). `INSERT ... DEFAULT VALUES` materializes one row
+of all-default values. The `sqlite_master` pseudo-table is built on demand
+from the in-memory catalog (tables, views, then indexes) as a temp table, so
+it composes with WHERE/ORDER BY/subqueries like any other table; `CREATE
+TABLE sqlite_master`/`DROP TABLE sqlite_master` are rejected with sqlite's
+errors, and the corpus never selects its `sql` column (sqlite stores the
+original CREATE text; this engine does not).
 
 ## Status
 
@@ -475,19 +523,21 @@ tree-walker before timing.
 - **Schema evolution.** `ALTER TABLE` (rename / add column), triggers;
   `INSERT`/`UPDATE`/`DELETE` through views (SQLite routes those via
   INSTEAD OF triggers, which we don't have yet).
-- **Constraints.** `FOREIGN KEY`, `CHECK`, `DEFAULT`, `UNIQUE`/`NOT NULL`
-  as full inline constraint syntax.
+- **Constraints.** `FOREIGN KEY` (parse-only today, matching sqlite's
+  default `foreign_keys=OFF` behavior) with real enforcement, `ON
+  CONFLICT` clauses, `CURRENT_TIMESTAMP` defaults (needs a wall clock).
 - **Compound depth.** `INTERSECT ALL` / `EXCEPT ALL` (implemented, but the
   system sqlite3 here rejects the syntax so the corpus skips them);
-  per-arm aggregates; `VALUES (...), (...)` multi-row INSERT; table
-  aliases in FROM.
+  per-arm aggregates; table aliases in FROM.
 - **Query planning.** Multi-column index prefix matches (`WHERE a = 1 AND
   b = 2` on `(a, b)`), which `idx_restrict` currently falls back to a full
   scan for; index-ordered GROUP BY plans; choosing the hash-join side by
   estimated row counts.
 - **Depth.** The trunk-page freelist format, overflow pages for large
-  records, `sqlite_sequence` autoincrement, a `sqlite_master` view, WASM
-  build, and the upstream `tests/` corpus.
+  records, real `sqlite_sequence` autoincrement (AUTOINCREMENT is accepted
+  but behaves as plain INTEGER PRIMARY KEY today), the `sql` column of
+  `sqlite_master` (needs original CREATE text storage), WASM build, and the
+  upstream `tests/` corpus.
 
 ## Toolchain notes
 

@@ -38,11 +38,14 @@ UNSUPPORTED = [
     # (Correlated subqueries — an outer column referenced inside the nested
     # SELECT — are not yet supported but cannot be detected textually, so
     # regenerated records may need manual pruning for those.)
-    # UNION / INTERSECT / EXCEPT / CREATE VIEW are implemented since
-    # milestone 8; COUNT(DISTINCT x) since milestone 6 — no longer filtered.
+    # UNION / INTERSECT / EXCEPT / CREATE VIEW since milestone 8;
+    # COUNT(DISTINCT x) since milestone 6; DEFAULT / AUTOINCREMENT / CHECK
+    # constraints since milestone 9 — no longer filtered. FOREIGN KEY /
+    # REFERENCES stay filtered: accepted-but-ignored on both sides, but the
+    # sqllogictest records assume enforcement and would diff wrong.
     r"\bREGEXP\b",
-    r"\bCOLLATE\b", r"\bDEFAULT\b", r"\bAUTOINCREMENT\b",
-    r"\bFOREIGN\s+KEY\b", r"\bREFERENCES\b", r"\bCHECK\s*\(",
+    r"\bCOLLATE\b",
+    r"\bFOREIGN\s+KEY\b", r"\bREFERENCES\b",
     r"\bTOTAL\s*\(", r"\bGROUP_CONCAT\s*\(",
     # scalar functions we don't ship (MIN/MAX with 2+ args are supported)
     r"\b(?:QUOTE|ZEROBLEN|RANDOM|RANDOMBLOB)",

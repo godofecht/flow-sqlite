@@ -51,6 +51,7 @@ ERR_KEYS = [
     (re.compile(r"wrong number of values"), "wrong number of values"),
     (re.compile(r"NOT NULL constraint"), "not null"),
     (re.compile(r"UNIQUE constraint"), "unique"),
+    (re.compile(r"CHECK constraint"), "check constraint"),
     (re.compile(r"misuse of aggregate"), "misuse of aggregate"),
     (re.compile(r"column reference without FROM"), "no such column"),
     (re.compile(r"PRIMARY KEY must be"), "datatype mismatch"),

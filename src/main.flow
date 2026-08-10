@@ -1124,6 +1124,106 @@ function main() -> i32 {
     pass = pass + run_check_err(dbp, "SELECT COUNT(*) FROM m8v2", "dropped view gone")
     total = total + 1
 
+    # ---- milestone 9: constraints (DEFAULT, NOT NULL, CHECK, UNIQUE, PK) ----
+    db_exec(dbp, "CREATE TABLE m9d(a INTEGER DEFAULT 5, b TEXT DEFAULT 'x');")
+    db_exec(dbp, "INSERT INTO m9d DEFAULT VALUES;")
+    pass = pass + run_check(dbp, "SELECT a FROM m9d", 5, "DEFAULT int applied")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m9d", "x", "DEFAULT text applied")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9e(a INTEGER DEFAULT (1+2));")
+    db_exec(dbp, "INSERT INTO m9e DEFAULT VALUES;")
+    pass = pass + run_check(dbp, "SELECT a FROM m9e", 3, "DEFAULT expression")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE m9bad(a INTEGER DEFAULT (b+1));", "non-constant DEFAULT rejected")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9n(a INTEGER NOT NULL);")
+    db_exec(dbp, "INSERT INTO m9n VALUES (1);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m9n VALUES (NULL);", "NOT NULL insert")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "UPDATE m9n SET a = NULL WHERE a = 1;", "NOT NULL update")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9ck(a INTEGER CHECK (a > 0));")
+    db_exec(dbp, "INSERT INTO m9ck VALUES (5);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m9ck VALUES (0);", "CHECK insert")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "UPDATE m9ck SET a = -5 WHERE a = 5;", "CHECK update")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9ck2(a INTEGER, b INTEGER, CHECK (a < b));")
+    db_exec(dbp, "INSERT INTO m9ck2 VALUES (1, 2);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m9ck2 VALUES (3, 2);", "table-level CHECK")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9u(a INTEGER UNIQUE);")
+    db_exec(dbp, "INSERT INTO m9u VALUES (1);")
+    db_exec(dbp, "INSERT INTO m9u VALUES (2);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m9u VALUES (1);", "UNIQUE column")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m9u VALUES (NULL);")
+    db_exec(dbp, "INSERT INTO m9u VALUES (NULL);")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m9u", 4, "UNIQUE allows NULLs")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9u2(a INTEGER, b INTEGER, UNIQUE (a, b));")
+    db_exec(dbp, "INSERT INTO m9u2 VALUES (1, 1);")
+    db_exec(dbp, "INSERT INTO m9u2 VALUES (1, 2);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m9u2 VALUES (1, 1);", "composite UNIQUE")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9pk(id INTEGER PRIMARY KEY, v TEXT);")
+    db_exec(dbp, "INSERT INTO m9pk(v) VALUES ('a');")
+    db_exec(dbp, "INSERT INTO m9pk(v) VALUES ('b');")
+    pass = pass + run_check_err(dbp, "INSERT INTO m9pk VALUES (2, 'dup');", "rowid alias dup")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m9pk", 2, "rowid auto-assign")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9tpk(a TEXT PRIMARY KEY, n INTEGER);")
+    db_exec(dbp, "INSERT INTO m9tpk VALUES ('x', 1);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m9tpk VALUES ('x', 2);", "TEXT PK dup")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9cpk(a INTEGER, b INTEGER, PRIMARY KEY (a, b));")
+    db_exec(dbp, "INSERT INTO m9cpk VALUES (1, 1);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m9cpk VALUES (1, 1);", "composite PK dup")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9mr(a INTEGER, b TEXT);")
+    db_exec(dbp, "INSERT INTO m9mr VALUES (1, 'one'), (2, 'two'), (3, 'three');")
+    db_exec(dbp, "INSERT INTO m9mr VALUES (4, 'four'), (5, 'five');")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m9mr", 5, "multi-row VALUES")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9mrn(a INTEGER NOT NULL);")
+    db_exec(dbp, "INSERT INTO m9mrn VALUES (1), (NULL), (2);")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m9mrn", 0, "multi-row atomic abort")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9ain(x INTEGER PRIMARY KEY AUTOINCREMENT);")
+    db_exec(dbp, "INSERT INTO m9ain DEFAULT VALUES;")
+    db_exec(dbp, "INSERT INTO m9ain DEFAULT VALUES;")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m9ain", 2, "AUTOINCREMENT accepted")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE m9aib(x TEXT PRIMARY KEY AUTOINCREMENT);", "AUTOINCREMENT on TEXT PK rejected")
+    total = total + 1
+    # sqlite_master introspection
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='m9u'", 1, "autoindex in catalog")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='m9u' LIMIT 1", "sqlite_autoindex_m9u_1", "autoindex name")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='m9d'", 1, "table in catalog")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE sqlite_master(x);", "sqlite_master may not be created")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "DROP TABLE sqlite_master;", "sqlite_master may not be dropped")
+    total = total + 1
+    # persistence of constraints across a reopen
+    db_close(dbp)
+    if db_open(dbp, "flow_test.db", 0) != 0 {
+        header("REOPEN FAILED (M9)")
+        return 1
+    }
+    pass = pass + run_check(dbp, "SELECT a FROM m9d", 5, "DEFAULT survives reopen")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m9u VALUES (1);", "UNIQUE survives reopen")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m9ck VALUES (0);", "CHECK survives reopen")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m9mr", 5, "rows survive reopen")
+    total = total + 1
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

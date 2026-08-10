@@ -127,9 +127,15 @@ export struct Expr {
 export struct ColDef {
     name: NameBuf,
     aff: i32,
-    pk: i32,
-    notnull: i32
+    pk: i32,          # 1 if this column is in the PRIMARY KEY (column-level or table-level)
+    notnull: i32,
+    pk_rowid: i32,    # 1 if declared exactly INTEGER PRIMARY KEY: the rowid alias
+    unique: i32,      # column-level UNIQUE constraint
+    has_default: i32,
+    dflt: NameBuf  # raw SQL text of the DEFAULT expression (empty if none)
 }
+
+
 
 export struct SelCol {
     is_star: i32,
@@ -142,17 +148,38 @@ export struct CreateStmt {
     table: NameBuf,
     col_count: i32,
     cols: ptr<ColDef>,
-    col_cap: i32
+    col_cap: i32,
+    # table-level PRIMARY KEY (cols...) — column names; becomes an implicit
+    # unique index unless it is the single INTEGER PRIMARY KEY rowid alias
+    tbl_pk_count: i32,
+    tbl_pk: ptr<NameBuf>,
+    tbl_pk_cap: i32,
+    # table-level UNIQUE (cols...) groups: flat column-name list with group
+    # start offsets (group g spans uq_flat[uq_offs[g] .. uq_offs[g+1]))
+    uq_count: i32,
+    uq_flat: ptr<NameBuf>,
+    uq_flat_count: i32,
+    uq_flat_cap: i32,
+    uq_offs: ptr<i32>,
+    uq_offs_cap: i32,
+    # table-level CHECK constraints (raw SQL text of each expression)
+    check_count: i32,
+    checks: ptr<NameBuf>,
+    checks_cap: i32
 }
 
 export struct InsertStmt {
     table: NameBuf,
     col_count: i32,
     colnames: ptr<NameBuf>,
-    val_count: i32,
+    col_cap: i32,
+    val_count: i32,        # total values across all tuples
     vals: ptr<Value>,
     val_cap: i32,
-    col_cap: i32
+    tuple_count: i32,      # number of VALUE tuples (0 for DEFAULT VALUES)
+    tuple_offs: ptr<i32>,  # start offset of each tuple (tuple i spans
+    tuple_cap: i32,        #   vals[offs[i] .. offs[i+1]) — one per tuple + 1)
+    is_default_values: i32 # INSERT ... DEFAULT VALUES
 }
 
 export struct SelectStmt {

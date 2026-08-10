@@ -7,8 +7,8 @@
 # are gone).
 
 import sqlite.value {
-    Value, v_null, v_int, v_real, buf_eq_ci, buf_set_str, buf_copy,
-    span_is_int, span_is_num_text, parse_i64_span, parse_f64_span,
+    Value, v_null, v_int, v_real, v_text, buf_eq_ci, buf_set_str, buf_copy,
+    buf_len, span_is_int, span_is_num_text, parse_i64_span, parse_f64_span,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, AFF_NONE
 }
 import sqlite.pager { DbFile, pager_init }
@@ -48,7 +48,10 @@ export struct Table {
     row_cap: i32,
     next_rowid: i64,
     rootpage: i32,      # root page of this table's b-tree
-    schema_rowid: i64   # rowid of this table's row in the page-1 catalog
+    schema_rowid: i64,  # rowid of this table's row in the page-1 catalog
+    check_count: i32,   # table-level CHECK constraints (raw SQL text)
+    checks: ptr<NameBuf>,
+    checks_cap: i32
 }
 
 # A secondary index: a separate b-tree (see idxtree.flow) keyed by the
@@ -195,6 +198,9 @@ export function db_temp_make(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, s
     db[0].tables[t].next_rowid = 1
     db[0].tables[t].rootpage = 0
     db[0].tables[t].schema_rowid = 0
+    db[0].tables[t].check_count = 0
+    db[0].tables[t].checks = null
+    db[0].tables[t].checks_cap = 0
     coldefarr_grow(&db[0].tables[t].cols, &db[0].tables[t].col_cap, ncols)
     let mut ci: i32 = 0
     c = 0
@@ -209,6 +215,9 @@ export function db_temp_make(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, s
                     db[0].tables[t].cols[ci].aff = AFF_NONE
                     db[0].tables[t].cols[ci].pk = 0
                     db[0].tables[t].cols[ci].notnull = 0
+                    db[0].tables[t].cols[ci].pk_rowid = 0
+                    db[0].tables[t].cols[ci].unique = 0
+                    db[0].tables[t].cols[ci].has_default = 0
                     ci = ci + 1
                     k2 = k2 + 1
                 }
@@ -220,6 +229,9 @@ export function db_temp_make(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, s
             db[0].tables[t].cols[ci].aff = AFF_NONE
             db[0].tables[t].cols[ci].pk = 0
             db[0].tables[t].cols[ci].notnull = 0
+            db[0].tables[t].cols[ci].pk_rowid = 0
+            db[0].tables[t].cols[ci].unique = 0
+            db[0].tables[t].cols[ci].has_default = 0
             ci = ci + 1
         }
         c = c + 1
@@ -235,6 +247,121 @@ export function db_temp_make(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, s
     db[0].tables[t].next_rowid = nsb as i64 + 1
     mem_free(tis as ptr<void>)
     mem_free(bases as ptr<void>)
+    return t
+}
+
+# Materialize the sqlite_master pseudo-table: one catalog row per table,
+# view, and index (columns type/name/tbl_name/rootpage/sql). The sql column
+# holds the stored view body for views and is empty for tables/indexes (the
+# engine does not retain the original CREATE TABLE/INDEX text). Idempotent:
+# a second call in the same statement finds the already-created temp table.
+# Returns the temp-table index, or -1 with db.err set.
+export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>) -> i32 {
+    let mut nm: NameBuf = NameBuf { b: [] }
+    buf_set_str(nm.b, 127, "sqlite_master")
+    let mut i: i32 = db[0].temp_start
+    while i < db[0].table_count {
+        if buf_eq_ci(db[0].tables[i].name.b, nm.b) == 1 {
+            return i
+        }
+        i = i + 1
+    }
+    tabarr_grow(db, db[0].table_count + 1)
+    let t: i32 = db[0].table_count
+    db[0].table_count = t + 1
+    buf_set_str(db[0].tables[t].name.b, 127, "")
+    buf_copy(db[0].tables[t].name.b, 127, nm.b, 128)
+    db[0].tables[t].col_count = 5
+    db[0].tables[t].cols = null
+    db[0].tables[t].col_cap = 0
+    db[0].tables[t].row_count = 0
+    db[0].tables[t].rows = null
+    db[0].tables[t].row_cap = 0
+    db[0].tables[t].next_rowid = 1
+    db[0].tables[t].rootpage = 0
+    db[0].tables[t].schema_rowid = 0
+    db[0].tables[t].check_count = 0
+    db[0].tables[t].checks = null
+    db[0].tables[t].checks_cap = 0
+    coldefarr_grow(&db[0].tables[t].cols, &db[0].tables[t].col_cap, 5)
+    let mut c5: i32 = 0
+    while c5 < 5 {
+        buf_set_str(db[0].tables[t].cols[c5].name.b, 127, "")
+        db[0].tables[t].cols[c5].aff = AFF_NONE
+        db[0].tables[t].cols[c5].pk = 0
+        db[0].tables[t].cols[c5].notnull = 0
+        db[0].tables[t].cols[c5].pk_rowid = 0
+        db[0].tables[t].cols[c5].unique = 0
+        db[0].tables[t].cols[c5].has_default = 0
+        c5 = c5 + 1
+    }
+    buf_set_str(db[0].tables[t].cols[0].name.b, 127, "type")
+    buf_set_str(db[0].tables[t].cols[1].name.b, 127, "name")
+    buf_set_str(db[0].tables[t].cols[2].name.b, 127, "tbl_name")
+    buf_set_str(db[0].tables[t].cols[3].name.b, 127, "rootpage")
+    buf_set_str(db[0].tables[t].cols[4].name.b, 127, "sql")
+    # rows: real tables, then views, then indexes (catalog order)
+    let mut tb: array<u8, 8> = []
+    buf_set_str(tb, 7, "table")
+    let mut vw2: array<u8, 8> = []
+    buf_set_str(vw2, 7, "view")
+    let mut ix2: array<u8, 8> = []
+    buf_set_str(ix2, 7, "index")
+    let mut emp: array<u8, 2> = []
+    buf_set_str(emp, 1, "")
+    let mut r: i32 = 0
+    let mut tbl: i32 = 0
+    while tbl < db[0].temp_start {
+        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+        let mut row: Row = row_alloc(5)
+        let nlen: i32 = buf_len(db[0].tables[tbl].name.b)
+        row.cells[0] = v_text(tb, 0, 5)
+        row.cells[1] = v_text(db[0].tables[tbl].name.b, 0, nlen)
+        row.cells[2] = v_text(db[0].tables[tbl].name.b, 0, nlen)
+        row.cells[3] = v_int(db[0].tables[tbl].rootpage as i64)
+        row.cells[4] = v_text(emp, 0, 0)
+        row.rowid = (r + 1) as i64
+        db[0].tables[t].rows[r] = row
+        r = r + 1
+        tbl = tbl + 1
+    }
+    let mut vw: i32 = 0
+    while vw < db[0].view_count {
+        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+        let mut row2: Row = row_alloc(5)
+        let vlen: i32 = buf_len(db[0].views[vw].name.b)
+        row2.cells[0] = v_text(vw2, 0, 4)
+        row2.cells[1] = v_text(db[0].views[vw].name.b, 0, vlen)
+        row2.cells[2] = v_text(db[0].views[vw].name.b, 0, vlen)
+        row2.cells[3] = v_int(0)
+        if db[0].views[vw].sql != null {
+            row2.cells[4] = v_text(db[0].views[vw].sql, 0, db[0].views[vw].sql_len)
+        } else {
+            row2.cells[4] = v_text(emp, 0, 0)
+        }
+        row2.rowid = (r + 1) as i64
+        db[0].tables[t].rows[r] = row2
+        r = r + 1
+        vw = vw + 1
+    }
+    let mut ix: i32 = 0
+    while ix < db[0].index_count {
+        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+        let mut row3: Row = row_alloc(5)
+        let ilen: i32 = buf_len(db[0].indexes[ix].name.b)
+        let tlen: i32 = buf_len(db[0].indexes[ix].table.b)
+        row3.cells[0] = v_text(ix2, 0, 5)
+        row3.cells[1] = v_text(db[0].indexes[ix].name.b, 0, ilen)
+        row3.cells[2] = v_text(db[0].indexes[ix].table.b, 0, tlen)
+        row3.cells[3] = v_int(db[0].indexes[ix].rootpage as i64)
+        row3.cells[4] = v_text(emp, 0, 0)
+        row3.rowid = (r + 1) as i64
+        db[0].tables[t].rows[r] = row3
+        r = r + 1
+        ix = ix + 1
+    }
+    db[0].tables[t].row_count = r
+    db[0].tables[t].next_rowid = r as i64 + 1
     return t
 }
 
@@ -377,7 +504,7 @@ export function tabarr_grow(db: ptr<Database>, need: i32) {
         db[0].tables[i] = Table {
             name: NameBuf { b: [] }, col_count: 0, cols: null, col_cap: 0,
             row_count: 0, rows: null, row_cap: 0, next_rowid: 0,
-            rootpage: 0, schema_rowid: 0
+            rootpage: 0, schema_rowid: 0, check_count: 0, checks: null, checks_cap: 0
         }
         i = i + 1
     }

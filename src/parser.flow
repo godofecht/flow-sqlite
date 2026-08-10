@@ -26,7 +26,7 @@ import sqlite.ast {
     SET_UNION_ALL, SET_UNION, SET_INTERSECT_ALL, SET_INTERSECT,
     SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    EX_CASE, EX_WHEN, EX_CAST,
+    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
     OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
@@ -458,6 +458,12 @@ function op_from_op_tok(p: ptr<Parser>) -> i32 {
         return OP_GE
     }
     return 0
+}
+
+# parse a standalone expression from the current token position (used to
+# re-parse stored CHECK / DEFAULT text against a candidate row at write time)
+export function p_parse_expr_export(p: ptr<Parser>, min_prec: i32) -> i32 {
+    return p_parse_expr(p, min_prec)
 }
 
 function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
@@ -1464,26 +1470,49 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         return 0
     }
     let mut ncols: i32 = 0
+    let mut col_pk_seen: i32 = 0   # any column-level PRIMARY KEY seen
+    let mut tbl_pk_seen: i32 = 0   # table-level PRIMARY KEY (...) seen
     while true {
+        # table-level constraints (PRIMARY KEY / UNIQUE / CHECK / FOREIGN KEY /
+        # CONSTRAINT name <one of those>) follow the column list — stop the
+        # column loop before reading a column name for them
+        if p_kw(p, "PRIMARY") == 1 or p_kw(p, "UNIQUE") == 1 or p_kw(p, "CHECK") == 1 or p_kw(p, "FOREIGN") == 1 {
+            break
+        }
+        if p_kw(p, "CONSTRAINT") == 1 and p[0].pos + 2 < p[0].ntok {
+            let ck2: i32 = p[0].toks[p[0].pos + 2].kind
+            if ck2 == TK_WORD and (tok_is_kw(p[0].toks, p[0].pos + 2, "PRIMARY") == 1 or tok_is_kw(p[0].toks, p[0].pos + 2, "UNIQUE") == 1 or tok_is_kw(p[0].toks, p[0].pos + 2, "CHECK") == 1 or tok_is_kw(p[0].toks, p[0].pos + 2, "FOREIGN") == 1) {
+                break
+            }
+        }
         coldefarr_grow(&s[0].create.cols, &s[0].create.col_cap, ncols + 1)
         if p_read_name(p, s[0].create.cols[ncols].name.b, 127) == 0 {
             return 0
         }
-        # column type
+        # column type: keep the exact declared name (INTEGER PRIMARY KEY is
+        # the rowid alias only when the type is exactly INTEGER)
+        let mut tn: array<u8, 128> = []
+        let mut tnlen: i32 = 0
         let tt: Token = p_peek(p)
         if tt.kind == TK_WORD {
-            # copy type name into a temp and compute affinity
-            let mut tn: array<u8, 128> = []
-            let tnlen: i32 = tok_raw_copy(p[0].toks, p[0].pos, tn, 127)
+            tnlen = tok_raw_copy(p[0].toks, p[0].pos, tn, 127)
             s[0].create.cols[ncols].aff = col_affinity(tn, tnlen)
             p_advance(p)
         } else {
             s[0].create.cols[ncols].aff = AFF_NONE
         }
-        # constraints
+        # constraints (NOT NULL / UNIQUE / PRIMARY KEY / DEFAULT / CHECK /
+        # REFERENCES / AUTOINCREMENT / CONSTRAINT name)
         while true {
             if p_kw(p, "PRIMARY") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "KEY") == 1 {
+                if col_pk_seen == 1 or tbl_pk_seen == 1 {
+                    let pnm: string = s[0].create.table.b
+                    p_set_err(p, "table " + pnm + " has more than one primary key")
+                    return 0
+                }
                 s[0].create.cols[ncols].pk = 1
+                s[0].create.cols[ncols].pk_rowid = col_type_is_integer(tn, tnlen)
+                col_pk_seen = 1
                 p_advance(p)
                 p_advance(p)
             } elif p_kw(p, "NOT") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "NULL") == 1 {
@@ -1491,15 +1520,35 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                 p_advance(p)
                 p_advance(p)
             } elif p_kw(p, "UNIQUE") == 1 {
+                s[0].create.cols[ncols].unique = 1
                 p_advance(p)
             } elif p_kw(p, "DEFAULT") == 1 {
-                # milestone 1: parsed and ignored (value is not stored)
                 p_advance(p)
-                if p_op(p, "-") == 1 {
-                    p_advance(p)
+                if parse_constraint_default(p, s, ncols) == 0 {
+                    return 0
                 }
-                if p_peek(p).kind == TK_NUMBER or p_peek(p).kind == TK_STRING or p_kw(p, "NULL") == 1 {
-                    p_advance(p)
+            } elif p_kw(p, "CHECK") == 1 {
+                p_advance(p)
+                if parse_table_check(p, s) == 0 {
+                    return 0
+                }
+            } elif p_kw(p, "REFERENCES") == 1 {
+                # accepted but not enforced (SQLite without PRAGMA
+                # foreign_keys=ON behaves the same)
+                if parse_fk_clause(p) == 0 {
+                    return 0
+                }
+            } elif p_kw(p, "AUTOINCREMENT") == 1 {
+                p_advance(p)
+                if s[0].create.cols[ncols].pk == 0 or col_type_is_integer(tn, tnlen) == 0 {
+                    p_set_err(p, "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
+                    return 0
+                }
+            } elif p_kw(p, "CONSTRAINT") == 1 {
+                p_advance(p)
+                let mut scratch: NameBuf = NameBuf { b: [] }
+                if p_read_name(p, scratch.b, 127) == 0 {
+                    return 0
                 }
             } else {
                 break
@@ -1512,9 +1561,344 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         break
     }
     s[0].create.col_count = ncols
+    # table-level constraints: PRIMARY KEY (c, ...) / UNIQUE (c, ...) /
+    # CHECK (expr) / FOREIGN KEY (c, ...) REFERENCES ... / CONSTRAINT name
+    while true {
+        if p_kw(p, "PRIMARY") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "KEY") == 1 {
+            p_advance(p)
+            p_advance(p)
+            if col_pk_seen == 1 or tbl_pk_seen == 1 {
+                let qnm: string = s[0].create.table.b
+                p_set_err(p, "table " + qnm + " has more than one primary key")
+                return 0
+            }
+            if p_accept_op(p, "(") == 0 {
+                p_set_err(p, "expected (")
+                return 0
+            }
+            while true {
+                namearr_grow(&s[0].create.tbl_pk, &s[0].create.tbl_pk_cap, s[0].create.tbl_pk_count + 1)
+                if p_read_name(p, s[0].create.tbl_pk[s[0].create.tbl_pk_count].b, 127) == 0 {
+                    return 0
+                }
+                s[0].create.tbl_pk_count = s[0].create.tbl_pk_count + 1
+                if p_accept_op(p, ",") == 1 {
+                    continue
+                }
+                break
+            }
+            if p_accept_op(p, ")") == 0 {
+                p_set_err(p, "expected )")
+                return 0
+            }
+            tbl_pk_seen = 1
+        } elif p_kw(p, "UNIQUE") == 1 {
+            p_advance(p)
+            i32arr_grow(&s[0].create.uq_offs, &s[0].create.uq_offs_cap, s[0].create.uq_count + 2)
+            s[0].create.uq_offs[s[0].create.uq_count] = s[0].create.uq_flat_count
+            if p_accept_op(p, "(") == 0 {
+                p_set_err(p, "expected (")
+                return 0
+            }
+            while true {
+                namearr_grow(&s[0].create.uq_flat, &s[0].create.uq_flat_cap, s[0].create.uq_flat_count + 1)
+                if p_read_name(p, s[0].create.uq_flat[s[0].create.uq_flat_count].b, 127) == 0 {
+                    return 0
+                }
+                s[0].create.uq_flat_count = s[0].create.uq_flat_count + 1
+                if p_accept_op(p, ",") == 1 {
+                    continue
+                }
+                break
+            }
+            if p_accept_op(p, ")") == 0 {
+                p_set_err(p, "expected )")
+                return 0
+            }
+            s[0].create.uq_count = s[0].create.uq_count + 1
+            s[0].create.uq_offs[s[0].create.uq_count] = s[0].create.uq_flat_count
+        } elif p_kw(p, "CHECK") == 1 {
+            p_advance(p)
+            if parse_table_check(p, s) == 0 {
+                return 0
+            }
+        } elif p_kw(p, "FOREIGN") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "KEY") == 1 {
+            p_advance(p)
+            p_advance(p)
+            # FOREIGN KEY (a, b) REFERENCES ...
+            if p_accept_op(p, "(") == 1 {
+                let mut scratch2: NameBuf = NameBuf { b: [] }
+                while true {
+                    if p_read_name(p, scratch2.b, 127) == 0 {
+                        return 0
+                    }
+                    if p_accept_op(p, ",") == 1 {
+                        continue
+                    }
+                    break
+                }
+                if p_accept_op(p, ")") == 0 {
+                    p_set_err(p, "expected )")
+                    return 0
+                }
+            }
+            if parse_fk_clause(p) == 0 {
+                return 0
+            }
+        } elif p_kw(p, "CONSTRAINT") == 1 {
+            p_advance(p)
+            let mut scratch3: NameBuf = NameBuf { b: [] }
+            if p_read_name(p, scratch3.b, 127) == 0 {
+                return 0
+            }
+        } else {
+            break
+        }
+    }
     if p_accept_op(p, ")") == 0 {
         p_set_err(p, "expected )")
         return 0
+    }
+    return 1
+}
+
+# the declared type is exactly "INTEGER" (case-insensitive) — the only form
+# that becomes the rowid alias (SQLite: the type name must be exactly INTEGER)
+function col_type_is_integer(tn: ptr<u8>, tnlen: i32) -> i32 {
+    if tnlen != 7 {
+        return 0
+    }
+    let mut want: array<u8, 8> = []
+    buf_set_str(want, 7, "integer")
+    return buf_eq_ci(tn, want)
+}
+
+# does an expression tree contain a column reference? SQLite requires
+# DEFAULT expressions to be constant (no column refs) — checked at CREATE
+# so a bad default fails loudly instead of mis-evaluating at INSERT time.
+function dflt_has_col(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_COLUMN {
+        return 1
+    }
+    if e.kind == EX_BINARY {
+        if dflt_has_col(p, e.left) == 1 {
+            return 1
+        }
+        return dflt_has_col(p, e.right)
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        return dflt_has_col(p, e.right)
+    }
+    if e.kind == EX_FUNC {
+        if e.right >= 0 and dflt_has_col(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and dflt_has_col(p, e.col) == 1 {
+            return 1
+        }
+        if e.left >= 0 and dflt_has_col(p, e.left) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_CASE {
+        if e.left >= 0 and dflt_has_col(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and dflt_has_col(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and dflt_has_col(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_WHEN {
+        if e.left >= 0 and dflt_has_col(p, e.left) == 1 {
+            return 1
+        }
+        if dflt_has_col(p, e.right) == 1 {
+            return 1
+        }
+        return dflt_has_col(p, e.col)
+    }
+    if e.kind == EX_SUBQ {
+        if e.left >= 0 and dflt_has_col(p, e.left) == 1 {
+            return 1
+        }
+        return 0
+    }
+    return 0
+}
+
+# DEFAULT <expr> on a column: capture the raw SQL text of the expression
+# (evaluated lazily at INSERT time; column references are not allowed there)
+function parse_constraint_default(p: ptr<Parser>, s: ptr<Stmt>, ci: i32) -> i32 {
+    let cstart: i32 = p[0].pos
+    let eidx: i32 = p_parse_expr(p, 0)
+    if p[0].ok == 0 {
+        return 0
+    }
+    if dflt_has_col(p, eidx) == 1 {
+        let cnm: string = s[0].create.cols[ci].name.b
+        p_set_err(p, "default value of column [" + cnm + "] is not constant")
+        return 0
+    }
+    let cend: i32 = p[0].pos
+    if cend <= cstart {
+        p_set_err(p, "expected DEFAULT expression")
+        return 0
+    }
+    # CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_TIME need a wall clock the
+    # engine does not have yet (documented gap) — fail loudly rather than
+    # silently storing the wrong value
+    let cs0: i32 = p[0].toks[cstart].start
+    let ce0: i32 = p[0].toks[cend - 1].start + p[0].toks[cend - 1].len
+    let mut txt: array<u8, 32> = []
+    let mut n0: i32 = ce0 - cs0
+    if n0 > 31 {
+        n0 = 31
+    }
+    let ps0: ptr<u8> = p[0].sql
+    let mut k0: i32 = 0
+    while k0 < n0 {
+        txt[k0] = ps0[cs0 + k0]
+        k0 = k0 + 1
+    }
+    txt[n0] = 0
+    let mut cur_ts: array<u8, 24> = []
+    buf_set_str(cur_ts, 23, "CURRENT_TIMESTAMP")
+    let mut cur_date: array<u8, 16> = []
+    buf_set_str(cur_date, 15, "CURRENT_DATE")
+    let mut cur_time: array<u8, 16> = []
+    buf_set_str(cur_time, 15, "CURRENT_TIME")
+    if buf_eq_ci(txt, cur_ts) == 1 or buf_eq_ci(txt, cur_date) == 1 or buf_eq_ci(txt, cur_time) == 1 {
+        p_set_err(p, "CURRENT_TIMESTAMP defaults are not supported yet")
+        return 0
+    }
+    let s0: i32 = p[0].toks[cstart].start
+    let e0: i32 = p[0].toks[cend - 1].start + p[0].toks[cend - 1].len
+    let n: i32 = e0 - s0
+    if n > 127 {
+        p_set_err(p, "DEFAULT expression too long")
+        return 0
+    }
+    s[0].create.cols[ci].has_default = 1
+    buf_set_str(s[0].create.cols[ci].dflt.b, 127, "")
+    let psrc: ptr<u8> = p[0].sql
+    let mut k: i32 = 0
+    while k < n {
+        s[0].create.cols[ci].dflt.b[k] = psrc[s0 + k]
+        k = k + 1
+    }
+    return 1
+}
+
+# CHECK (expr) — column-level or table-level; the raw expression text is
+# captured into the table's check list and evaluated on every INSERT/UPDATE
+function parse_table_check(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    if p_accept_op(p, "(") == 0 {
+        p_set_err(p, "expected (")
+        return 0
+    }
+    let cstart: i32 = p[0].pos
+    let eidx: i32 = p_parse_expr(p, 0)
+    if p[0].ok == 0 {
+        return 0
+    }
+    let cend: i32 = p[0].pos
+    if p_accept_op(p, ")") == 0 {
+        p_set_err(p, "expected )")
+        return 0
+    }
+    if cend <= cstart {
+        p_set_err(p, "expected CHECK expression")
+        return 0
+    }
+    let s0: i32 = p[0].toks[cstart].start
+    let e0: i32 = p[0].toks[cend - 1].start + p[0].toks[cend - 1].len
+    let n: i32 = e0 - s0
+    if n > 127 {
+        p_set_err(p, "CHECK expression too long")
+        return 0
+    }
+    namearr_grow(&s[0].create.checks, &s[0].create.checks_cap, s[0].create.check_count + 1)
+    buf_set_str(s[0].create.checks[s[0].create.check_count].b, 127, "")
+    let psrc: ptr<u8> = p[0].sql
+    let mut k: i32 = 0
+    while k < n {
+        s[0].create.checks[s[0].create.check_count].b[k] = psrc[s0 + k]
+        k = k + 1
+    }
+    s[0].create.check_count = s[0].create.check_count + 1
+    return 1
+}
+
+# REFERENCES ... — parse-and-ignore foreign key clause (no enforcement).
+# Column form: REFERENCES table [(cols)] [actions]; called with the
+# REFERENCES token already consumed.
+function parse_fk_clause(p: ptr<Parser>) -> i32 {
+    let mut scratch: NameBuf = NameBuf { b: [] }
+    if p_read_name(p, scratch.b, 127) == 0 {
+        return 0
+    }
+    if p_accept_op(p, "(") == 1 {
+        let mut scratch2: NameBuf = NameBuf { b: [] }
+        while true {
+            if p_read_name(p, scratch2.b, 127) == 0 {
+                return 0
+            }
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            break
+        }
+        if p_accept_op(p, ")") == 0 {
+            p_set_err(p, "expected )")
+            return 0
+        }
+    }
+    # ON DELETE/UPDATE <action> | MATCH name | [NOT] DEFERRABLE [INITIALLY x]
+    while true {
+        if p_kw(p, "ON") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD {
+            p_advance(p)
+            p_advance(p)   # DELETE | UPDATE | INSERT
+            if p_kw(p, "SET") == 1 {
+                p_advance(p)
+                if p_accept_kw(p, "NULL") == 0 and p_accept_kw(p, "DEFAULT") == 0 {
+                    p_set_err(p, "expected SET NULL or SET DEFAULT")
+                    return 0
+                }
+            } elif p_accept_kw(p, "CASCADE") == 0 and p_accept_kw(p, "RESTRICT") == 0 and p_accept_kw(p, "NO") == 0 {
+                p_set_err(p, "expected foreign key action")
+                return 0
+            } else {
+                if p[0].toks[p[0].pos - 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos - 1, "NO") == 1 {
+                    if p_accept_kw(p, "ACTION") == 0 {
+                        p_set_err(p, "expected NO ACTION")
+                        return 0
+                    }
+                }
+            }
+        } elif p_kw(p, "MATCH") == 1 {
+            p_advance(p)
+            if p_read_name(p, scratch.b, 127) == 0 {
+                return 0
+            }
+        } elif p_kw(p, "DEFERRABLE") == 1 or p_kw(p, "NOT") == 1 {
+            p_advance(p)
+            p_accept_kw(p, "DEFERRABLE")
+            if p_kw(p, "INITIALLY") == 1 {
+                p_advance(p)
+                if p_accept_kw(p, "DEFERRED") == 0 and p_accept_kw(p, "IMMEDIATE") == 0 {
+                    p_set_err(p, "expected INITIALLY DEFERRED or IMMEDIATE")
+                    return 0
+                }
+            }
+        } else {
+            break
+        }
     }
     return 1
 }
@@ -1629,57 +2013,82 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
     }
     s[0].insert.col_count = ncols
+    # INSERT ... DEFAULT VALUES — every column gets its declared default
+    if p_kw(p, "DEFAULT") == 1 {
+        if ncols > 0 {
+            p_set_err(p, "DEFAULT VALUES may not be used with a column list")
+            return 0
+        }
+        p_advance(p)
+        if p_accept_kw(p, "VALUES") == 0 {
+            p_set_err(p, "expected VALUES")
+            return 0
+        }
+        s[0].insert.is_default_values = 1
+        return 1
+    }
     if p_accept_kw(p, "VALUES") == 0 {
         p_set_err(p, "expected VALUES")
         return 0
     }
-    if p_accept_op(p, "(") == 0 {
-        p_set_err(p, "expected (")
-        return 0
-    }
+    # one or more tuples: VALUES (v, ...), (v, ...), ...
     let mut nvals: i32 = 0
     while true {
-        valarr_grow(&s[0].insert.vals, &s[0].insert.val_cap, nvals + 1)
-        let t: Token = p_peek(p)
-        if t.kind == TK_NUMBER {
-            let pnum: ptr<u8> = t.raw
-            if span_is_int(pnum, 0, t.len) == 1 {
-                s[0].insert.vals[nvals] = v_int(parse_i64_span(pnum, 0, t.len))
-            } else {
-                s[0].insert.vals[nvals] = v_real(parse_f64_span(pnum, 0, t.len))
-            }
-            p_advance(p)
-        } elif t.kind == TK_STRING {
-            s[0].insert.vals[nvals] = string_literal_value(p, &t)
-            p_advance(p)
-        } elif p_kw(p, "NULL") == 1 {
-            s[0].insert.vals[nvals] = v_null()
-            p_advance(p)
-        } elif p_op(p, "-") == 1 and p_peek_next(p).kind == TK_NUMBER {
-            p_advance(p)   # -
-            let tn: Token = p_peek(p)
-            let pnum: ptr<u8> = tn.raw
-            if span_is_int(pnum, 0, tn.len) == 1 {
-                s[0].insert.vals[nvals] = v_int(0 - parse_i64_span(pnum, 0, tn.len))
-            } else {
-                s[0].insert.vals[nvals] = v_real(0.0 - parse_f64_span(pnum, 0, tn.len))
-            }
-            p_advance(p)
-        } else {
-            p_set_err(p, "expected value")
+        if p_accept_op(p, "(") == 0 {
+            p_set_err(p, "expected (")
             return 0
         }
-        nvals = nvals + 1
+        i32arr_grow(&s[0].insert.tuple_offs, &s[0].insert.tuple_cap, s[0].insert.tuple_count + 2)
+        s[0].insert.tuple_offs[s[0].insert.tuple_count] = nvals
+        while true {
+            valarr_grow(&s[0].insert.vals, &s[0].insert.val_cap, nvals + 1)
+            let t: Token = p_peek(p)
+            if t.kind == TK_NUMBER {
+                let pnum: ptr<u8> = t.raw
+                if span_is_int(pnum, 0, t.len) == 1 {
+                    s[0].insert.vals[nvals] = v_int(parse_i64_span(pnum, 0, t.len))
+                } else {
+                    s[0].insert.vals[nvals] = v_real(parse_f64_span(pnum, 0, t.len))
+                }
+                p_advance(p)
+            } elif t.kind == TK_STRING {
+                s[0].insert.vals[nvals] = string_literal_value(p, &t)
+                p_advance(p)
+            } elif p_kw(p, "NULL") == 1 {
+                s[0].insert.vals[nvals] = v_null()
+                p_advance(p)
+            } elif p_op(p, "-") == 1 and p_peek_next(p).kind == TK_NUMBER {
+                p_advance(p)   # -
+                let tn: Token = p_peek(p)
+                let pnum: ptr<u8> = tn.raw
+                if span_is_int(pnum, 0, tn.len) == 1 {
+                    s[0].insert.vals[nvals] = v_int(0 - parse_i64_span(pnum, 0, tn.len))
+                } else {
+                    s[0].insert.vals[nvals] = v_real(0.0 - parse_f64_span(pnum, 0, tn.len))
+                }
+                p_advance(p)
+            } else {
+                p_set_err(p, "expected value")
+                return 0
+            }
+            nvals = nvals + 1
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            break
+        }
+        if p_accept_op(p, ")") == 0 {
+            p_set_err(p, "expected )")
+            return 0
+        }
+        s[0].insert.tuple_count = s[0].insert.tuple_count + 1
+        s[0].insert.tuple_offs[s[0].insert.tuple_count] = nvals
         if p_accept_op(p, ",") == 1 {
             continue
         }
         break
     }
     s[0].insert.val_count = nvals
-    if p_accept_op(p, ")") == 0 {
-        p_set_err(p, "expected )")
-        return 0
-    }
     return 1
 }
 
