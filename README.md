@@ -73,10 +73,20 @@ SQLite's implicit `FROM t a` aliases, table-qualified column references
 alias-aware resolution in WHERE/GROUP BY/HAVING/ORDER BY, joins, subqueries
 and set operations (with the real table name hidden behind an alias, exactly
 like SQLite), plus `LIMIT n OFFSET m` and the legacy `LIMIT m, n` form
-applied after sorting, in subqueries, and on compound SELECTs. Nothing binds
-to the C `sqlite3` library: every token, AST node, instruction, record byte,
-journal record, index key, joined row, subquery result, view body, and page
-is Flow code.
+applied after sorting, in subqueries, and on compound SELECTs. Milestone 11
+(this tag): **ALTER TABLE** — `RENAME TO` (indexes are retargeted to the new
+table name, implicit `sqlite_autoindex_*` names are rewritten like SQLite's,
+and catalog rows are rewritten on page 1 so the rename persists), `ADD
+COLUMN` (literal defaults backfill existing rows; `DEFAULT (expr)` parses but
+is rejected at step time when the table has rows — exactly SQLite's rule;
+PK/UNIQUE/AUTOINCREMENT additions are refused), `RENAME COLUMN` (index
+catalog rows store column *indices*, so indexes stay valid with no rewrite),
+and `DROP COLUMN` (every row's record is rewritten, PK/UNIQUE/only-column
+drops are refused; indexes referencing the dropped column are removed — the
+one deliberate divergence, where SQLite leaves a dangling broken index).
+Nothing binds to the C `sqlite3` library: every token, AST node, instruction,
+record byte, journal record, index key, joined row, subquery result, view
+body, and page is Flow code.
 
 ### Table aliases and LIMIT/OFFSET (milestone 10)
 
@@ -147,8 +157,8 @@ original CREATE text; this engine does not).
 | Piece | Status |
 |-------|--------|
 | SQL lexer (`src/tokenizer.flow`) | ✅ words, numbers, strings (`''` escapes), operators (`<>`), `--` and `/* */` comments |
-| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)`; **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW` |
-| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement); **compound SELECTs** merge arm results left-to-right with sqlite-matching semantics; **views** expand to temp tables on reference |
+| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON`; **`ALTER TABLE`**: `RENAME TO`, `ADD [COLUMN]`, `RENAME [COLUMN]`, `DROP [COLUMN]`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)`; **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW` |
+| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; **ALTER TABLE** rewrites catalog rows + row records on disk (with backfill, index retarget/rename, and rowid-safe delete+reinsert row rewrites); SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement); **compound SELECTs** merge arm results left-to-right with sqlite-matching semantics; **views** expand to temp tables on reference |
 | Value system (`src/value.flow`) | ✅ 5 storage classes, type affinity, comparison rules |
 | Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor |
 | **VDBE (`src/vdbe.flow`)** | ✅ AST → bytecode compiler + stack VM (`OP_Column`, `OP_IfNot`, `OP_AggStep`, `OP_ResultRow`, …), prepared execution, result-buffer sorter |
@@ -159,9 +169,9 @@ original CREATE text; this engine does not).
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **211/211 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **340/340 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
-| **Differential tests (`tests/`)** | ✅ 31 SQL scripts — 27 hand-written (incl. transactions, indexes, joins, expression-completeness, **subqueries, CTEs**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 38 SQL scripts — 34 hand-written (incl. transactions, indexes, joins, expression-completeness, **subqueries, CTEs, ALTER TABLE**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -345,6 +355,34 @@ statement (base-table changes show through). Circular references are cut by
 a 64-level expansion guard (SQLite: "too many levels of view expansion").
 `DROP VIEW` removes the catalog row; `DROP TABLE v` on a view errors with
 "use DROP VIEW to delete view" like SQLite.
+
+### ALTER TABLE (milestone 11)
+
+All four operations rewrite the table's catalog row on page 1 (so they
+survive a reopen) and keep the b-tree rows in sync. **`RENAME TO`** walks
+every index on the table: implicit `sqlite_autoindex_<t>_<n>` names are
+rebuilt with the new table name (SQLite does the same), the index's
+`tbl_name` is retargeted, and each index catalog row is rewritten; the table
+name change itself is a delete+insert of its catalog row at the same
+rowid. **`ADD COLUMN`** appends the column and backfills every existing row
+with the evaluated default (delete + reinsert at the same rowid — the
+`btree_insert` path rejects duplicate rowids, which surfaced as a subtle bug
+where a failed later statement's rollback restored the *un*-backfilled row
+and a reload then failed the row-width check). SQLite's ADD COLUMN rules are
+matched precisely: PRIMARY KEY / UNIQUE / AUTOINCREMENT additions are
+refused, `NOT NULL` without a default is refused on a non-empty table, and a
+non-literal default (`DEFAULT (2+3)`, `DEFAULT CURRENT_*`) parses but is
+rejected at execution when the table already has rows — "Cannot add a column
+with non-constant default". A column-level `CHECK` on an added column is
+stored as a table-level check. **`RENAME COLUMN`** only rewrites the column
+name: index catalog rows store column *indices*, never names, so indexes
+remain valid with zero rewrites. **`DROP COLUMN`** refuses PRIMARY KEY,
+UNIQUE, the last remaining column, and unknown names; otherwise every row's
+record is rewritten one cell shorter, the column definition is removed, and
+indexes referencing the dropped column are dropped — the one deliberate
+divergence (SQLite leaves the index behind, broken, and every subsequent
+query on the table errors with "error in index ... after drop column"; this
+engine removes it so the catalog stays consistent).
 
 Known durability simplification: a crash in the tiny window between `COMMIT`'s
 final page flush and the journal deletion would, on reopen, roll back a

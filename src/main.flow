@@ -1271,6 +1271,98 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT x FROM m10a LIMIT 2)", 2, "plain LIMIT still works")
     total = total + 1
 
+    # ---- M11: ALTER TABLE (RENAME TO / ADD COLUMN / RENAME COLUMN /
+    # ---- DROP COLUMN) — schema and rows must stay consistent
+    header("")
+    header("ALTER TABLE (milestone 11):")
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m11a(a INTEGER PRIMARY KEY, b TEXT UNIQUE, c REAL)", "m11a create")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE INDEX m11a_c ON m11a(c)", "m11a index")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m11a VALUES (1, 'x', 1.5)", "m11a ins 1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m11a VALUES (2, 'y', 2.5)", "m11a ins 2")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "ALTER TABLE m11a RENAME TO m11u", "m11 rename table")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m11u", 2, "rename rows survive")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m11u WHERE a = 1", "x", "rename column data")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='m11u'", 2, "rename retargets indexes")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT name FROM sqlite_master WHERE name = 'sqlite_autoindex_m11u_1'", "sqlite_autoindex_m11u_1", "rename renames autoindex")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "ALTER TABLE m11u ADD COLUMN d TEXT DEFAULT 'hi';", "m11 add column default")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT d FROM m11u WHERE a = 1", "hi", "add column backfill default")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE m11u ADD COLUMN e INTEGER DEFAULT (2+3);", "add column non-constant default on rows")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "ALTER TABLE m11u ADD COLUMN f INTEGER DEFAULT 9;", "m11 add column literal")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT f FROM m11u WHERE a = 1", 9, "add column backfill literal")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "ALTER TABLE m11u RENAME COLUMN b TO bb;", "m11 rename column")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT bb FROM m11u WHERE a = 1", "x", "rename column data")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m11u VALUES (3, 'x', 3.5, 'q', 1);", "unique still enforced after rename")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m11u VALUES (3, 'z', 3.5, 'q', 1);", "m11 ins after rename")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m11u", 3, "insert after rename")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "ALTER TABLE m11u DROP COLUMN d;", "m11 drop column")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m11u", 3, "drop column keeps rows")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT f FROM m11u WHERE a = 3", 1, "drop column shifted data")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT bb FROM m11u WHERE a = 3", "z", "drop column keeps other cols")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE missing RENAME TO m;", "rename nonexistent table")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE m11u RENAME TO m11u;", "rename to self rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE m11u ADD COLUMN pk INTEGER PRIMARY KEY;", "add PK column rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE m11u ADD COLUMN uq INTEGER UNIQUE;", "add UNIQUE column rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE m11u ADD COLUMN nn INTEGER NOT NULL;", "add NOT NULL without default on rows")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE m11u RENAME COLUMN zz TO qq;", "rename nonexistent column")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE m11u DROP COLUMN a;", "drop PK column rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE m11u DROP COLUMN bb;", "drop UNIQUE column rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE m11u DROP COLUMN zz;", "drop nonexistent column")
+    total = total + 1
+
+    # ---- M11 persistence: the ALTERed schema must survive a reopen ----
+    header("")
+    header("Closing flow_test.db ...")
+    db_close(dbp)
+    let rorc8: i32 = db_open(dbp, "flow_test.db", 0)
+    if rorc8 != 0 {
+        header("REOPEN FAILED")
+        return 1
+    }
+    header("Reopened flow_test.db — ALTERed schema must survive:")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m11u", 3, "rename persists")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT name FROM sqlite_master WHERE name = 'sqlite_autoindex_m11u_1'", "sqlite_autoindex_m11u_1", "autoindex rename persists")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='m11u'", 2, "index retarget persists")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT bb FROM m11u WHERE a = 2", "y", "renamed column persists")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT f FROM m11u WHERE a = 3", 1, "added column persists")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m11u WHERE c = 1.5", 1, "index lookup on renamed table works")
+    total = total + 1
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

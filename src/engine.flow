@@ -28,9 +28,11 @@ import sqlite.tokenizer {
 import sqlite.ast {
     NameBuf, Expr, ColDef, CreateStmt, InsertStmt, SelectStmt,
     DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt,
+    AlterStmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
-    ST_CREATE_VIEW, ST_DROP_VIEW,
+    ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER,
+    ALTER_RENAME_TABLE, ALTER_ADD_COLUMN, ALTER_RENAME_COLUMN, ALTER_DROP_COLUMN,
     SET_UNION_ALL, SET_UNION, SET_INTERSECT_ALL, SET_INTERSECT,
     SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
@@ -57,7 +59,7 @@ import sqlite.dbtypes {
 }
 import sqlite.dynarr {
     i32arr_alloc, i32arr_grow, i64arr_alloc, i64arr_grow, valarr_alloc,
-    valarr_grow, coldefarr_grow, mem_free, SZ_RBUF
+    valarr_grow, coldefarr_grow, namearr_grow, mem_free, SZ_RBUF
 }
 import sqlite.idxtree {
     IdxCursor, idx_insert, idx_delete, idx_seek, idx_first, idx_next,
@@ -598,6 +600,307 @@ function create_implicit_index(db: ptr<Database>, ti: i32, colmap: ptr<i32>, nco
     return index_create_resolved(db, nm, db[0].tables[ti].name, colmap, ncols, unique, ti)
 }
 
+# ============================================================================
+# ALTER TABLE (milestone 11): RENAME TO / ADD COLUMN / RENAME COLUMN /
+# DROP COLUMN. All four rewrite the catalog row on page 1 (so they persist)
+# and keep the b-tree rows in sync. Matches sqlite3's observed semantics.
+# ============================================================================
+
+# find a column index by name in a table; -1 if absent
+function find_col(db: ptr<Database>, ti: i32, name: ptr<u8>) -> i32 {
+    let mut j: i32 = 0
+    while j < db[0].tables[ti].col_count {
+        if buf_eq_ci(db[0].tables[ti].cols[j].name.b, name) == 1 {
+            return j
+        }
+        j = j + 1
+    }
+    return -1
+}
+
+# the numeric suffix of an sqlite_autoindex_<table>_<n> name (0 if malformed)
+function autoindex_seq(name: ptr<u8>) -> i32 {
+    let mut last_under: i32 = -1
+    let mut k: i32 = 0
+    while name[k] != 0 {
+        if name[k] == 95 {
+            last_under = k
+        }
+        k = k + 1
+    }
+    if last_under < 0 {
+        return 0
+    }
+    let mut v: i32 = 0
+    let mut j: i32 = last_under + 1
+    while name[j] != 0 {
+        if name[j] < 48 or name[j] > 57 {
+            return 0
+        }
+        v = v * 10 + ((name[j] as i32) - 48)
+        j = j + 1
+    }
+    return v
+}
+
+# is this index an implicit unique index (sqlite_autoindex_<table>_<n>)?
+function index_is_autoindex(db: ptr<Database>, ii: i32, tbl: ptr<u8>) -> i32 {
+    let mut pfx: array<u8, 20> = []
+    buf_set_str(pfx, 19, "sqlite_autoindex_")
+    let nm: ptr<u8> = db[0].indexes[ii].name.b
+    let mut k: i32 = 0
+    while pfx[k] != 0 {
+        if nm[k] == 0 or nm[k] != pfx[k] {
+            return 0
+        }
+        k = k + 1
+    }
+    let mut t: i32 = 0
+    while tbl[t] != 0 {
+        if nm[k] == 0 or nm[k] != tbl[t] {
+            return 0
+        }
+        k = k + 1
+        t = t + 1
+    }
+    if nm[k] != 95 {
+        return 0
+    }
+    return 1
+}
+
+# remove index ii from the catalog: free its pages, delete its catalog row,
+# drop it from the in-memory list
+function index_drop_at(db: ptr<Database>, ii: i32) {
+    idx_free_pages(&db[0].file, db[0].indexes[ii].rootpage)
+    btree_delete(&db[0].file, 1, db[0].indexes[ii].schema_rowid)
+    mem_free(db[0].indexes[ii].cols as ptr<void>)
+    db[0].indexes[ii].cols = null
+    db[0].indexes[ii].col_cap = 0
+    let mut i: i32 = ii
+    while i < db[0].index_count - 1 {
+        db[0].indexes[i] = db[0].indexes[i + 1]
+        i = i + 1
+    }
+    db[0].index_count = db[0].index_count - 1
+    db[0].indexes[db[0].index_count] = Index {
+        name: NameBuf { b: [] }, table: NameBuf { b: [] }, col_count: 0,
+        cols: null, col_cap: 0, unique: 0, rootpage: 0, schema_rowid: 0
+    }
+}
+
+function exec_alter(db: ptr<Database>, a: ptr<AlterStmt>) -> i32 {
+    let ti: i32 = find_table(db, a[0].table.b)
+    if ti < 0 {
+        let tnm: string = a[0].table.b
+        db_set_err(db, "no such table: " + tnm)
+        return 1
+    }
+    if a[0].op == ALTER_RENAME_TABLE {
+        return alter_rename_table(db, ti, a)
+    }
+    if a[0].op == ALTER_ADD_COLUMN {
+        return alter_add_column(db, ti, a)
+    }
+    if a[0].op == ALTER_RENAME_COLUMN {
+        return alter_rename_column(db, ti, a)
+    }
+    return alter_drop_column(db, ti, a)
+}
+
+# ALTER TABLE name RENAME TO new
+function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i32 {
+    # target must be free (sqlite: "there is already another table or index
+    # with this name: <new>") — views included
+    if find_table(db, a[0].new_name.b) >= 0 or find_index(db, a[0].new_name.b) >= 0 or find_view(db, a[0].new_name.b) >= 0 {
+        let nnm: string = a[0].new_name.b
+        db_set_err(db, "there is already another table or index with this name: " + nnm)
+        return 1
+    }
+    # retarget every index on the table; autoindexes get the new table's name
+    let mut ii: i32 = 0
+    while ii < db[0].index_count {
+        if buf_eq_ci(db[0].indexes[ii].table.b, a[0].table.b) == 1 {
+            if index_is_autoindex(db, ii, a[0].table.b) == 1 {
+                let mut nn: NameBuf = NameBuf { b: [] }
+                autoindex_name(a[0].new_name.b, autoindex_seq(db[0].indexes[ii].name.b), nn.b)
+                db[0].indexes[ii].name = nn
+            }
+            buf_set_str(db[0].indexes[ii].table.b, 127, a[0].new_name.b)
+            if update_index_rootpage(db, ii) != 0 {
+                db_set_err(db, "schema write failed")
+                return 1
+            }
+        }
+        ii = ii + 1
+    }
+    buf_set_str(db[0].tables[ti].name.b, 127, a[0].new_name.b)
+    if update_schema_rootpage(db, ti) != 0 {
+        db_set_err(db, "schema write failed")
+        return 1
+    }
+    return 0
+}
+
+# ALTER TABLE name ADD [COLUMN] coldef — append the column, backfill existing
+# rows with the declared default (or NULL), store any CHECK as a table check
+function alter_add_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i32 {
+    let ncols: i32 = db[0].tables[ti].col_count
+    if find_col(db, ti, a[0].col.name.b) >= 0 {
+        let cnm: string = a[0].col.name.b
+        db_set_err(db, "duplicate column name: " + cnm)
+        return 1
+    }
+    # NOT NULL without a default on a non-empty table: sqlite refuses because
+    # the backfill would be NULL
+    if a[0].col.notnull == 1 and a[0].col.has_default == 0 and db[0].tables[ti].row_count > 0 {
+        db_set_err(db, "Cannot add a NOT NULL column with default value NULL")
+        return 1
+    }
+    # a non-literal default (DEFAULT (2+3), DEFAULT CURRENT_*) cannot backfill
+    # existing rows: sqlite rejects it at step time when the table has rows
+    if a[0].col.has_default == 1 and a[0].col.dflt_lit == 0 and db[0].tables[ti].row_count > 0 {
+        db_set_err(db, "Cannot add a column with non-constant default")
+        return 1
+    }
+    coldefarr_grow(&db[0].tables[ti].cols, &db[0].tables[ti].col_cap, ncols + 1)
+    db[0].tables[ti].cols[ncols] = a[0].col
+    db[0].tables[ti].col_count = ncols + 1
+    if buf_len(a[0].chk.b) > 0 {
+        namearr_grow(&db[0].tables[ti].checks, &db[0].tables[ti].checks_cap, db[0].tables[ti].check_count + 1)
+        db[0].tables[ti].checks[db[0].tables[ti].check_count] = a[0].chk
+        db[0].tables[ti].check_count = db[0].tables[ti].check_count + 1
+    }
+    # backfill: each existing row gains the default value (or NULL); the
+    # row's record is rewritten in place (same rowid)
+    let mut r: i32 = 0
+    while r < db[0].tables[ti].row_count {
+        let mut row: Row = db[0].tables[ti].rows[r]
+        row_ensure_cells(&row, ncols + 1)
+        row.cells[ncols] = default_value(db, ti, ncols)
+        db[0].tables[ti].rows[r] = row
+        let mut rec: array<u8, 4096> = []
+        let rl: i32 = record_encode(row.cells, ncols + 1, rec, 4096)
+        btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
+        let rr: i32 = btree_insert(&db[0].file, db[0].tables[ti].rootpage, row.rowid, rec, rl)
+        if rr < 0 {
+            db_set_err(db, "row rewrite failed")
+            return 1
+        }
+        r = r + 1
+    }
+    if update_schema_rootpage(db, ti) != 0 {
+        db_set_err(db, "schema write failed")
+        return 1
+    }
+    return 0
+}
+
+# ALTER TABLE name RENAME [COLUMN] old TO new — column indices are stored in
+# index catalog rows (not names), so no index rewrite is needed
+function alter_rename_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i32 {
+    let ci: i32 = find_col(db, ti, a[0].old_col.b)
+    if ci < 0 {
+        let onm: string = a[0].old_col.b
+        db_set_err(db, "no such column: \"" + onm + "\"")
+        return 1
+    }
+    let mut j: i32 = 0
+    while j < db[0].tables[ti].col_count {
+        if j != ci and buf_eq_ci(db[0].tables[ti].cols[j].name.b, a[0].new_name.b) == 1 {
+            let nnm2: string = a[0].new_name.b
+            db_set_err(db, "duplicate column name: " + nnm2)
+            return 1
+        }
+        j = j + 1
+    }
+    buf_set_str(db[0].tables[ti].cols[ci].name.b, 127, a[0].new_name.b)
+    if update_schema_rootpage(db, ti) != 0 {
+        db_set_err(db, "schema write failed")
+        return 1
+    }
+    return 0
+}
+
+# ALTER TABLE name DROP [COLUMN] col — drop the column, rewrite every row,
+# and drop any indexes that referenced it (sqlite leaves the index dangling
+# and errors on use; we remove it so the catalog stays consistent)
+function alter_drop_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i32 {
+    let ci: i32 = find_col(db, ti, a[0].old_col.b)
+    if ci < 0 {
+        let onm2: string = a[0].old_col.b
+        db_set_err(db, "no such column: \"" + onm2 + "\"")
+        return 1
+    }
+    if db[0].tables[ti].col_count == 1 {
+        let onm3: string = a[0].old_col.b
+        db_set_err(db, "cannot drop column \"" + onm3 + "\": no other columns exist")
+        return 1
+    }
+    if db[0].tables[ti].cols[ci].pk == 1 {
+        let onm4: string = a[0].old_col.b
+        db_set_err(db, "cannot drop PRIMARY KEY column: \"" + onm4 + "\"")
+        return 1
+    }
+    if db[0].tables[ti].cols[ci].unique == 1 {
+        let onm5: string = a[0].old_col.b
+        db_set_err(db, "cannot drop UNIQUE column: \"" + onm5 + "\"")
+        return 1
+    }
+    # drop indexes referencing this column (iterate downward so removals keep
+    # the remaining indices valid)
+    let mut ii: i32 = db[0].index_count - 1
+    while ii >= 0 {
+        if buf_eq_ci(db[0].indexes[ii].table.b, a[0].table.b) == 1 {
+            let mut refs: i32 = 0
+            let mut k2: i32 = 0
+            while k2 < db[0].indexes[ii].col_count {
+                if db[0].indexes[ii].cols[k2] == ci {
+                    refs = 1
+                }
+                k2 = k2 + 1
+            }
+            if refs == 1 {
+                index_drop_at(db, ii)
+            }
+        }
+        ii = ii - 1
+    }
+    # rewrite every row: remove the cell at column ci and persist
+    let ncols: i32 = db[0].tables[ti].col_count
+    let mut r: i32 = 0
+    while r < db[0].tables[ti].row_count {
+        let mut row: Row = db[0].tables[ti].rows[r]
+        let mut k: i32 = ci
+        while k < ncols - 1 {
+            row.cells[k] = row.cells[k + 1]
+            k = k + 1
+        }
+        row.cells[ncols - 1] = v_null()
+        let mut rec: array<u8, 4096> = []
+        let rl: i32 = record_encode(row.cells, ncols - 1, rec, 4096)
+        btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
+        let rr: i32 = btree_insert(&db[0].file, db[0].tables[ti].rootpage, row.rowid, rec, rl)
+        if rr < 0 {
+            db_set_err(db, "row rewrite failed")
+            return 1
+        }
+        r = r + 1
+    }
+    # remove the column definition
+    let mut k3: i32 = ci
+    while k3 < ncols - 1 {
+        db[0].tables[ti].cols[k3] = db[0].tables[ti].cols[k3 + 1]
+        k3 = k3 + 1
+    }
+    db[0].tables[ti].col_count = ncols - 1
+    if update_schema_rootpage(db, ti) != 0 {
+        db_set_err(db, "schema write failed")
+        return 1
+    }
+    return 0
+}
+
 # CREATE VIEW name AS select-stmt — the body is stored as raw SQL text in a
 # catalog row (type "view"), like sqlite_master.sql, and re-parsed lazily
 # when a query references the view (see sel_materialize's view expansion).
@@ -1002,21 +1305,7 @@ function exec_drop_index(db: ptr<Database>, d: ptr<DropIndexStmt>) -> i32 {
         db_set_err(db, "no such index")
         return 1
     }
-    idx_free_pages(&db[0].file, db[0].indexes[ii].rootpage)
-    btree_delete(&db[0].file, 1, db[0].indexes[ii].schema_rowid)
-    mem_free(db[0].indexes[ii].cols as ptr<void>)
-    db[0].indexes[ii].cols = null
-    db[0].indexes[ii].col_cap = 0
-    let mut i: i32 = ii
-    while i < db[0].index_count - 1 {
-        db[0].indexes[i] = db[0].indexes[i + 1]
-        i = i + 1
-    }
-    db[0].index_count = db[0].index_count - 1
-    db[0].indexes[db[0].index_count] = Index {
-        name: NameBuf { b: [] }, table: NameBuf { b: [] }, col_count: 0,
-        cols: null, col_cap: 0, unique: 0, rootpage: 0, schema_rowid: 0
-    }
+    index_drop_at(db, ii)
     return 0
 }
 
@@ -3383,6 +3672,9 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     if s[0].kind == ST_DROP_VIEW {
         return exec_drop_view(db, &s[0].drop)
     }
+    if s[0].kind == ST_ALTER {
+        return exec_alter(db, &s[0].alter)
+    }
     if s[0].kind == ST_INSERT {
         return exec_insert(db, &s[0].insert)
     }
@@ -4207,7 +4499,7 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres
             # this statement: everything from here on is dropped when it ends
             db[0].temp_start = db[0].table_count
             let mut is_write: i32 = 0
-            if s.kind == ST_CREATE or s.kind == ST_DROP or s.kind == ST_INSERT or s.kind == ST_UPDATE or s.kind == ST_DELETE or s.kind == ST_CREATE_INDEX or s.kind == ST_DROP_INDEX or s.kind == ST_CREATE_VIEW or s.kind == ST_DROP_VIEW {
+            if s.kind == ST_CREATE or s.kind == ST_DROP or s.kind == ST_INSERT or s.kind == ST_UPDATE or s.kind == ST_DELETE or s.kind == ST_CREATE_INDEX or s.kind == ST_DROP_INDEX or s.kind == ST_CREATE_VIEW or s.kind == ST_DROP_VIEW or s.kind == ST_ALTER {
                 is_write = 1
             }
             if is_write == 1 and db[0].txn == 1 {
@@ -4405,6 +4697,15 @@ export function zero_stmt() -> Stmt {
             col_count: 0, cols: null, col_cap: 0, unique: 0
         },
         drop_index: DropIndexStmt { name: NameBuf { b: [] } },
-        create_view: CreateViewStmt { name: NameBuf { b: [] }, sql_len: 0, sql: null }
+        create_view: CreateViewStmt { name: NameBuf { b: [] }, sql_len: 0, sql: null },
+        alter: AlterStmt {
+            table: NameBuf { b: [] }, op: 0,
+            new_name: NameBuf { b: [] }, old_col: NameBuf { b: [] },
+            col: ColDef {
+                name: NameBuf { b: [] }, aff: 0, pk: 0, notnull: 0,
+                pk_rowid: 0, unique: 0, has_default: 0, dflt_lit: 0, dflt: NameBuf { b: [] }
+            },
+            chk: NameBuf { b: [] }
+        }
     }
 }

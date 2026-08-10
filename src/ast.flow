@@ -21,6 +21,13 @@ export const ST_CREATE_INDEX: i32 = 10
 export const ST_DROP_INDEX: i32 = 11
 export const ST_CREATE_VIEW: i32 = 12
 export const ST_DROP_VIEW: i32 = 13
+export const ST_ALTER: i32 = 14
+
+# ---- ALTER TABLE operations ----
+export const ALTER_RENAME_TABLE: i32 = 1
+export const ALTER_ADD_COLUMN: i32 = 2
+export const ALTER_RENAME_COLUMN: i32 = 3
+export const ALTER_DROP_COLUMN: i32 = 4
 
 # ---- Compound SELECT set operators (milestone 8) ----
 # A compound select is a flat list of arms: arm 0 is the SelectStmt itself;
@@ -132,6 +139,8 @@ export struct ColDef {
     pk_rowid: i32,    # 1 if declared exactly INTEGER PRIMARY KEY: the rowid alias
     unique: i32,      # column-level UNIQUE constraint
     has_default: i32,
+    dflt_lit: i32,    # 1 if the DEFAULT is a literal (ADD COLUMN only: non-literal
+                      # defaults are rejected when the table already has rows)
     dflt: NameBuf  # raw SQL text of the DEFAULT expression (empty if none)
 }
 
@@ -277,5 +286,16 @@ export struct Stmt {
     delete: DeleteStmt,
     create_index: CreateIndexStmt,
     drop_index: DropIndexStmt,
-    create_view: CreateViewStmt
+    create_view: CreateViewStmt,
+    alter: AlterStmt
+}
+
+# ALTER TABLE ... — RENAME TO / ADD COLUMN / RENAME COLUMN / DROP COLUMN
+export struct AlterStmt {
+    table: NameBuf,
+    op: i32,
+    new_name: NameBuf,   # RENAME TO target, or the new name for RENAME COLUMN
+    old_col: NameBuf,    # RENAME COLUMN / DROP COLUMN source column
+    col: ColDef,         # ADD COLUMN definition
+    chk: NameBuf         # ADD COLUMN's CHECK expression (raw SQL), if any
 }

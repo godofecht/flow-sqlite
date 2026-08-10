@@ -21,7 +21,7 @@ import sqlite.ast { Expr, ColDef, NameBuf, SelCol }
 # ---- struct sizes (must match the generated C; verify on struct changes) ----
 export const SZ_VALUE: i64 = 96
 export const SZ_ROW: i64 = 24
-export const SZ_COLDEF: i64 = 280
+export const SZ_COLDEF: i64 = 284
 export const SZ_NAMEBUF: i64 = 128
 export const SZ_SELCOL: i64 = 268
 export const SZ_TOKEN: i64 = 144
@@ -184,7 +184,7 @@ export function coldefarr_grow(a: ptr<ptr<ColDef> >, cap: ptr<i32>, need: i32) {
     a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_COLDEF) as ptr<ColDef>
     let mut i: i32 = cap[0]
     while i < nc {
-        a[0][i] = ColDef { name: NameBuf { b: [] }, aff: 0, pk: 0, notnull: 0, pk_rowid: 0, unique: 0, has_default: 0, dflt: NameBuf { b: [] } }
+        a[0][i] = ColDef { name: NameBuf { b: [] }, aff: 0, pk: 0, notnull: 0, pk_rowid: 0, unique: 0, has_default: 0, dflt_lit: 0, dflt: NameBuf { b: [] } }
         i = i + 1
     }
     cap[0] = nc

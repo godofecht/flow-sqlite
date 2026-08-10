@@ -19,10 +19,11 @@ import sqlite.dynarr {
 }
 import sqlite.ast {
     NameBuf, Expr, ColDef, SelCol, CreateStmt, InsertStmt, SelectStmt,
-    DropStmt, CreateIndexStmt, DropIndexStmt, Stmt,
+    DropStmt, CreateIndexStmt, DropIndexStmt, Stmt, AlterStmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
-    ST_CREATE_VIEW, ST_DROP_VIEW,
+    ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER,
+    ALTER_RENAME_TABLE, ALTER_ADD_COLUMN, ALTER_RENAME_COLUMN, ALTER_DROP_COLUMN,
     SET_UNION_ALL, SET_UNION, SET_INTERSECT_ALL, SET_INTERSECT,
     SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
@@ -1375,6 +1376,9 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_kw(p, "CREATE") == 1 {
         return parse_create(p, s)
     }
+    if p_kw(p, "ALTER") == 1 {
+        return parse_alter(p, s)
+    }
     if p_kw(p, "DROP") == 1 {
         return parse_drop(p, s)
     }
@@ -1970,6 +1974,243 @@ function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_at_end(p) == 0 and p_op(p, ";") == 0 {
         p_set_err(p, "syntax error")
         return 0
+    }
+    return 1
+}
+
+# ALTER TABLE name RENAME TO new | RENAME [COLUMN] old TO new |
+# ADD [COLUMN] coldef | DROP [COLUMN] col
+function parse_alter(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    p_advance(p)   # ALTER
+    if p_accept_kw(p, "TABLE") == 0 {
+        p_set_err(p, "expected TABLE")
+        return 0
+    }
+    s[0].kind = ST_ALTER
+    if p_read_name(p, s[0].alter.table.b, 127) == 0 {
+        return 0
+    }
+    if p_kw(p, "RENAME") == 1 {
+        p_advance(p)
+        if p_kw(p, "TO") == 1 {
+            p_advance(p)
+            s[0].alter.op = ALTER_RENAME_TABLE
+            if p_read_name(p, s[0].alter.new_name.b, 127) == 0 {
+                return 0
+            }
+        } else {
+            p_accept_kw(p, "COLUMN")   # optional
+            s[0].alter.op = ALTER_RENAME_COLUMN
+            if p_read_name(p, s[0].alter.old_col.b, 127) == 0 {
+                return 0
+            }
+            if p_accept_kw(p, "TO") == 0 {
+                p_set_err(p, "expected TO")
+                return 0
+            }
+            if p_read_name(p, s[0].alter.new_name.b, 127) == 0 {
+                return 0
+            }
+        }
+    } elif p_accept_kw(p, "ADD") == 1 {
+        p_accept_kw(p, "COLUMN")   # optional
+        s[0].alter.op = ALTER_ADD_COLUMN
+        if parse_add_column(p, s) == 0 {
+            return 0
+        }
+    } elif p_accept_kw(p, "DROP") == 1 {
+        p_accept_kw(p, "COLUMN")   # optional
+        s[0].alter.op = ALTER_DROP_COLUMN
+        if p_read_name(p, s[0].alter.old_col.b, 127) == 0 {
+            return 0
+        }
+    } else {
+        p_set_err(p, "expected RENAME, ADD, or DROP")
+        return 0
+    }
+    if p_at_end(p) == 0 and p_op(p, ";") == 0 {
+        p_set_err(p, "syntax error")
+        return 0
+    }
+    return 1
+}
+
+# ADD COLUMN <coldef> — the same column-definition grammar as CREATE TABLE
+# minus the constraints SQLite forbids on added columns (PRIMARY KEY, UNIQUE,
+# AUTOINCREMENT). CHECK is allowed and stored as a table-level check.
+function parse_add_column(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    let mut cd: ColDef = ColDef {
+        name: NameBuf { b: [] }, aff: AFF_NONE, pk: 0, notnull: 0,
+        pk_rowid: 0, unique: 0, has_default: 0, dflt_lit: 0, dflt: NameBuf { b: [] }
+    }
+    if p_read_name(p, cd.name.b, 127) == 0 {
+        return 0
+    }
+    let tt: Token = p_peek(p)
+    if tt.kind == TK_WORD {
+        let mut tn: array<u8, 128> = []
+        let tnlen: i32 = tok_raw_copy(p[0].toks, p[0].pos, tn, 127)
+        cd.aff = col_affinity(tn, tnlen)
+        p_advance(p)
+    }
+    while true {
+        if p_kw(p, "PRIMARY") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "KEY") == 1 {
+            p_set_err(p, "Cannot add a PRIMARY KEY column")
+            return 0
+        } elif p_kw(p, "UNIQUE") == 1 {
+            p_set_err(p, "Cannot add a UNIQUE column")
+            return 0
+        } elif p_kw(p, "AUTOINCREMENT") == 1 {
+            p_set_err(p, "Cannot add a PRIMARY KEY column")
+            return 0
+        } elif p_kw(p, "NOT") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "NULL") == 1 {
+            cd.notnull = 1
+            p_advance(p)
+            p_advance(p)
+        } elif p_kw(p, "DEFAULT") == 1 {
+            p_advance(p)
+            if parse_add_default(p, &cd) == 0 {
+                return 0
+            }
+        } elif p_kw(p, "CHECK") == 1 {
+            p_advance(p)
+            if parse_add_check(p, s) == 0 {
+                return 0
+            }
+        } elif p_kw(p, "REFERENCES") == 1 {
+            if parse_fk_clause(p) == 0 {
+                return 0
+            }
+        } elif p_kw(p, "CONSTRAINT") == 1 {
+            p_advance(p)
+            let mut scratch: NameBuf = NameBuf { b: [] }
+            if p_read_name(p, scratch.b, 127) == 0 {
+                return 0
+            }
+        } else {
+            break
+        }
+    }
+    s[0].alter.col = cd
+    return 1
+}
+
+# DEFAULT <const-expr> for ADD COLUMN — captured as raw SQL text into the
+# ColDef, mirroring CREATE TABLE's parse_constraint_default (column refs and
+# CURRENT_* rejected the same way)
+function parse_add_default(p: ptr<Parser>, cd: ptr<ColDef>) -> i32 {
+    let cstart: i32 = p[0].pos
+    let eidx: i32 = p_parse_expr(p, 0)
+    if p[0].ok == 0 {
+        return 0
+    }
+    if dflt_has_col(p, eidx) == 1 {
+        let cdnm: string = cd[0].name.b
+        p_set_err(p, "default value of column [" + cdnm + "] is not constant")
+        return 0
+    }
+    let cend: i32 = p[0].pos
+    if cend <= cstart {
+        p_set_err(p, "expected DEFAULT expression")
+        return 0
+    }
+    # CURRENT_TIMESTAMP / CURRENT_DATE / CURRENT_TIME are a documented gap
+    # (no wall clock) — fail loudly like CREATE TABLE does
+    let cs0: i32 = p[0].toks[cstart].start
+    let ce0: i32 = p[0].toks[cend - 1].start + p[0].toks[cend - 1].len
+    let mut txt: array<u8, 32> = []
+    let mut n0: i32 = ce0 - cs0
+    if n0 > 31 {
+        n0 = 31
+    }
+    let ps0: ptr<u8> = p[0].sql
+    let mut k0: i32 = 0
+    while k0 < n0 {
+        txt[k0] = ps0[cs0 + k0]
+        k0 = k0 + 1
+    }
+    txt[n0] = 0
+    let mut cur_ts: array<u8, 24> = []
+    buf_set_str(cur_ts, 23, "CURRENT_TIMESTAMP")
+    let mut cur_date: array<u8, 16> = []
+    buf_set_str(cur_date, 15, "CURRENT_DATE")
+    let mut cur_time: array<u8, 16> = []
+    buf_set_str(cur_time, 15, "CURRENT_TIME")
+    if buf_eq_ci(txt, cur_ts) == 1 or buf_eq_ci(txt, cur_date) == 1 or buf_eq_ci(txt, cur_time) == 1 {
+        p_set_err(p, "CURRENT_TIMESTAMP defaults are not supported yet")
+        return 0
+    }
+    # sqlite's ADD COLUMN grammar: DEFAULT <literal> or DEFAULT (<expr>). A
+    # bare function call (e.g. DEFAULT abs(5)) is a parse error; a
+    # parenthesized expression parses but is rejected at step time when the
+    # table already has rows ("Cannot add a column with non-constant
+    # default"). dflt_lit carries that distinction to exec_alter.
+    let mut lit: i32 = 0
+    if tok_is_op(p[0].toks, cstart, "(") == 1 {
+        lit = 0
+    } else {
+        let e: Expr = p[0].arena[eidx]
+        if e.kind == EX_LITERAL {
+            lit = 1
+        } elif e.kind == EX_UNARY and e.op == OP_SUB and e.right >= 0 and p[0].arena[e.right].kind == EX_LITERAL {
+            lit = 1
+        } else {
+            p_set_err(p, "syntax error")
+            return 0
+        }
+    }
+    let s0: i32 = p[0].toks[cstart].start
+    let e0: i32 = p[0].toks[cend - 1].start + p[0].toks[cend - 1].len
+    let n: i32 = e0 - s0
+    if n > 127 {
+        p_set_err(p, "DEFAULT expression too long")
+        return 0
+    }
+    cd[0].has_default = 1
+    cd[0].dflt_lit = lit
+    buf_set_str(cd[0].dflt.b, 127, "")
+    let psrc: ptr<u8> = p[0].sql
+    let mut k: i32 = 0
+    while k < n {
+        cd[0].dflt.b[k] = psrc[s0 + k]
+        k = k + 1
+    }
+    return 1
+}
+
+# CHECK (expr) on an ADD COLUMN — SQLite stores it as a table-level check
+function parse_add_check(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    if p_accept_op(p, "(") == 0 {
+        p_set_err(p, "expected (")
+        return 0
+    }
+    let cstart: i32 = p[0].pos
+    let eidx: i32 = p_parse_expr(p, 0)
+    if p[0].ok == 0 {
+        return 0
+    }
+    let cend: i32 = p[0].pos
+    if p_accept_op(p, ")") == 0 {
+        p_set_err(p, "expected )")
+        return 0
+    }
+    if cend <= cstart {
+        p_set_err(p, "expected CHECK expression")
+        return 0
+    }
+    let s0: i32 = p[0].toks[cstart].start
+    let e0: i32 = p[0].toks[cend - 1].start + p[0].toks[cend - 1].len
+    let n: i32 = e0 - s0
+    if n > 127 {
+        p_set_err(p, "CHECK expression too long")
+        return 0
+    }
+    buf_set_str(s[0].alter.chk.b, 127, "")
+    let psrc: ptr<u8> = p[0].sql
+    let mut k: i32 = 0
+    while k < n {
+        s[0].alter.chk.b[k] = psrc[s0 + k]
+        k = k + 1
     }
     return 1
 }
