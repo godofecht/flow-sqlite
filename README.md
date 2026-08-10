@@ -46,18 +46,27 @@ and CTEs** — scalar subqueries (`(SELECT max(x) FROM t)`), `IN`/`NOT IN
 expressions (chained, and usable inside subqueries). Subqueries with a
 single FROM table run inside the VDBE (folded to literals at compile time
 when scalar, so the tree-walker only pays when a subquery joins); join
-subqueries materialize into temp tables. Nothing
-binds to the C `sqlite3` library: every token, AST node, instruction, record
-byte, journal record, index key, joined row, subquery result, and page is
-Flow code.
+subqueries materialize into temp tables. Milestone 8 (this tag): **set
+operations and views** — `UNION`/`UNION ALL`, `INTERSECT`, `EXCEPT` (each
+arm runs as its own SELECT; the results fold strictly left-to-right with
+equal precedence, exactly matching real SQLite — which deviates from the SQL
+standard's tighter INTERSECT binding), compound `ORDER BY` (ordinals and
+output-column names) and `LIMIT`, per-arm width checking with sqlite's error,
+and `CREATE VIEW` / `DROP VIEW` with select-through-view queries: view
+bodies are stored as raw SQL text in the catalog (like `sqlite_master.sql`),
+re-parsed lazily on reference, and expanded into temp tables — so views
+chain (a view over a view), work in joins, subqueries, and set operations,
+and survive across runs. Nothing binds to the C `sqlite3` library: every
+token, AST node, instruction, record byte, journal record, index key, joined
+row, subquery result, view body, and page is Flow code.
 
 ## Status
 
 | Piece | Status |
 |-------|--------|
 | SQL lexer (`src/tokenizer.flow`) | ✅ words, numbers, strings (`''` escapes), operators (`<>`), `--` and `/* */` comments |
-| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)` |
-| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement) |
+| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)`; **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW` |
+| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement); **compound SELECTs** merge arm results left-to-right with sqlite-matching semantics; **views** expand to temp tables on reference |
 | Value system (`src/value.flow`) | ✅ 5 storage classes, type affinity, comparison rules |
 | Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor |
 | **VDBE (`src/vdbe.flow`)** | ✅ AST → bytecode compiler + stack VM (`OP_Column`, `OP_IfNot`, `OP_AggStep`, `OP_ResultRow`, …), prepared execution, result-buffer sorter |
@@ -221,6 +230,39 @@ Subqueries come in four shapes and each is handled where it appears:
 
 Correlated subqueries (referencing the outer row) are not supported yet —
 the parser rejects column references that don't resolve.
+
+### Set operations and views (milestone 8)
+
+**Compound SELECTs** parse to a flat arm list (arm 0 is the select itself,
+arms 1..n live in the parser's subs pool, with a set operator between
+consecutive arms). Each arm runs as an ordinary SELECT — the whole machinery
+from earlier milestones (CTEs, subqueries, joins, views) composes inside
+arms — and the results then fold strictly left-to-right. Real SQLite gives
+`UNION`/`INTERSECT`/`EXCEPT` *equal* precedence and left-associates them
+(verifying `SELECT 1 UNION SELECT 2 INTERSECT SELECT 2` → `2` exposed that
+this deviates from the SQL standard, which binds INTERSECT tighter — the
+engine matches SQLite, not the standard). `UNION`/`INTERSECT`/`EXCEPT`
+deduplicate row-wise (NULL == NULL); `ALL` variants keep duplicates via
+per-distinct-row multiplicities. The last arm's `ORDER BY` (ordinals or
+leftmost-arm output column names) and `LIMIT` apply to the merged result;
+per-arm width mismatches raise sqlite's exact "SELECTs to the left and right
+of UNION..." error; `ORDER BY`/`LIMIT` before the final arm are parse
+errors like sqlite. Compound selects (and anything containing one, e.g. a
+`UNION` inside an `IN` subquery) route to the tree-walking executor — the
+VDBE path stays join-free, so compounds are single-executor by design.
+
+**Views** store only their body as raw SQL text in the page-1 catalog (a
+`"view"` row: type, name, sql — the same shape as `sqlite_master.sql`), so
+they persist across runs and re-parse on every reference; body text is
+capped at 63 bytes by the engine's Value text limit. A `FROM v` reference
+expands at materialization time: the stored SQL is parsed with a fresh
+parser, executed, and the result materialized as a statement-scoped temp
+table named `v` — so views chain (a view whose body reads another view),
+work inside subqueries, joins, and set operations, and are re-evaluated per
+statement (base-table changes show through). Circular references are cut by
+a 64-level expansion guard (SQLite: "too many levels of view expansion").
+`DROP VIEW` removes the catalog row; `DROP TABLE v` on a view errors with
+"use DROP VIEW to delete view" like SQLite.
 
 Known durability simplification: a crash in the tiny window between `COMMIT`'s
 final page flush and the journal deletion would, on reopen, roll back a
@@ -430,10 +472,15 @@ tree-walker before timing.
 - **Subqueries, continued.** Correlated subqueries (outer-row references —
   the parser currently rejects them), `IN` with multi-column subqueries,
   subqueries in UPDATE/DELETE targets, `EXISTS` with correlated columns.
-- **Set operations and views.** `UNION`/`INTERSECT`/`EXCEPT`, `CREATE
-  VIEW`, `ALTER TABLE` (rename / add column), triggers.
+- **Schema evolution.** `ALTER TABLE` (rename / add column), triggers;
+  `INSERT`/`UPDATE`/`DELETE` through views (SQLite routes those via
+  INSTEAD OF triggers, which we don't have yet).
 - **Constraints.** `FOREIGN KEY`, `CHECK`, `DEFAULT`, `UNIQUE`/`NOT NULL`
   as full inline constraint syntax.
+- **Compound depth.** `INTERSECT ALL` / `EXCEPT ALL` (implemented, but the
+  system sqlite3 here rejects the syntax so the corpus skips them);
+  per-arm aggregates; `VALUES (...), (...)` multi-row INSERT; table
+  aliases in FROM.
 - **Query planning.** Multi-column index prefix matches (`WHERE a = 1 AND
   b = 2` on `(a, b)`), which `idx_restrict` currently falls back to a full
   scan for; index-ordered GROUP BY plans; choosing the hash-join side by

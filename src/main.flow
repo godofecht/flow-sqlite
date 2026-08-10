@@ -1033,6 +1033,97 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "UPDATE m7a SET x = x + (SELECT 1) WHERE x IS NOT NULL; SELECT COUNT(*) FROM m7a WHERE x > 2", 2, "subquery in UPDATE")
     total = total + 1
 
+    # ---- milestone 8: set operations + views ----
+    db_exec(dbp, "CREATE TABLE m8a(n INTEGER, v TEXT);")
+    db_exec(dbp, "INSERT INTO m8a VALUES (1,'one');")
+    db_exec(dbp, "INSERT INTO m8a VALUES (2,'two');")
+    db_exec(dbp, "INSERT INTO m8a VALUES (2,'two');")
+    db_exec(dbp, "INSERT INTO m8a VALUES (3,'three');")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT n FROM m8a UNION SELECT n FROM m8a)", 3, "UNION dedup")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT n FROM m8a UNION ALL SELECT n FROM m8a)", 8, "UNION ALL keeps dupes")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT n FROM m8a INTERSECT SELECT n FROM m8a WHERE n >= 2)", 2, "INTERSECT")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT n FROM m8a EXCEPT SELECT n FROM m8a WHERE n = 2)", 2, "EXCEPT")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT 1 UNION ALL SELECT 1 UNION SELECT 1)", 1, "UNION dedups ALL prefix")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT 1 UNION SELECT 2 INTERSECT SELECT 2)", 1, "left-assoc 1: (1 UNION 2) INTERSECT 2")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT 2 INTERSECT SELECT 2 UNION SELECT 3)", 2, "left-assoc 2: (2 INTERSECT 2) UNION 3")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT 1 UNION SELECT 2 INTERSECT SELECT 3 UNION SELECT 4)", 1, "left-assoc chain")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT 1 UNION SELECT 2 EXCEPT SELECT 2 UNION SELECT 3)", 2, "EXCEPT in chain")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT 1 INTERSECT SELECT 2 UNION SELECT 3)", 1, "INTERSECT then UNION")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT NULL UNION SELECT 1)", 2, "UNION keeps NULL")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT NULL UNION ALL SELECT NULL)", 2, "UNION ALL NULLs")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT 1 UNION SELECT 1)", 1, "UNION same row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT 1 UNION ALL SELECT 1)", 2, "UNION ALL same row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT n FROM m8a UNION SELECT n + 1 FROM m8a)", 4, "UNION expression arms")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(n) FROM (SELECT n FROM m8a UNION SELECT n FROM m8a)", 6, "UNION aggregate")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m8a WHERE n IN (SELECT n FROM m8a UNION SELECT 5)", 4, "UNION in IN subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (WITH u AS (SELECT n FROM m8a WHERE n >= 2) SELECT * FROM u UNION SELECT * FROM u)", 2, "UNION of CTE")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT n FROM m8a UNION SELECT v FROM m8a)", 6, "UNION int with text")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT a FROM (SELECT 1 AS a UNION SELECT 2 ORDER BY 1 DESC LIMIT 1))", 2, "compound ORDER BY ordinal")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT a FROM (SELECT 1 AS a UNION SELECT 2 AS b ORDER BY a DESC LIMIT 1))", 2, "compound ORDER BY name")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT 1 UNION SELECT 2 ORDER BY 1 LIMIT 1)", 1, "compound LIMIT")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT 1,2 UNION SELECT 1", "compound column count mismatch")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT 1 ORDER BY 1 UNION SELECT 2", "compound ORDER BY before UNION")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT 1 LIMIT 1 UNION SELECT 2", "compound LIMIT before UNION")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE VIEW m8v AS SELECT n FROM m8a WHERE n >= 2;", "view create")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m8v", 3, "view select")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(n) FROM m8v", 7, "view aggregate")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m8v WHERE n = 2", 2, "view filter")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT n FROM m8v) AS q", 3, "view in FROM subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m8v, m8a WHERE m8v.n = m8a.n", 5, "view in join")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE VIEW m8v2 AS SELECT n * 10 AS m FROM m8v;", "view of view")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(m) FROM m8v2", 70, "view of view aggregate")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT COUNT(*) FROM m8v UNION SELECT COUNT(*) FROM m8v2)", 1, "views in UNION")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT n FROM m8v INTERSECT SELECT n FROM m8a WHERE n = 2)", 1, "view in INTERSECT")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT COUNT(*) FROM m8v)", 3, "view in scalar subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m8a WHERE n IN (SELECT n FROM m8v)", 3, "view in IN subquery")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "DROP TABLE m8v", "drop view with DROP TABLE errors")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE VIEW m8a AS SELECT 1", "view name collides with table")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE VIEW m8v AS SELECT 2", "duplicate view errors")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP VIEW m8v2;", "drop view")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT COUNT(*) FROM m8v2", "dropped view gone")
+    total = total + 1
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

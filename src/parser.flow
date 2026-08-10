@@ -22,6 +22,9 @@ import sqlite.ast {
     DropStmt, CreateIndexStmt, DropIndexStmt, Stmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
+    ST_CREATE_VIEW, ST_DROP_VIEW,
+    SET_UNION_ALL, SET_UNION, SET_INTERSECT_ALL, SET_INTERSECT,
+    SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
     EX_CASE, EX_WHEN, EX_CAST,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
@@ -46,8 +49,12 @@ export struct Parser {
     subs: ptr<SelectStmt>,   # nested SELECTs (subqueries, CTE bodies, FROM subqueries)
     subs_cap: i32,
     nsubs: i32,
-    db: ptr<void>  # current Database (set by db_run / exec entries; lets the
-                   # executors run subqueries from expression evaluation)
+    db: ptr<void>,  # current Database (set by db_run / exec entries; lets the
+                    # executors run subqueries from expression evaluation)
+    compound_arm: i32   # 1 while parsing the right side of a set operator:
+                        # parse_select stops at the next UNION/INTERSECT/EXCEPT
+                        # (the outer loop consumes it), keeping chains
+                        # left-associative
 }
 
 extern {
@@ -61,7 +68,7 @@ extern {
 # ============================================================================
 
 export function new_parser() -> Parser {
-    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, db: null }
+    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, db: null, compound_arm: 0 }
     tokarr_grow(&p.toks, &p.tok_cap, 64)
     exparr_grow(&p.arena, &p.arena_cap, 64)
     return p
@@ -94,6 +101,8 @@ function sub_free(s: SelectStmt) {
     mem_free(s.order_descs as ptr<void>)
     mem_free(s.cte_names as ptr<void>)
     mem_free(s.cte_subs as ptr<void>)
+    mem_free(s.set_ops as ptr<void>)
+    mem_free(s.set_subs as ptr<void>)
 }
 
 # tokenize sql into the parser's token buffer, growing it until it fits
@@ -1366,6 +1375,51 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     return 0
 }
 
+# CREATE VIEW name AS select-stmt — the body is stored as raw SQL text (like
+# SQLite's sqlite_master.sql) and re-parsed on every query, so views can be
+# chained (a view over a view) and survive across runs via the catalog.
+function parse_create_view(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    p_advance(p)   # VIEW
+    s[0].kind = ST_CREATE_VIEW
+    if p_read_name(p, s[0].create_view.name.b, 127) == 0 {
+        return 0
+    }
+    if p_accept_kw(p, "AS") == 0 {
+        p_set_err(p, "expected AS")
+        return 0
+    }
+    if p_kw(p, "SELECT") == 0 and p_kw(p, "WITH") == 0 {
+        p_set_err(p, "expected SELECT")
+        return 0
+    }
+    let astart: i32 = p[0].pos
+    let mut tmp: Stmt = zero_stmt()
+    if parse_select(p, &tmp) == 0 {
+        return 0
+    }
+    let aend: i32 = p[0].pos
+    # capture the body's raw SQL text (token span [astart, aend)) into a
+    # heap buffer: the SELECT AST is discarded, only the text is kept
+    if aend <= astart {
+        p_set_err(p, "expected SELECT after AS")
+        return 0
+    }
+    let s0: i32 = p[0].toks[astart].start
+    let e0: i32 = p[0].toks[aend - 1].start + p[0].toks[aend - 1].len
+    let n: i32 = e0 - s0
+    let buf: ptr<u8> = malloc((n + 1) as i64) as ptr<u8>
+    let psrc: ptr<u8> = p[0].sql
+    let mut k: i32 = 0
+    while k < n {
+        buf[k] = psrc[s0 + k]
+        k = k + 1
+    }
+    buf[n] = 0
+    s[0].create_view.sql = buf
+    s[0].create_view.sql_len = n
+    return 1
+}
+
 # BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE] [TRANSACTION] | COMMIT [TRANSACTION]
 # | END [TRANSACTION] | ROLLBACK [TRANSACTION] — no payload, just the kind.
 function parse_txn(p: ptr<Parser>, s: ptr<Stmt>, kind: i32) -> i32 {
@@ -1392,6 +1446,10 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     # CREATE [UNIQUE] INDEX name ON table (col, ...)
     if p_kw(p, "INDEX") == 1 or p_kw(p, "UNIQUE") == 1 {
         return parse_create_index(p, s)
+    }
+    # CREATE VIEW name AS select-stmt
+    if p_kw(p, "VIEW") == 1 {
+        return parse_create_view(p, s)
     }
     if p_accept_kw(p, "TABLE") == 0 {
         p_set_err(p, "expected TABLE")
@@ -1519,6 +1577,13 @@ function parse_drop(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
         if p_at_end(p) == 0 and p_op(p, ";") == 0 {
             p_set_err(p, "syntax error")
+            return 0
+        }
+        return 1
+    }
+    if p_accept_kw(p, "VIEW") == 1 {
+        s[0].kind = ST_DROP_VIEW
+        if p_read_name(p, s[0].drop.table.b, 127) == 0 {
             return 0
         }
         return 1
@@ -1867,9 +1932,89 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             return 0
         }
     }
-    # the statement must end here (EOF, ;, or ) for a subquery/CTE body) —
-    # sqlite3 rejects trailing garbage
-    if p_at_end(p) == 0 and p_op(p, ";") == 0 and p_op(p, ")") == 0 {
+    # compound SELECT: UNION [ALL] | INTERSECT [ALL] | EXCEPT [ALL] select-stmt
+    # (flat left-assoc list, folded left-to-right by the executor — SQLite
+    # gives all three operators equal precedence). ORDER BY / LIMIT parsed
+    # above belong to this arm — for a compound they only make sense on the
+    # LAST arm, and the executor applies
+    # them to the merged result (SQLite: "ORDER BY clause should come after
+    # UNION" on earlier arms is an error — matched below).
+    while p[0].compound_arm == 0 and (p_kw(p, "UNION") == 1 or p_kw(p, "INTERSECT") == 1 or p_kw(p, "EXCEPT") == 1) {
+        if s[0].select.has_order == 1 {
+            p_set_err(p, "ORDER BY clause should come after UNION not before")
+            return 0
+        }
+        if s[0].select.has_limit == 1 {
+            p_set_err(p, "LIMIT clause should come after UNION not before")
+            return 0
+        }
+        let mut op: i32 = 0
+        if p_kw(p, "UNION") == 1 {
+            p_advance(p)
+            if p_accept_kw(p, "ALL") == 1 {
+                op = SET_UNION_ALL
+            } else {
+                op = SET_UNION
+            }
+        } elif p_kw(p, "INTERSECT") == 1 {
+            p_advance(p)
+            if p_accept_kw(p, "ALL") == 1 {
+                op = SET_INTERSECT_ALL
+            } else {
+                op = SET_INTERSECT
+            }
+        } else {
+            p_advance(p)
+            if p_accept_kw(p, "ALL") == 1 {
+                op = SET_EXCEPT_ALL
+            } else {
+                op = SET_EXCEPT
+            }
+        }
+        if p_kw(p, "SELECT") == 0 and p_kw(p, "WITH") == 0 {
+            p_set_err(p, "expected SELECT")
+            return 0
+        }
+        i32arr_grow(&s[0].select.set_ops, &s[0].select.set_ops_cap, s[0].select.set_count + 1)
+        i32arr_grow(&s[0].select.set_subs, &s[0].select.set_subs_cap, s[0].select.set_count + 1)
+        # the arm's parse_select stops at the next set operator (compound_arm
+        # flag): the outer loop consumes it, so chains stay left-associative
+        p[0].compound_arm = 1
+        let sidx: i32 = p_subquery_body(p)
+        p[0].compound_arm = 0
+        if sidx < 0 {
+            return 0
+        }
+        s[0].select.set_ops[s[0].select.set_count] = op
+        s[0].select.set_subs[s[0].select.set_count] = sidx
+        s[0].select.set_count = s[0].select.set_count + 1
+    }
+    # only the LAST arm of a compound may carry ORDER BY / LIMIT (SQLite:
+    # "ORDER BY clause should come after UNION not before" on earlier arms)
+    let mut ai: i32 = 0
+    while ai < s[0].select.set_count {
+        let arm: SelectStmt = p[0].subs[s[0].select.set_subs[ai]]
+        if ai < s[0].select.set_count - 1 and (arm.has_order == 1 or arm.has_limit == 1) {
+            if arm.has_order == 1 {
+                p_set_err(p, "ORDER BY clause should come after UNION not before")
+            } else {
+                p_set_err(p, "LIMIT clause should come after UNION not before")
+            }
+            return 0
+        }
+        ai = ai + 1
+    }
+    # the statement must end here (EOF, ;, or ) for a subquery/CTE body, or a
+    # set operator when this is a compound arm) — sqlite3 rejects trailing
+    # garbage
+    let mut tail_ok: i32 = 0
+    if p_at_end(p) == 1 or p_op(p, ";") == 1 or p_op(p, ")") == 1 {
+        tail_ok = 1
+    }
+    if p[0].compound_arm == 1 and (p_kw(p, "UNION") == 1 or p_kw(p, "INTERSECT") == 1 or p_kw(p, "EXCEPT") == 1) {
+        tail_ok = 1
+    }
+    if tail_ok == 0 {
         p_set_err(p, "syntax error")
         return 0
     }

@@ -30,6 +30,9 @@ import sqlite.ast {
     DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
+    ST_CREATE_VIEW, ST_DROP_VIEW,
+    SET_UNION_ALL, SET_UNION, SET_INTERSECT_ALL, SET_INTERSECT,
+    SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
     EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, SUBQ_VALUE, SUBQ_EXISTS, SUBQ_IN,
     SUBQ_NOTIN,
@@ -42,17 +45,18 @@ import sqlite.ast {
 }
 import sqlite.parser { Parser, new_parser, parse_statement }
 import sqlite.dbtypes {
-    Database, Row, Table, Index, ResultBuf,
-    db_init, db_set_err, find_table, find_index,
+    Database, Row, Table, Index, View, ResultBuf,
+    db_init, db_set_err, find_table, find_index, find_view,
     to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
     resolve_expr_cols, resolve_select, resolve_select_full, ord_target,
     sel_tree_has_join, db_temp_make, db_drop_temps,
     row_alloc, row_free, row_clone, row_ensure_cells, rowarr_grow, rowarr_free,
-    rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow
+    rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow,
+    viewarr_grow
 }
 import sqlite.dynarr {
     i32arr_alloc, i32arr_grow, i64arr_alloc, i64arr_grow, valarr_alloc,
-    valarr_grow, coldefarr_grow, mem_free
+    valarr_grow, coldefarr_grow, mem_free, SZ_RBUF
 }
 import sqlite.idxtree {
     IdxCursor, idx_insert, idx_delete, idx_seek, idx_first, idx_next,
@@ -63,6 +67,7 @@ import sqlite.vdbe { exec_select_vdbe, exec_select_vdbe_r }
 
 extern {
     function printf(fmt: string, val: i64) -> i32
+    function malloc(size: i64) -> ptr<void>
 }
 
 # ============================================================================
@@ -124,6 +129,27 @@ export function db_reload(db: ptr<Database>) -> i32 {
             if rid >= seq {
                 seq = rid + 1
             }
+        } elif nv >= 3 and vals[0].t == TYPE_TEXT and vals[0].tlen == 4 {
+            # "view" catalog rows: [type, name, sql]
+            if vals[0].txt[0] == 118 {   # 'v' -> "view"
+                let mut vbuf: ptr<u8> = malloc((vals[2].tlen + 1) as i64) as ptr<u8>
+                let mut k2: i32 = 0
+                while k2 < vals[2].tlen {
+                    vbuf[k2] = vals[2].txt[k2]
+                    k2 = k2 + 1
+                }
+                vbuf[vals[2].tlen] = 0
+                viewarr_grow(db, db[0].view_count + 1)
+                buf_set_str(db[0].views[db[0].view_count].name.b, 127, "")
+                buf_copy(db[0].views[db[0].view_count].name.b, 127, vals[1].txt, vals[1].tlen)
+                db[0].views[db[0].view_count].sql = vbuf
+                db[0].views[db[0].view_count].sql_len = vals[2].tlen
+                db[0].views[db[0].view_count].schema_rowid = rid
+                db[0].view_count = db[0].view_count + 1
+                if rid >= seq {
+                    seq = rid + 1
+                }
+            }
         }
         mem_free(vals as ptr<void>)
         btree_next(&db[0].file, &cur)
@@ -153,15 +179,27 @@ function db_free_storage(db: ptr<Database>) {
         db[0].indexes[j].col_cap = 0
         j = j + 1
     }
+    let mut v: i32 = 0
+    while v < db[0].view_count {
+        mem_free(db[0].views[v].sql as ptr<void>)
+        db[0].views[v].sql = null
+        db[0].views[v].sql_len = 0
+        v = v + 1
+    }
     mem_free(db[0].tables as ptr<void>)
     db[0].tables = null
     db[0].table_cap = 0
     mem_free(db[0].indexes as ptr<void>)
     db[0].indexes = null
     db[0].index_cap = 0
+    mem_free(db[0].views as ptr<void>)
+    db[0].views = null
+    db[0].view_cap = 0
     db[0].table_count = 0
     db[0].temp_start = 0
     db[0].index_count = 0
+    db[0].view_count = 0
+    db[0].view_depth = 0
 }
 
 export function db_close(db: ptr<Database>) {
@@ -348,6 +386,82 @@ function exec_create(db: ptr<Database>, c: ptr<CreateStmt>) -> i32 {
     return 0
 }
 
+# CREATE VIEW name AS select-stmt — the body is stored as raw SQL text in a
+# catalog row (type "view"), like sqlite_master.sql, and re-parsed lazily
+# when a query references the view (see sel_materialize's view expansion).
+function exec_create_view(db: ptr<Database>, v: ptr<CreateViewStmt>) -> i32 {
+    if find_table(db, v[0].name.b) >= 0 {
+        db_set_err(db, "table already exists")
+        return 1
+    }
+    if find_view(db, v[0].name.b) >= 0 {
+        db_set_err(db, "view already exists")
+        return 1
+    }
+    if v[0].sql_len < 1 or v[0].sql_len > 63 {
+        db_set_err(db, "view body too long")
+        return 1
+    }
+    # persist the catalog row ["view", name, sql]
+    let mut sv: ptr<Value> = valarr_alloc(3)
+    let mut vb: array<u8, 8> = []
+    buf_set_str(vb, 7, "view")
+    sv[0] = v_text(vb, 0, 4)
+    let nlen: i32 = buf_len(v[0].name.b)
+    sv[1] = v_text(v[0].name.b, 0, nlen)
+    sv[2] = v_text(v[0].sql, 0, v[0].sql_len)
+    let mut srec: array<u8, 4096> = []
+    let sl: i32 = record_encode(sv, 3, srec, 4096)
+    mem_free(sv as ptr<void>)
+    if sl < 0 {
+        db_set_err(db, "schema record too large")
+        return 1
+    }
+    let sr: i32 = btree_insert(&db[0].file, 1, db[0].seq, srec, sl)
+    if sr < 0 {
+        db_set_err(db, "schema write failed")
+        return 1
+    }
+    db[0].seq = db[0].seq + 1
+    # in-memory view entry (owns a copy of the sql buffer)
+    viewarr_grow(db, db[0].view_count + 1)
+    buf_set_str(db[0].views[db[0].view_count].name.b, 127, "")
+    buf_copy(db[0].views[db[0].view_count].name.b, 127, v[0].name.b, 128)
+    let vb2: ptr<u8> = malloc((v[0].sql_len + 1) as i64) as ptr<u8>
+    let mut k: i32 = 0
+    while k < v[0].sql_len {
+        vb2[k] = v[0].sql[k]
+        k = k + 1
+    }
+    vb2[v[0].sql_len] = 0
+    db[0].views[db[0].view_count].sql = vb2
+    db[0].views[db[0].view_count].sql_len = v[0].sql_len
+    db[0].views[db[0].view_count].schema_rowid = db[0].seq - 1
+    db[0].view_count = db[0].view_count + 1
+    return 0
+}
+
+# DROP VIEW name — removes the in-memory entry and its page-1 catalog row
+function exec_drop_view(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
+    let vi: i32 = find_view(db, d[0].table.b)
+    if vi < 0 {
+        db_set_err(db, "no such view")
+        return 1
+    }
+    btree_delete(&db[0].file, 1, db[0].views[vi].schema_rowid)
+    mem_free(db[0].views[vi].sql as ptr<void>)
+    db[0].views[vi].sql = null
+    db[0].views[vi].sql_len = 0
+    let mut i: i32 = vi
+    while i < db[0].view_count - 1 {
+        db[0].views[i] = db[0].views[i + 1]
+        i = i + 1
+    }
+    db[0].view_count = db[0].view_count - 1
+    db[0].views[db[0].view_count] = View { name: NameBuf { b: [] }, sql_len: 0, sql: null, schema_rowid: 0 }
+    return 0
+}
+
 # insert a row's record into table ti's b-tree, keeping the catalog in sync
 # when a root split moves the table's root page. Returns 0 on success.
 function db_insert_row(db: ptr<Database>, ti: i32, rowid: i64, rec: ptr<u8>, rl: i32) -> i32 {
@@ -371,7 +485,11 @@ function db_insert_row(db: ptr<Database>, ti: i32, rowid: i64, rec: ptr<u8>, rl:
 function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
     let ti: i32 = find_table(db, d[0].table.b)
     if ti < 0 {
-        db_set_err(db, "no such table")
+        if find_view(db, d[0].table.b) >= 0 {
+            db_set_err(db, "use DROP VIEW to delete view")
+        } else {
+            db_set_err(db, "no such table")
+        }
         return 1
     }
     # free the table's b-tree pages and remove its catalog row
@@ -2876,6 +2994,12 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     if s[0].kind == ST_DROP_INDEX {
         return exec_drop_index(db, &s[0].drop_index)
     }
+    if s[0].kind == ST_CREATE_VIEW {
+        return exec_create_view(db, &s[0].create_view)
+    }
+    if s[0].kind == ST_DROP_VIEW {
+        return exec_drop_view(db, &s[0].drop)
+    }
     if s[0].kind == ST_INSERT {
         return exec_insert(db, &s[0].insert)
     }
@@ -2884,6 +3008,11 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     }
     if s[0].kind == ST_DELETE {
         return exec_delete(db, p, &s[0].delete)
+    }
+    # compound SELECT: every arm runs as its own SELECT, then the results
+    # merge (UNION/INTERSECT/EXCEPT). Never the VDBE path.
+    if s[0].select.set_count > 0 {
+        return exec_compound(db, p, s[0].select, res, nres, mode)
     }
     # SELECT: materialize CTEs / FROM subqueries into temp tables, resolve the
     # FROM list (handles joins), then run the executor. Multi-table FROM
@@ -2952,6 +3081,603 @@ export function exec_select_stmt(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
     return exec_stmt(db, p, &s, res, nres, 1)
 }
 
+# ============================================================================
+# Compound SELECTs (UNION / INTERSECT / EXCEPT) — milestone 8
+# ============================================================================
+# A compound is a flat arm list (arm 0 = the SelectStmt itself, arms 1..n in
+# Parser.subs) with a set operator between consecutive arms. Each arm runs as
+# an ordinary SELECT; the results then fold strictly left-to-right — SQLite
+# left-associates UNION / INTERSECT / EXCEPT with equal precedence (see
+# compound_merge). The last arm's ORDER BY / LIMIT apply to the merged
+# result, like SQLite.
+
+# full-row comparison: -1 / 0 / 1 (NULL == NULL, like v_compare per cell)
+function row_cmp(a: Row, b: Row, w: i32) -> i32 {
+    let mut i: i32 = 0
+    while i < w {
+        let c: i32 = v_compare(a.cells[i], b.cells[i])
+        if c != 0 {
+            return c
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+function row_eq(a: Row, b: Row, w: i32) -> i32 {
+    if row_cmp(a, b, w) == 0 {
+        return 1
+    }
+    return 0
+}
+
+# emit rows[order] deduplicated, in sorted order (deep copies into out)
+function setop_emit_dedup(out: ptr<ResultBuf>, out_n: ptr<i32>, rows: ptr<Row>, n: i32, w: i32) {
+    let mut order: ptr<i32> = i32arr_alloc(n + 1)
+    let mut i: i32 = 0
+    while i < n {
+        order[i] = i
+        i = i + 1
+    }
+    let mut a: i32 = 0
+    while a < n {
+        let mut b: i32 = 0
+        while b < n - a - 1 {
+            if row_cmp(rows[order[b + 1]], rows[order[b]], w) < 0 {
+                let t: i32 = order[b + 1]
+                order[b + 1] = order[b]
+                order[b] = t
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    let mut k: i32 = 0
+    while k < n {
+        if k == 0 or row_eq(rows[order[k]], rows[order[k - 1]], w) == 0 {
+            rbuf_put(out, out_n[0], rows[order[k]], w)
+            out_n[0] = out_n[0] + 1
+        }
+        k = k + 1
+    }
+    mem_free(order as ptr<void>)
+}
+
+# like setop_emit_dedup but also writes each distinct row's multiplicity into
+# cnts (parallel to the emitted rows) — for the ALL (bag) operators
+function setop_emit_distinct(out: ptr<ResultBuf>, out_n: ptr<i32>, cnts: ptr<i32>, rows: ptr<Row>, n: i32, w: i32) {
+    let mut order: ptr<i32> = i32arr_alloc(n + 1)
+    let mut i: i32 = 0
+    while i < n {
+        order[i] = i
+        i = i + 1
+    }
+    let mut a: i32 = 0
+    while a < n {
+        let mut b: i32 = 0
+        while b < n - a - 1 {
+            if row_cmp(rows[order[b + 1]], rows[order[b]], w) < 0 {
+                let t: i32 = order[b + 1]
+                order[b + 1] = order[b]
+                order[b] = t
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    let mut k: i32 = 0
+    while k < n {
+        if k == 0 or row_eq(rows[order[k]], rows[order[k - 1]], w) == 0 {
+            rbuf_put(out, out_n[0], rows[order[k]], w)
+            cnts[out_n[0]] = 1
+            out_n[0] = out_n[0] + 1
+        } else {
+            cnts[out_n[0] - 1] = cnts[out_n[0] - 1] + 1
+        }
+        k = k + 1
+    }
+    mem_free(order as ptr<void>)
+}
+
+function setop_append(out: ptr<ResultBuf>, out_n: ptr<i32>, rows: ptr<Row>, n: i32, w: i32) {
+    let mut i: i32 = 0
+    while i < n {
+        rbuf_put(out, out_n[0], rows[i], w)
+        out_n[0] = out_n[0] + 1
+        i = i + 1
+    }
+}
+
+# is row r present anywhere in rows[0..n)?
+function setop_row_present(rows: ptr<Row>, n: i32, w: i32, r: Row) -> i32 {
+    let mut i: i32 = 0
+    while i < n {
+        if row_eq(rows[i], r, w) == 1 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+# multiplicity of row r in rows[0..n)
+function setop_row_count(rows: ptr<Row>, n: i32, w: i32, r: Row) -> i32 {
+    let mut c: i32 = 0
+    let mut i: i32 = 0
+    while i < n {
+        if row_eq(rows[i], r, w) == 1 {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+function setop_union(out: ptr<ResultBuf>, out_n: ptr<i32>, a: ptr<Row>, na: i32, b: ptr<Row>, nb: i32, w: i32) {
+    let mut tmp: ResultBuf = rbuf_new()
+    let mut tn: i32 = 0
+    setop_append(&tmp, &tn, a, na, w)
+    setop_append(&tmp, &tn, b, nb, w)
+    setop_emit_dedup(out, out_n, tmp.rows, tn, w)
+    rbuf_free(&tmp)
+}
+
+function setop_union_all(out: ptr<ResultBuf>, out_n: ptr<i32>, a: ptr<Row>, na: i32, b: ptr<Row>, nb: i32, w: i32) {
+    setop_append(out, out_n, a, na, w)
+    setop_append(out, out_n, b, nb, w)
+}
+
+function setop_intersect(out: ptr<ResultBuf>, out_n: ptr<i32>, a: ptr<Row>, na: i32, b: ptr<Row>, nb: i32, w: i32) {
+    let mut tmp: ResultBuf = rbuf_new()
+    let mut tn: i32 = 0
+    setop_emit_dedup(&tmp, &tn, a, na, w)
+    let mut i: i32 = 0
+    while i < tn {
+        if setop_row_present(b, nb, w, tmp.rows[i]) == 1 {
+            rbuf_put(out, out_n[0], tmp.rows[i], w)
+            out_n[0] = out_n[0] + 1
+        }
+        i = i + 1
+    }
+    rbuf_free(&tmp)
+}
+
+function setop_intersect_all(out: ptr<ResultBuf>, out_n: ptr<i32>, a: ptr<Row>, na: i32, b: ptr<Row>, nb: i32, w: i32) {
+    let mut tmp: ResultBuf = rbuf_new()
+    let mut tn: i32 = 0
+    let mut cnts: ptr<i32> = i32arr_alloc(na + 1)
+    setop_emit_distinct(&tmp, &tn, cnts, a, na, w)
+    let mut i: i32 = 0
+    while i < tn {
+        let cb: i32 = setop_row_count(b, nb, w, tmp.rows[i])
+        let mut m: i32 = cnts[i]
+        if cb < m {
+            m = cb
+        }
+        let mut k: i32 = 0
+        while k < m {
+            rbuf_put(out, out_n[0], tmp.rows[i], w)
+            out_n[0] = out_n[0] + 1
+            k = k + 1
+        }
+        i = i + 1
+    }
+    mem_free(cnts as ptr<void>)
+    rbuf_free(&tmp)
+}
+
+function setop_except(out: ptr<ResultBuf>, out_n: ptr<i32>, a: ptr<Row>, na: i32, b: ptr<Row>, nb: i32, w: i32) {
+    let mut tmp: ResultBuf = rbuf_new()
+    let mut tn: i32 = 0
+    setop_emit_dedup(&tmp, &tn, a, na, w)
+    let mut i: i32 = 0
+    while i < tn {
+        if setop_row_present(b, nb, w, tmp.rows[i]) == 0 {
+            rbuf_put(out, out_n[0], tmp.rows[i], w)
+            out_n[0] = out_n[0] + 1
+        }
+        i = i + 1
+    }
+    rbuf_free(&tmp)
+}
+
+function setop_except_all(out: ptr<ResultBuf>, out_n: ptr<i32>, a: ptr<Row>, na: i32, b: ptr<Row>, nb: i32, w: i32) {
+    let mut tmp: ResultBuf = rbuf_new()
+    let mut tn: i32 = 0
+    let mut cnts: ptr<i32> = i32arr_alloc(na + 1)
+    setop_emit_distinct(&tmp, &tn, cnts, a, na, w)
+    let mut i: i32 = 0
+    while i < tn {
+        let cb: i32 = setop_row_count(b, nb, w, tmp.rows[i])
+        let m: i32 = cnts[i] - cb
+        if m > 0 {
+            let mut k: i32 = 0
+            while k < m {
+                rbuf_put(out, out_n[0], tmp.rows[i], w)
+                out_n[0] = out_n[0] + 1
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    mem_free(cnts as ptr<void>)
+    rbuf_free(&tmp)
+}
+
+# resolve one arm's FROM list (for the width check) and return its result
+# width; -1 on error
+function compound_arm_width(db: ptr<Database>, p: ptr<Parser>, arm: SelectStmt, tis: ptr<i32>, bases: ptr<i32>, ntis: ptr<i32>) -> i32 {
+    let mut tio: i32 = 0 - 1
+    if resolve_select_full(db, p, arm, &tio, tis, ntis, bases) != 0 {
+        return 0 - 1
+    }
+    return select_width(db, arm, tis, ntis[0])
+}
+
+# apply the last arm's ORDER BY (ordinals or output-column names) and LIMIT to
+# the merged rows: validate the terms, sort an index array, emit into res.
+function compound_order_limit(p: ptr<Parser>, db: ptr<Database>, arm0: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, last_order: i32, last_oc: i32, last_oe: ptr<i32>, last_od: ptr<i32>, last_limit: i32, last_lim: i64, merged: ptr<ResultBuf>, nm: i32, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    nres[0] = 0
+    let w: i32 = compound_arm_width(db, p, arm0, tis, bases, &ntis)
+    if w < 0 {
+        return 1
+    }
+    if last_order == 1 and last_oc > 0 {
+        # map each term to an output column index (ordinal k -> k-1; a column
+        # name matches arm0's output column names, stars expanded)
+        let mut outs: ptr<i32> = i32arr_alloc(last_oc)
+        let mut t: i32 = 0
+        while t < last_oc {
+            let e: Expr = p[0].arena[last_oe[t]]
+            if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER {
+                let k: i64 = e.lit.i
+                if k < 1 or k > w as i64 {
+                    db_set_err(db, "ORDER BY term out of range")
+                    mem_free(outs as ptr<void>)
+                    return 1
+                }
+                outs[t] = (k - 1) as i32
+            } elif e.kind == EX_COLUMN {
+                let mut found: i32 = 0 - 1
+                let mut c: i32 = 0
+                let mut pos: i32 = 0
+                while c < arm0.col_count and found < 0 {
+                    if arm0.cols[c].is_star == 1 and ntis > 0 {
+                        let mut tt: i32 = 0
+                        while tt < ntis and found < 0 {
+                            let mut kk: i32 = 0
+                            while kk < db[0].tables[tis[tt]].col_count and found < 0 {
+                                if buf_eq_ci(e.colname.b, db[0].tables[tis[tt]].cols[kk].name.b) == 1 {
+                                    found = pos
+                                }
+                                pos = pos + 1
+                                kk = kk + 1
+                            }
+                            tt = tt + 1
+                        }
+                    } else {
+                        if buf_eq_ci(e.colname.b, arm0.cols[c].out.b) == 1 {
+                            found = pos
+                        }
+                        pos = pos + 1
+                    }
+                    c = c + 1
+                }
+                if found < 0 {
+                    db_set_err(db, "ORDER BY term does not match any column in the result set")
+                    mem_free(outs as ptr<void>)
+                    return 1
+                }
+                outs[t] = found
+            } else {
+                db_set_err(db, "ORDER BY expression not supported in compound SELECT")
+                mem_free(outs as ptr<void>)
+                return 1
+            }
+            t = t + 1
+        }
+        # index sort of merged rows by the mapped columns
+        let mut order: ptr<i32> = i32arr_alloc(nm + 1)
+        let mut i: i32 = 0
+        while i < nm {
+            order[i] = i
+            i = i + 1
+        }
+        let mut a: i32 = 0
+        while a < nm {
+            let mut b: i32 = 0
+            while b < nm - a - 1 {
+                let mut cmp: i32 = 0
+                let mut t2: i32 = 0
+                while t2 < last_oc and cmp == 0 {
+                    cmp = v_compare(merged[0].rows[order[b + 1]].cells[outs[t2]], merged[0].rows[order[b]].cells[outs[t2]])
+                    if last_od[t2] == 1 {
+                        cmp = 0 - cmp
+                    }
+                    t2 = t2 + 1
+                }
+                if cmp < 0 {
+                    let sw: i32 = order[b + 1]
+                    order[b + 1] = order[b]
+                    order[b] = sw
+                }
+                b = b + 1
+            }
+            a = a + 1
+        }
+        let mut lim: i32 = nm
+        if last_limit == 1 and last_lim < lim as i64 {
+            lim = last_lim as i32
+        }
+        let mut k2: i32 = 0
+        while k2 < lim {
+            rbuf_put(res, k2, merged[0].rows[order[k2]], w)
+            k2 = k2 + 1
+        }
+        nres[0] = lim
+        mem_free(order as ptr<void>)
+        mem_free(outs as ptr<void>)
+        return 0
+    }
+    # no ORDER BY: plain LIMIT (SQLite keeps the merge order)
+    let mut lim2: i32 = nm
+    if last_limit == 1 and last_lim < lim2 as i64 {
+        lim2 = last_lim as i32
+    }
+    let mut k3: i32 = 0
+    while k3 < lim2 {
+        rbuf_put(res, k3, merged[0].rows[k3], w)
+        k3 = k3 + 1
+    }
+    nres[0] = lim2
+    return 0
+}
+
+# merge the arm results (arms[0..n), ops[0..n-1)) into `merged`: fold the
+# operators strictly left-to-right. SQLite gives every compound operator the
+# SAME precedence and left-associates them (it deviates from the SQL standard,
+# which binds INTERSECT tighter) — verified against the real sqlite3 CLI.
+function compound_merge(arms: ptr<ResultBuf>, counts: ptr<i32>, n: i32, ops: ptr<i32>, w: i32, merged: ptr<ResultBuf>, nm: ptr<i32>) -> i32 {
+    let mut acc: ResultBuf = rbuf_new()
+    let mut ac: i32 = 0
+    setop_append(&acc, &ac, arms[0].rows, counts[0], w)
+    let mut j: i32 = 1
+    while j < n {
+        let mut nxt: ResultBuf = rbuf_new()
+        let mut nc: i32 = 0
+        let op: i32 = ops[j - 1]
+        if op == SET_UNION_ALL {
+            setop_union_all(&nxt, &nc, acc.rows, ac, arms[j].rows, counts[j], w)
+        } elif op == SET_UNION {
+            setop_union(&nxt, &nc, acc.rows, ac, arms[j].rows, counts[j], w)
+        } elif op == SET_INTERSECT_ALL {
+            setop_intersect_all(&nxt, &nc, acc.rows, ac, arms[j].rows, counts[j], w)
+        } elif op == SET_INTERSECT {
+            setop_intersect(&nxt, &nc, acc.rows, ac, arms[j].rows, counts[j], w)
+        } elif op == SET_EXCEPT_ALL {
+            setop_except_all(&nxt, &nc, acc.rows, ac, arms[j].rows, counts[j], w)
+        } else {
+            setop_except(&nxt, &nc, acc.rows, ac, arms[j].rows, counts[j], w)
+        }
+        rbuf_free(&acc)
+        acc = nxt
+        ac = nc
+        j = j + 1
+    }
+    # free the arm buffers (all consumed into acc)
+    let mut f2: i32 = 0
+    while f2 < n {
+        rbuf_free(&arms[f2])
+        f2 = f2 + 1
+    }
+    merged[0] = acc
+    nm[0] = ac
+    return 0
+}
+
+# run a compound SELECT: every arm executes as its own SELECT, then the
+# results merge per the set operators (see compound_merge). The output column
+# count and names come from the leftmost arm, like SQLite. mode == 0 prints
+# (repl) and must not touch res (which is null then), like the other executors.
+export function exec_compound(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    nres[0] = 0
+    let n: i32 = sel.set_count + 1
+    # save the last arm's ORDER BY / LIMIT (they apply to the merged result)
+    let last: SelectStmt = p[0].subs[sel.set_subs[sel.set_count - 1]]
+    let last_order: i32 = last.has_order
+    let last_oc: i32 = last.order_count
+    let last_oe: ptr<i32> = last.order_exprs
+    let last_od: ptr<i32> = last.order_descs
+    let last_limit: i32 = last.has_limit
+    let last_lim: i64 = last.limit
+    # per-arm working set: result buffers + row counts + resolved width info
+    let mut arms: ptr<ResultBuf> = malloc((n as i64) * SZ_RBUF) as ptr<ResultBuf>
+    let mut counts: ptr<i32> = i32arr_alloc(n)
+    let mut widths: ptr<i32> = i32arr_alloc(n)
+    let mut tis: ptr<i32> = i32arr_alloc(4)
+    let mut bases: ptr<i32> = i32arr_alloc(4)
+    let mut ntis: i32 = 0
+    # arm 0 is the select itself with the compound fields stripped; arms i>=1
+    # are subs entries, each stripped of the last arm's order/limit so they
+    # don't self-apply (the merged result gets them)
+    let mut arm0: SelectStmt = sel
+    arm0.set_count = 0
+    arm0.set_ops = null
+    arm0.set_subs = null
+    # materialize each arm's CTEs / FROM subqueries / view references before
+    # the width check resolves its FROM list (sel_materialize is idempotent)
+    let mut a: i32 = 0
+    while a < n {
+        let mut arm: SelectStmt = arm0
+        if a > 0 {
+            arm = p[0].subs[sel.set_subs[a - 1]]
+        }
+        if sel_materialize(db, p, arm) != 0 {
+            mem_free(arms as ptr<void>)
+            mem_free(counts as ptr<void>)
+            mem_free(widths as ptr<void>)
+            mem_free(tis as ptr<void>)
+            mem_free(bases as ptr<void>)
+            return 1
+        }
+        a = a + 1
+    }
+    a = 0
+    while a < n {
+        let mut arm: SelectStmt = arm0
+        if a > 0 {
+            arm = p[0].subs[sel.set_subs[a - 1]]
+            if a == n - 1 {
+                arm.has_order = 0
+                arm.order_count = 0
+                arm.order_exprs = null
+                arm.order_descs = null
+                arm.has_limit = 0
+            }
+        }
+        widths[a] = compound_arm_width(db, p, arm, tis, bases, &ntis)
+        if widths[a] < 0 {
+            mem_free(arms as ptr<void>)
+            mem_free(counts as ptr<void>)
+            mem_free(widths as ptr<void>)
+            mem_free(tis as ptr<void>)
+            mem_free(bases as ptr<void>)
+            return 1
+        }
+        a = a + 1
+    }
+    # all arms must produce the same number of columns
+    let mut w: i32 = widths[0]
+    let mut m: i32 = 1
+    while m < n {
+        if widths[m] != w {
+            db_set_err(db, "SELECTs to the left and right of UNION do not have the same number of result columns")
+            mem_free(arms as ptr<void>)
+            mem_free(counts as ptr<void>)
+            mem_free(widths as ptr<void>)
+            mem_free(tis as ptr<void>)
+            mem_free(bases as ptr<void>)
+            return 1
+        }
+        m = m + 1
+    }
+    # run each arm into its buffer (the arms' ASTs are parser-owned: the Stmt
+    # wrappers must NOT be stmt_free'd, or parser-owned arrays get freed twice)
+    a = 0
+    while a < n {
+        let mut s: Stmt = zero_stmt()
+        s.kind = ST_SELECT
+        s.select = arm0
+        if a > 0 {
+            s.select = p[0].subs[sel.set_subs[a - 1]]
+            if a == n - 1 {
+                s.select.has_order = 0
+                s.select.order_count = 0
+                s.select.order_exprs = null
+                s.select.order_descs = null
+                s.select.has_limit = 0
+            }
+        }
+        arms[a] = rbuf_new()
+        counts[a] = 0
+        let rc: i32 = exec_stmt(db, p, &s, &arms[a], &counts[a], 1)
+        if rc != 0 {
+            let mut f: i32 = 0
+            while f <= a {
+                rbuf_free(&arms[f])
+                f = f + 1
+            }
+            mem_free(arms as ptr<void>)
+            mem_free(counts as ptr<void>)
+            mem_free(widths as ptr<void>)
+            mem_free(tis as ptr<void>)
+            mem_free(bases as ptr<void>)
+            return 1
+        }
+        a = a + 1
+    }
+    # merge, then apply the last arm's ORDER BY / LIMIT
+    let mut merged: ResultBuf = rbuf_new()
+    let mut nm: i32 = 0
+    compound_merge(arms, counts, n, sel.set_ops, w, &merged, &nm)
+    mem_free(arms as ptr<void>)
+    mem_free(counts as ptr<void>)
+    mem_free(widths as ptr<void>)
+    let mut rc2: i32 = 0
+    if mode == 1 {
+        rc2 = compound_order_limit(p, db, arm0, tis, ntis, bases, last_order, last_oc, last_oe, last_od, last_limit, last_lim, &merged, nm, res, nres)
+    } else {
+        let mut scratch: ResultBuf = rbuf_new()
+        let mut nr: i32 = 0
+        rc2 = compound_order_limit(p, db, arm0, tis, ntis, bases, last_order, last_oc, last_oe, last_od, last_limit, last_lim, &merged, nm, &scratch, &nr)
+        if rc2 == 0 {
+            print_result(db, arm0, tis, ntis, bases, &scratch, nr)
+        }
+        rbuf_free(&scratch)
+    }
+    rbuf_free(&merged)
+    mem_free(tis as ptr<void>)
+    mem_free(bases as ptr<void>)
+    return rc2
+}
+
+# ============================================================================
+# Views (milestone 8)
+# ============================================================================
+
+# expand a view reference: parse the view's stored body SQL with a fresh
+# parser, run it, and materialize the result as a temp table named after the
+# view (so find_table finds it during resolution). Guards circular references
+# with a depth counter (SQLite errors at 100 levels).
+function materialize_view(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>) -> i32 {
+    if db[0].view_depth >= 64 {
+        db_set_err(db, "too many levels of view expansion")
+        return 1
+    }
+    let vi: i32 = find_view(db, name)
+    if vi < 0 {
+        return 0
+    }
+    # already expanded earlier in this statement?
+    let ex: i32 = find_table(db, name)
+    if ex >= 0 and ex >= db[0].temp_start {
+        return 0
+    }
+    let mut vp: Parser = new_parser()
+    vp.db = db as ptr<void>
+    if parser_tokenize(&vp, db[0].views[vi].sql) < 0 {
+        parser_free(&vp)
+        db_set_err(db, "view parse failed")
+        return 1
+    }
+    let mut vs: Stmt = zero_stmt()
+    let pr: i32 = parse_statement(&vp, &vs)
+    if pr == 0 or vs.kind != ST_SELECT {
+        db_set_err(db, "view body is not a SELECT")
+        parser_free(&vp)
+        return 1
+    }
+    db[0].view_depth = db[0].view_depth + 1
+    let mut sb: ResultBuf = rbuf_new()
+    let mut nsb: i32 = 0
+    let rc: i32 = exec_stmt(db, &vp, &vs, &sb, &nsb, 1)
+    db[0].view_depth = db[0].view_depth - 1
+    if rc != 0 {
+        rbuf_free(&sb)
+        parser_free(&vp)
+        return 1
+    }
+    # materialize under the view's name, using the view's own parser (the
+    # body's expr arena indices belong to vp, not the outer parser)
+    let tt: i32 = db_temp_make(db, &vp, name, vs.select, &sb, nsb)
+    rbuf_free(&sb)
+    parser_free(&vp)
+    if tt < 0 {
+        return 1
+    }
+    return 0
+}
+
 # materialize a CTE body / FROM subquery into a temp table named `name`
 function materialize_one(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: SelectStmt) -> i32 {
     # already materialized this statement? (a same-named temp table means a
@@ -2988,8 +3714,16 @@ function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> 
     }
     let mut f: i32 = 0
     while f < sel.from_count {
-        if sel.from_subq[f] >= 0 and materialize_one(db, p, sel.from_tables[f].b, p[0].subs[sel.from_subq[f]]) != 0 {
-            return 1
+        if sel.from_subq[f] >= 0 {
+            if materialize_one(db, p, sel.from_tables[f].b, p[0].subs[sel.from_subq[f]]) != 0 {
+                return 1
+            }
+        } elif find_view(db, sel.from_tables[f].b) >= 0 {
+            # a plain FROM name that is a view: run it into a temp table so
+            # resolution finds it (view-of-view chains recurse here)
+            if materialize_view(db, p, sel.from_tables[f].b) != 0 {
+                return 1
+            }
         }
         f = f + 1
     }
@@ -3057,7 +3791,7 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres
             # this statement: everything from here on is dropped when it ends
             db[0].temp_start = db[0].table_count
             let mut is_write: i32 = 0
-            if s.kind == ST_CREATE or s.kind == ST_DROP or s.kind == ST_INSERT or s.kind == ST_UPDATE or s.kind == ST_DELETE or s.kind == ST_CREATE_INDEX or s.kind == ST_DROP_INDEX {
+            if s.kind == ST_CREATE or s.kind == ST_DROP or s.kind == ST_INSERT or s.kind == ST_UPDATE or s.kind == ST_DELETE or s.kind == ST_CREATE_INDEX or s.kind == ST_DROP_INDEX or s.kind == ST_CREATE_VIEW or s.kind == ST_DROP_VIEW {
                 is_write = 1
             }
             if is_write == 1 and db[0].txn == 1 {
@@ -3193,6 +3927,15 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].create_index.cols as ptr<void>)
     s[0].create_index.cols = null
     s[0].create_index.col_cap = 0
+    mem_free(s[0].select.set_ops as ptr<void>)
+    s[0].select.set_ops = null
+    s[0].select.set_ops_cap = 0
+    mem_free(s[0].select.set_subs as ptr<void>)
+    s[0].select.set_subs = null
+    s[0].select.set_subs_cap = 0
+    mem_free(s[0].create_view.sql as ptr<void>)
+    s[0].create_view.sql = null
+    s[0].create_view.sql_len = 0
 }
 
 export function zero_stmt() -> Stmt {
@@ -3210,7 +3953,8 @@ export function zero_stmt() -> Stmt {
             has_having: 0, having_expr: 0,
             has_order: 0, order_count: 0, order_exprs: null, order_descs: null, order_cap: 0,
             has_limit: 0, limit: 0, is_agg: 0, is_distinct: 0,
-            cte_count: 0, cte_names: null, cte_subs: null, cte_cap: 0, cte_subs_cap: 0
+            cte_count: 0, cte_names: null, cte_subs: null, cte_cap: 0, cte_subs_cap: 0,
+            set_count: 0, set_ops: null, set_ops_cap: 0, set_subs: null, set_subs_cap: 0
         },
         drop: DropStmt { table: NameBuf { b: [] } },
         update: UpdateStmt {
@@ -3222,6 +3966,7 @@ export function zero_stmt() -> Stmt {
             name: NameBuf { b: [] }, table: NameBuf { b: [] },
             col_count: 0, cols: null, col_cap: 0, unique: 0
         },
-        drop_index: DropIndexStmt { name: NameBuf { b: [] } }
+        drop_index: DropIndexStmt { name: NameBuf { b: [] } },
+        create_view: CreateViewStmt { name: NameBuf { b: [] }, sql_len: 0, sql: null }
     }
 }

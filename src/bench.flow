@@ -12,7 +12,9 @@
 # Timing uses the runtime's flow_rt_monotonic_ns (CLOCK_MONOTONIC).
 
 import sqlite.dbtypes { Database, Row, ResultBuf, resolve_select, rbuf_new, rbuf_free }
-import sqlite.engine { db_open, db_close, db_exec, exec_select_tree, zero_stmt, stmt_free }
+import sqlite.engine {
+    db_open, db_close, db_exec, exec_select_tree, exec_select_stmt, zero_stmt, stmt_free
+}
 import sqlite.vdbe {
     exec_select_vdbe, compile_select, vdbe_run, Program, Vm, program_free, vm_free
 }
@@ -184,6 +186,52 @@ function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> 
     return 0
 }
 
+# bench a compound / view SELECT (single-executor by design: compounds and
+# view expansions only run on the tree-walking path, so there is no VDBE twin
+# to cross-check). Correctness is verified against a row count pinned from the
+# real sqlite3 CLI; timing uses the routed executor (exec_select_stmt).
+function bench_one_count(db: ptr<Database>, sql: string, iters: i32, want: i32, name: string) -> i32 {
+    let mut p: Parser = new_parser()
+    let nt: i32 = parser_tokenize(&p, sql)
+    if nt < 0 {
+        printf("TOKENIZE ERR %s\n", name)
+        parser_free(&p)
+        return 1
+    }
+    let mut s: Stmt = zero_stmt()
+    if parse_statement(&p, &s) == 0 or s.kind != ST_SELECT {
+        printf("PARSE ERR %s\n", name)
+        stmt_free(&s)
+        parser_free(&p)
+        return 1
+    }
+    let sel: SelectStmt = s.select
+    let mut r1: ResultBuf = rbuf_new()
+    let mut n1: i32 = 0
+    if exec_select_stmt(db, &p, sel, &r1, &n1) != 0 {
+        printf("EXEC ERR %s\n", name)
+        return 1
+    }
+    if n1 != want {
+        printf("COUNT MISMATCH %s got=%lld want=%lld\n", name, n1 as i64, want as i64)
+        return 1
+    }
+    let t0: i64 = flow_rt_monotonic_ns()
+    let mut k: i32 = 0
+    while k < iters {
+        let mut x: i32 = 0
+        exec_select_stmt(db, &p, sel, &r1, &x)
+        k = k + 1
+    }
+    let t1: i64 = flow_rt_monotonic_ns()
+    let avg: i64 = (t1 - t0) / iters as i64
+    printf("%-22s tree=%8lldns rows=%lld (count-verified)\n", name, avg, n1 as i64)
+    stmt_free(&s)
+    parser_free(&p)
+    rbuf_free(&r1)
+    return 0
+}
+
 function main() -> i32 {
     let mut db: Database = Database { table_count: 0, tables: null, err: [] }
     let dbp: ptr<Database> = &db
@@ -226,6 +274,16 @@ function main() -> i32 {
     fail = fail + bench_one(dbp, "SELECT item FROM t WHERE qty IN (SELECT qty FROM t WHERE qty > 80)", 200, "in subquery")
     fail = fail + bench_one(dbp, "SELECT item, (SELECT MAX(qty) FROM t) FROM t", 200, "scalar subquery")
     fail = fail + bench_one(dbp, "WITH m AS (SELECT qty FROM t WHERE tag = 'y') SELECT item FROM t WHERE qty IN (SELECT qty FROM m)", 200, "cte + subquery")
+    # compounds / views: single-executor path, verified against pinned counts
+    fail = fail + bench_one_count(dbp, "SELECT qty FROM t UNION SELECT qty FROM t", 100, 100, "union dedup")
+    fail = fail + bench_one_count(dbp, "SELECT qty FROM t UNION ALL SELECT qty FROM t", 100, 400, "union all")
+    fail = fail + bench_one_count(dbp, "SELECT qty FROM t INTERSECT SELECT qty FROM t WHERE qty > 50", 100, 50, "intersect")
+    fail = fail + bench_one_count(dbp, "SELECT qty FROM t EXCEPT SELECT qty FROM t WHERE qty < 51", 100, 50, "except")
+    fail = fail + bench_one_count(dbp, "SELECT item FROM t WHERE qty IN (SELECT qty FROM t UNION SELECT qty + 1 FROM t)", 100, 200, "compound in subquery")
+    db_exec(dbp, "CREATE VIEW bv AS SELECT qty FROM t WHERE qty > 90;")
+    fail = fail + bench_one_count(dbp, "SELECT qty FROM bv", 100, 20, "view select")
+    fail = fail + bench_one_count(dbp, "SELECT qty FROM t WHERE qty IN (SELECT qty FROM bv)", 100, 20, "view in subquery")
+    db_exec(dbp, "DROP VIEW bv;")
     db_close(dbp)
     if fail != 0 {
         printf("BENCH FAILED (%lld mismatches)\n", fail as i64)

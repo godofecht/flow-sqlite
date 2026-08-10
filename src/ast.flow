@@ -19,6 +19,21 @@ export const ST_COMMIT: i32 = 8
 export const ST_ROLLBACK: i32 = 9
 export const ST_CREATE_INDEX: i32 = 10
 export const ST_DROP_INDEX: i32 = 11
+export const ST_CREATE_VIEW: i32 = 12
+export const ST_DROP_VIEW: i32 = 13
+
+# ---- Compound SELECT set operators (milestone 8) ----
+# A compound select is a flat list of arms: arm 0 is the SelectStmt itself;
+# for each arm i >= 1, set_ops[i-1] is the operator joining arm i-1 to arm i
+# and set_subs[i-1] is arm i's index in Parser.subs. INTERSECT binds tighter
+# than UNION/EXCEPT (SQLite precedence); same-operator chains are
+# left-associative.
+export const SET_UNION_ALL: i32 = 1
+export const SET_UNION: i32 = 2
+export const SET_INTERSECT_ALL: i32 = 3
+export const SET_INTERSECT: i32 = 4
+export const SET_EXCEPT_ALL: i32 = 5
+export const SET_EXCEPT: i32 = 6
 
 # ---- Expression node kinds ----
 export const EX_LITERAL: i32 = 0
@@ -171,7 +186,12 @@ export struct SelectStmt {
     cte_names: ptr<NameBuf>,
     cte_subs: ptr<i32>,     # Parser.subs indices of the CTE bodies
     cte_cap: i32,
-    cte_subs_cap: i32
+    cte_subs_cap: i32,
+    set_count: i32,         # compound arms beyond arm 0 (0 = plain select)
+    set_ops: ptr<i32>,      # set operator joining arm i to arm i+1 (SET_*)
+    set_ops_cap: i32,
+    set_subs: ptr<i32>,     # Parser.subs indices of arms 1..set_count
+    set_subs_cap: i32
 }
 
 export struct DropStmt {
@@ -189,6 +209,12 @@ export struct CreateIndexStmt {
 
 export struct DropIndexStmt {
     name: NameBuf
+}
+
+export struct CreateViewStmt {
+    name: NameBuf,
+    sql_len: i32,
+    sql: ptr<u8>   # heap-copied CREATE VIEW body text (NUL-terminated)
 }
 
 export struct UpdateStmt {
@@ -217,5 +243,6 @@ export struct Stmt {
     update: UpdateStmt,
     delete: DeleteStmt,
     create_index: CreateIndexStmt,
-    drop_index: DropIndexStmt
+    drop_index: DropIndexStmt,
+    create_view: CreateViewStmt
 }

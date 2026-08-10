@@ -12,11 +12,12 @@ Unsupported-syntax filter
 -------------------------
 flow-sqlite implements a deliberate subset of SQL: CREATE/DROP TABLE,
 INSERT/UPDATE/DELETE, SELECT with WHERE / GROUP BY / HAVING / ORDER BY /
-LIMIT, the five aggregates (COUNT/SUM/AVG/MIN/MAX), and the operators
+LIMIT, compound SELECTs (UNION/INTERSECT/EXCEPT), CREATE/DROP VIEW, the
+five aggregates (COUNT/SUM/AVG/MIN/MAX), and the operators
 + - * / = != < <= > >= AND OR. Records that use anything else (CASE, BETWEEN,
-LIKE, IN, EXISTS, subqueries, DISTINCT, UNION, scalar functions, ordinal
-ORDER BY, ...) are skipped so the corpus exercises only semantics the engine
-can express — every remaining record is expected to match sqlite3 exactly.
+LIKE, IN, EXISTS, subqueries, DISTINCT, scalar functions, ordinal ORDER BY,
+...) are skipped so the corpus exercises only semantics the engine can
+express — every remaining record is expected to match sqlite3 exactly.
 
 Usage: python3 tests/sqllogictest_import.py FILE.test > out.sql
 """
@@ -37,11 +38,12 @@ UNSUPPORTED = [
     # (Correlated subqueries — an outer column referenced inside the nested
     # SELECT — are not yet supported but cannot be detected textually, so
     # regenerated records may need manual pruning for those.)
+    # UNION / INTERSECT / EXCEPT / CREATE VIEW are implemented since
+    # milestone 8; COUNT(DISTINCT x) since milestone 6 — no longer filtered.
     r"\bREGEXP\b",
-    r"\bUNION\b", r"\bINTERSECT\b", r"\bEXCEPT\b", r"\bVIEW\b",
     r"\bCOLLATE\b", r"\bDEFAULT\b", r"\bAUTOINCREMENT\b",
     r"\bFOREIGN\s+KEY\b", r"\bREFERENCES\b", r"\bCHECK\s*\(",
-    r"\bTOTAL\s*\(", r"\bGROUP_CONCAT\s*\(", r"\bCOUNT\s*\(\s*DISTINCT",
+    r"\bTOTAL\s*\(", r"\bGROUP_CONCAT\s*\(",
     # scalar functions we don't ship (MIN/MAX with 2+ args are supported)
     r"\b(?:QUOTE|ZEROBLEN|RANDOM|RANDOMBLOB)",
     # LIMIT offset form (flow-sqlite parses a single LIMIT value)

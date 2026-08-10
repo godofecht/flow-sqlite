@@ -19,7 +19,7 @@ import sqlite.ast {
 }
 import sqlite.parser { Parser }
 import sqlite.dynarr {
-    SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, i32arr_alloc, mem_free
+    SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, SZ_VIEW, i32arr_alloc, mem_free
 }
 
 extern {
@@ -64,6 +64,16 @@ export struct Index {
     schema_rowid: i64       # rowid of this index's row in the page-1 catalog
 }
 
+# A view: a named, stored SELECT whose body SQL is kept as text (like
+# sqlite_master.sql) and re-parsed lazily when a query references it. Views
+# have no storage of their own — a reference expands to a temp table.
+export struct View {
+    name: NameBuf,
+    sql_len: i32,
+    sql: ptr<u8>,      # heap-copied body text (NUL-terminated)
+    schema_rowid: i64  # rowid of this view's row in the page-1 catalog
+}
+
 export struct Database {
     table_count: i32,
     tables: ptr<Table>,
@@ -78,6 +88,10 @@ export struct Database {
     temp_start: i32,    # first index in tables[] that is a statement-scoped
                         # temp table (CTE / FROM-subquery materializations);
                         # find_table prefers these so aliases shadow real tables
+    view_count: i32,
+    views: ptr<View>,
+    view_cap: i32,
+    view_depth: i32,    # active view-expansion depth (guards circular refs)
     err: array<u8, 128>
 }
 
@@ -91,12 +105,26 @@ export function db_init(db: ptr<Database>) {
     db[0].txn = 0
     db[0].join_mode = 0
     db[0].temp_start = 0
+    db[0].view_count = 0
+    db[0].view_cap = 0
+    db[0].view_depth = 0
     db[0].err[0] = 0
     pager_init(&db[0].file)
 }
 
 export function db_set_err(db: ptr<Database>, msg: string) {
     buf_set_str(db[0].err, 127, msg)
+}
+
+export function find_view(db: ptr<Database>, name: ptr<u8>) -> i32 {
+    let mut i: i32 = 0
+    while i < db[0].view_count {
+        if buf_eq_ci(name, db[0].views[i].name.b) == 1 {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
 }
 
 export function find_table(db: ptr<Database>, name: ptr<u8>) -> i32 {
@@ -377,6 +405,26 @@ export function idxarr_grow(db: ptr<Database>, need: i32) {
         i = i + 1
     }
     db[0].index_cap = nc
+}
+
+export function viewarr_grow(db: ptr<Database>, need: i32) {
+    if need <= db[0].view_cap {
+        return
+    }
+    let mut nc: i32 = db[0].view_cap * 2
+    if nc < 8 {
+        nc = 8
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    db[0].views = realloc(db[0].views as ptr<void>, (nc as i64) * SZ_VIEW) as ptr<View>
+    let mut i: i32 = db[0].view_cap
+    while i < nc {
+        db[0].views[i] = View { name: NameBuf { b: [] }, sql_len: 0, sql: null, schema_rowid: 0 }
+        i = i + 1
+    }
+    db[0].view_cap = nc
 }
 
 # ============================================================================
@@ -781,8 +829,23 @@ function expr_tree_has_join(p: ptr<Parser>, eidx: i32) -> i32 {
 # from it) have a multi-table FROM clause? Used to route a statement to the
 # join-capable tree-walking executor.
 export function sel_tree_has_join(p: ptr<Parser>, sel: SelectStmt) -> i32 {
+    # compound selects and view references are handled by the tree-walking
+    # executor only (the VDBE path cannot merge arms or expand views)
+    if sel.set_count > 0 {
+        return 1
+    }
     if sel.from_count >= 2 {
         return 1
+    }
+    let mut vf: i32 = 0
+    while vf < sel.from_count {
+        if sel.from_subq[vf] < 0 {
+            let dbp: ptr<Database> = p[0].db as ptr<Database>
+            if find_table(dbp, sel.from_tables[vf].b) < 0 and find_view(dbp, sel.from_tables[vf].b) >= 0 {
+                return 1
+            }
+        }
+        vf = vf + 1
     }
     let mut c: i32 = 0
     while c < sel.cte_count {
