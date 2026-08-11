@@ -274,11 +274,31 @@ src/
 ```
 tests/
 ├── difftest.py    # differential harness: flow REPL binary vs system sqlite3
-└── corpus/*.sql   # 31 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
+├── bench_cli.py   # differential latency micro-benchmark (see below)
+└── corpus/*.sql   # 41 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
                    # grouping, NULLs, type ordering, arithmetic, strings,
                    # affinity, errors, PKs, aliases, qualified names,
-                   # transactions, indexes, joins, subqueries, CTEs
+                   # transactions, indexes, joins, subqueries, CTEs,
+                   # triggers, correlated subqueries
 ```
+
+### Latency benchmark (`tests/bench_cli.py`)
+
+`python3 tests/bench_cli.py` times every corpus script through both engines
+— the compiled flow REPL binary (fresh `repl.db`) and the system `sqlite3`
+CLI on a disk-backed db — with a warm-up plus 9 timed runs each, taking the
+**median**, and subtracting a per-script **bracketed startup baseline**
+(empty input measured immediately before and after each script, so
+background load is shared). Per-script and per-statement latencies are
+reported with the flow/sqlite ratio; scripts whose net time falls below the
+noise floor are flagged `~` and excluded from the geomeans.
+
+On a 2020 M1 MacBook Air, mid-2026: **overall wall time 1.1× sqlite3**,
+**geomean per-script 1.4–1.6×**, **geomean per-statement 1.4–1.6×** over
+the 3,435-statement corpus. The pattern: small DDL/DML scripts run 2–5×
+slower (per-statement ~0.1–0.9 ms vs ~0.05–0.4 ms), while the large
+statement-heavy scripts — the sqllogictest ports, triggers, correlated
+subqueries — sit at **0.4–1.3× sqlite3**, i.e. within a factor of one.
 
 ### Differential testing (milestone 5)
 
