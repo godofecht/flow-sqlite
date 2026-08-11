@@ -22,7 +22,7 @@ import sqlite.ast {
     SelectStmt, DropStmt, CreateIndexStmt, DropIndexStmt, Stmt, AlterStmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
-    ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER,
+    ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER, JT_INNER, JT_LEFT,
     ALTER_RENAME_TABLE, ALTER_ADD_COLUMN, ALTER_RENAME_COLUMN, ALTER_DROP_COLUMN,
     OR_NONE, OR_REPLACE, OR_IGNORE, OR_ABORT, OR_FAIL, OR_ROLLBACK,
     CONFLICT_NONE, CONFLICT_NOTHING, CONFLICT_UPDATE,
@@ -111,6 +111,8 @@ function sub_free(s: SelectStmt) {
     mem_free(s.cols as ptr<void>)
     mem_free(s.from_tables as ptr<void>)
     mem_free(s.from_subq as ptr<void>)
+    mem_free(s.from_jtype as ptr<void>)
+    mem_free(s.from_on as ptr<void>)
     mem_free(s.from_alias as ptr<void>)
     mem_free(s.group_exprs as ptr<void>)
     mem_free(s.order_exprs as ptr<void>)
@@ -431,8 +433,12 @@ function p_peek_is_alias(p: ptr<Parser>) -> i32 {
 # table's alias (empty = none) so qualifiers can match it.
 function p_read_from_entry(p: ptr<Parser>, s: ptr<Stmt>, i: i32) -> i32 {
     i32arr_grow(&s[0].select.from_subq, &s[0].select.from_subq_cap, i + 1)
+    i32arr_grow(&s[0].select.from_jtype, &s[0].select.from_jtype_cap, i + 1)
+    i32arr_grow(&s[0].select.from_on, &s[0].select.from_on_cap, i + 1)
     namearr_grow(&s[0].select.from_alias, &s[0].select.from_alias_cap, i + 1)
     buf_set_str(s[0].select.from_alias[i].b, 127, "")
+    s[0].select.from_jtype[i] = JT_INNER
+    s[0].select.from_on[i] = 0 - 1
     if p_op(p, "(") == 1 {
         let sidx: i32 = p_parse_subquery(p)
         if sidx < 0 {
@@ -2848,8 +2854,34 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                 continue
             }
             if p_kw(p, "LEFT") == 1 or p_kw(p, "RIGHT") == 1 or p_kw(p, "FULL") == 1 {
-                p_set_err(p, "LEFT/RIGHT/FULL JOIN not supported")
-                return 0
+                let mut jt: i32 = JT_LEFT
+                if p_kw(p, "LEFT") == 1 {
+                    p_advance(p)
+                    p_accept_kw(p, "OUTER")
+                } else {
+                    p_set_err(p, "RIGHT/FULL JOIN not supported")
+                    return 0
+                }
+                if p_accept_kw(p, "JOIN") == 0 {
+                    p_set_err(p, "expected JOIN")
+                    return 0
+                }
+                namearr_grow(&s[0].select.from_tables, &s[0].select.from_cap, s[0].select.from_count + 1)
+                if p_read_from_entry(p, s, s[0].select.from_count) == 0 {
+                    return 0
+                }
+                s[0].select.from_jtype[s[0].select.from_count] = jt
+                s[0].select.from_count = s[0].select.from_count + 1
+                # LEFT JOIN: the ON clause stays per-entry (it gates the
+                # match BEFORE NULL-padding; the outer WHERE applies after)
+                if p_accept_kw(p, "ON") == 1 {
+                    let on: i32 = p_parse_expr(p, 0)
+                    if p[0].ok == 0 {
+                        return 0
+                    }
+                    s[0].select.from_on[s[0].select.from_count - 1] = on
+                }
+                continue
             }
             if p_kw(p, "JOIN") == 1 or p_kw(p, "INNER") == 1 or p_kw(p, "CROSS") == 1 {
                 if p_kw(p, "INNER") == 1 or p_kw(p, "CROSS") == 1 {

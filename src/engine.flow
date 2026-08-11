@@ -39,7 +39,7 @@ import sqlite.ast {
     SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
     EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, SUBQ_VALUE, SUBQ_EXISTS, SUBQ_IN,
-    SUBQ_NOTIN,
+    SUBQ_NOTIN, JT_INNER, JT_LEFT,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
     OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
@@ -54,7 +54,7 @@ import sqlite.dbtypes {
     Database, Row, Table, Index, View, Trigger, ResultBuf,
     db_init, db_set_err, find_table, find_index, find_view, find_trigger,
     to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
-    resolve_expr_cols, resolve_select, resolve_select_full, ord_target,
+    resolve_expr_cols, resolve_select, resolve_select_full, ord_target, order_is_aliased,
     star_range, limit_apply,
     sel_tree_has_join, db_temp_make, db_temp_make_schema, db_drop_temps,
     corrarr_grow, row_alloc, row_free, row_clone, row_ensure_cells,
@@ -3312,7 +3312,8 @@ function check_order_range(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, t
     let mut t: i32 = 0
     while t < sel.order_count {
         let e: Expr = p[0].arena[sel.order_exprs[t]]
-        if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER {
+        if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER and
+           order_is_aliased(sel, sel.order_exprs[t]) == 0 {
             let mut ok: i32 = 0
             let mut oi: i32 = 0
             if ord_target(db, sel, tis, ntis, bases, e.lit.i, &ok, &oi) != 0 {
@@ -3329,7 +3330,8 @@ function check_order_range(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, t
 # column they name (a projection expression, or a star-expanded source column)
 function eval_order(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, row: Row, eidx: i32) -> Value {
     let e: Expr = p[0].arena[eidx]
-    if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER {
+    if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER and
+       order_is_aliased(sel, eidx) == 0 {
         let mut ok: i32 = 0
         let mut oi: i32 = 0
         if ord_target(db, sel, tis, ntis, bases, e.lit.i, &ok, &oi) == 0 {
@@ -3346,7 +3348,8 @@ function eval_order(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, tis: ptr
 # group's first member row, matching how eval_expr_group evaluates columns)
 function eval_order_group(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, src_rows: ptr<Row>, rows: ptr<i32>, start: i32, nrows: i32, eidx: i32) -> Value {
     let e: Expr = p[0].arena[eidx]
-    if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER {
+    if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER and
+       order_is_aliased(sel, eidx) == 0 {
         let mut ok: i32 = 0
         let mut oi: i32 = 0
         if ord_target(db, sel, tis, ntis, bases, e.lit.i, &ok, &oi) == 0 {
@@ -3565,11 +3568,11 @@ function t_rows_equal(a: Row, b: Row, ncols: i32) -> i32 {
 # filter groups with HAVING, aggregate per group, sort groups, apply LIMIT.
 # is group gi's key strictly less than group gj's key? (group keys evaluated
 # on each group's representative row; NULLs first — sqlite3's GROUP BY order)
-function group_key_lt_e(p: ptr<Parser>, src_rows: ptr<Row>, grep: ptr<i32>, sel: SelectStmt, gi: i32, gj: i32) -> i32 {
+function group_key_lt_e(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, src_rows: ptr<Row>, grep: ptr<i32>, gi: i32, gj: i32) -> i32 {
     let mut e: i32 = 0
     while e < sel.group_count {
-        let v1: Value = eval_expr(p, src_rows[grep[gi]], sel.group_exprs[e])
-        let v2: Value = eval_expr(p, src_rows[grep[gj]], sel.group_exprs[e])
+        let v1: Value = eval_group_term(p, db, sel, tis, ntis, bases, src_rows[grep[gi]], sel.group_exprs[e])
+        let v2: Value = eval_group_term(p, db, sel, tis, ntis, bases, src_rows[grep[gj]], sel.group_exprs[e])
         let c: i32 = v_compare(v1, v2)
         if c != 0 {
             if c < 0 {
@@ -3582,7 +3585,49 @@ function group_key_lt_e(p: ptr<Parser>, src_rows: ptr<Row>, grep: ptr<i32>, sel:
     return 0
 }
 
+# GROUP BY term evaluation (sqlite3 resolveSelectGroupBy): a bare integer
+# literal N refers to the Nth result column, like ORDER BY ordinals; anything
+# else (including alias-rewritten projection nodes) evaluates as an expression
+function eval_group_term(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, row: Row, eidx: i32) -> Value {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER and
+       order_is_aliased(sel, eidx) == 0 {
+        let mut ok: i32 = 0
+        let mut oi: i32 = 0
+        if ord_target(db, sel, tis, ntis, bases, e.lit.i, &ok, &oi) == 0 {
+            if ok == 0 {
+                return eval_expr(p, row, oi)
+            }
+            return row.cells[oi]
+        }
+    }
+    return eval_expr(p, row, eidx)
+}
+
+# validate GROUP BY ordinals against the expanded result width (sqlite3
+# "GROUP BY term out of range"); returns 1 with the db error set
+function check_group_range(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>) -> i32 {
+    let mut t: i32 = 0
+    while t < sel.group_count {
+        let e: Expr = p[0].arena[sel.group_exprs[t]]
+        if e.kind == EX_LITERAL and e.lit.t == TYPE_INTEGER and
+           order_is_aliased(sel, sel.group_exprs[t]) == 0 {
+            let mut ok: i32 = 0
+            let mut oi: i32 = 0
+            if ord_target(db, sel, tis, ntis, bases, e.lit.i, &ok, &oi) != 0 {
+                db_set_err(db, "GROUP BY term out of range")
+                return 1
+            }
+        }
+        t = t + 1
+    }
+    return 0
+}
+
 function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_rows: ptr<Row>, sel_idx: ptr<i32>, nsel: i32, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    if check_group_range(p, db, sel, tis, ntis, bases) != 0 {
+        return 1
+    }
     # assign group ids by comparing the group-by values against each group's
     # representative (first selected) row. grep[] holds the representative's
     # row index (into src_rows), so it is compared / projected directly.
@@ -3601,8 +3646,8 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
             let mut same: i32 = 1
             let mut e: i32 = 0
             while e < sel.group_count {
-                let v1: Value = eval_expr(p, src_rows[sel_idx[s]], sel.group_exprs[e])
-                let v2: Value = eval_expr(p, src_rows[grep[gi]], sel.group_exprs[e])
+                let v1: Value = eval_group_term(p, db, sel, tis, ntis, bases, src_rows[sel_idx[s]], sel.group_exprs[e])
+                let v2: Value = eval_group_term(p, db, sel, tis, ntis, bases, src_rows[grep[gi]], sel.group_exprs[e])
                 if v_compare(v1, v2) != 0 {
                     same = 0
                     break
@@ -3677,7 +3722,7 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
     while pa < ngroups {
         let pkey: i32 = gperm[pa]
         let mut pb: i32 = pa
-        while pb > 0 and group_key_lt_e(p, src_rows, grep, sel, pkey, gperm[pb - 1]) == 1 {
+        while pb > 0 and group_key_lt_e(p, db, sel, tis, ntis, bases, src_rows, grep, pkey, gperm[pb - 1]) == 1 {
             gperm[pb] = gperm[pb - 1]
             pb = pb - 1
         }
@@ -3999,6 +4044,84 @@ function gen_nested_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis
     mem_free(cur as ptr<void>)
 }
 
+# step-wise join generator for any FROM list containing a LEFT [OUTER] JOIN.
+# Joined rows are built one table at a time; each LEFT entry's ON condition
+# gates the match against the current prefix (an ON that is NULL or false
+# counts as no match). A LEFT step with no match emits the prefix with that
+# table's cells NULL-padded and later tables still join against it (SQLite
+# semantics); the outer WHERE filters the complete rows in join_emit_row.
+# Inner steps have no per-step condition (their ON was folded into WHERE),
+# so they behave exactly like the nested loop for the fully-inner case.
+function gen_left_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, sel_rows: ptr<ptr<Row> >, sel_cap: ptr<i32>, sel_idx: ptr<ptr<i32> >, sel_idx_cap: ptr<i32>, nsel: ptr<i32>) {
+    let start: Row = row_alloc(0)
+    start.rowid = 0
+    gen_left_step(db, p, sel, tis, ntis, bases, 0, start, 0, sel_rows, sel_cap, sel_idx, sel_idx_cap, nsel)
+}
+
+# one level of the LEFT-join generator: expand table t against the owned
+# prefix row (plen cells), recurse for each match, and NULL-pad a LEFT step
+# with no match. Ownership: every row is consumed exactly once — the leaf
+# hands it to join_emit_row (store-or-free), and each frame frees its own
+# incoming prefix when done.
+function gen_left_step(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, t: i32, prefix: Row, plen: i32, sel_rows: ptr<ptr<Row> >, sel_cap: ptr<i32>, sel_idx: ptr<ptr<i32> >, sel_idx_cap: ptr<i32>, nsel: ptr<i32>) {
+    if t == ntis {
+        join_emit_row(db, p, sel, prefix, sel_rows, sel_cap, sel_idx, sel_idx_cap, nsel)
+        return
+    }
+    let tbl: Table = db[0].tables[tis[t]]
+    let w2: i32 = plen + tbl.col_count
+    let mut matched: i32 = 0
+    let mut r: i32 = 0
+    while r < tbl.row_count {
+        let row: Row = row_alloc(w2)
+        row.rowid = prefix.rowid
+        let mut k: i32 = 0
+        while k < plen {
+            row.cells[k] = prefix.cells[k]
+            k = k + 1
+        }
+        let src: Row = tbl.rows[r]
+        k = 0
+        while k < tbl.col_count {
+            row.cells[plen + k] = src.cells[k]
+            k = k + 1
+        }
+        if t == 0 {
+            row.rowid = src.rowid
+        }
+        # entry t's ON condition (only LEFT entries carry one; inner entries
+        # have their ON folded into the outer WHERE)
+        let mut ok: i32 = 1
+        if sel.from_on != null and sel.from_on[t] >= 0 {
+            ok = v_truth(eval_expr(p, row, sel.from_on[t]))
+        }
+        if ok == 1 {
+            matched = 1
+            gen_left_step(db, p, sel, tis, ntis, bases, t + 1, row, w2, sel_rows, sel_cap, sel_idx, sel_idx_cap, nsel)
+        } else {
+            row_free(&row)
+        }
+        r = r + 1
+    }
+    # no match on a LEFT step: emit the prefix NULL-padded for this table
+    if matched == 0 and t > 0 and sel.from_jtype != null and sel.from_jtype[t] == JT_LEFT {
+        let row: Row = row_alloc(w2)
+        row.rowid = prefix.rowid
+        let mut k: i32 = 0
+        while k < plen {
+            row.cells[k] = prefix.cells[k]
+            k = k + 1
+        }
+        k = 0
+        while k < tbl.col_count {
+            row.cells[plen + k] = v_null()
+            k = k + 1
+        }
+        gen_left_step(db, p, sel, tis, ntis, bases, t + 1, row, w2, sel_rows, sel_cap, sel_idx, sel_idx_cap, nsel)
+    }
+    row_free(&prefix)
+}
+
 # hash join: build a hash table over the inner table's join-key column (table
 # 1 in the FROM list), then probe it with every outer row (table 0). Produces
 # exactly the same joined rows as the nested loop — in the same order — with
@@ -4118,8 +4241,18 @@ export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
     let mut sel_idx: ptr<i32> = null
     let mut sel_idx_cap: i32 = 0
     let mut nsel: i32 = 0
+    # a LEFT JOIN cannot use the 2-table equi-join hash path (the ON must be
+    # applied per-step before NULL-padding), so check for any outer entry
+    let mut has_outer: i32 = 0
+    let mut jt: i32 = 0
+    while jt < ntis and has_outer == 0 {
+        if sel.from_jtype != null and sel.from_jtype[jt] == JT_LEFT {
+            has_outer = 1
+        }
+        jt = jt + 1
+    }
     let mut hashed: i32 = 0
-    if ntis == 2 and sel.has_where == 1 and db[0].join_mode != 1 {
+    if has_outer == 0 and ntis == 2 and sel.has_where == 1 and db[0].join_mode != 1 {
         let mut ends: ptr<i32> = i32arr_alloc(ntis)
         let mut t: i32 = 0
         while t < ntis {
@@ -4148,7 +4281,9 @@ export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
         }
         mem_free(ends as ptr<void>)
     }
-    if hashed == 0 {
+    if has_outer == 1 {
+        gen_left_rows(db, p, sel, tis, ntis, bases, &sel_rows, &sel_cap, &sel_idx, &sel_idx_cap, &nsel)
+    } elif hashed == 0 {
         gen_nested_rows(db, p, sel, tis, ntis, bases, &sel_rows, &sel_cap, &sel_idx, &sel_idx_cap, &nsel)
     }
     let rc: i32 = finish_select(db, p, sel, sel_rows, sel_idx, nsel, tis, ntis, bases, res, nres)
@@ -6141,6 +6276,12 @@ export function stmt_free(s: ptr<Stmt>) {
     s[0].select.order_cap = 0
     mem_free(s[0].select.from_subq as ptr<void>)
     s[0].select.from_subq = null
+    mem_free(s[0].select.from_jtype as ptr<void>)
+    s[0].select.from_jtype = null
+    s[0].select.from_jtype_cap = 0
+    mem_free(s[0].select.from_on as ptr<void>)
+    s[0].select.from_on = null
+    s[0].select.from_on_cap = 0
     mem_free(s[0].select.cte_names as ptr<void>)
     s[0].select.cte_names = null
     mem_free(s[0].select.cte_subs as ptr<void>)

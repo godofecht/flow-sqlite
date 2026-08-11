@@ -729,8 +729,13 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "SELECT cities.cname FROM people", "join qualified no such table")
 
+    # LEFT JOIN (M15): all 5 people survive, Eve (cid 5) padded with NULL
     total = total + 1
-    pass = pass + run_check_err(dbp, "SELECT * FROM people LEFT JOIN cities ON people.cid = cities.cid", "join left unsupported")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people LEFT JOIN cities ON people.cid = cities.cid", 5, "join left count")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people LEFT JOIN cities ON people.cid = cities.cid WHERE cities.cname IS NOT NULL", 4, "join left where non-null")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM people LEFT JOIN cities ON people.cid = cities.cid WHERE people.name = 'Eve' AND cities.cname IS NULL", 1, "join left pads null")
 
     # joins survive close/reopen (joined rows come from persisted b-trees)
     header("Closing and reopening (joins must survive)...")
@@ -1654,6 +1659,78 @@ function main() -> i32 {
     pass = pass + run_check_ok(dbp, "DROP TABLE m14x", "m14 drop x")
     total = total + 1
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'm14x%'", 0, "no phantom table after drop")
+    total = total + 1
+
+    # ---- M15: LEFT [OUTER] JOIN + GROUP BY output-alias / ordinal binding ----
+    header("")
+    header("M15: LEFT JOIN (NULL-padding, ON/WHERE split, chains) + GROUP BY aliases:")
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m15a(x INTEGER, y TEXT)", "m15 create a")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m15a VALUES (1,'one'),(2,'two'),(3,'three')", "m15 insert a")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m15b(y INTEGER, z TEXT)", "m15 create b")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m15b VALUES (2,'B2'),(3,'B3'),(4,'B4')", "m15 insert b")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m15c(w INTEGER)", "m15 create c")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m15d(k INTEGER)", "m15 create d")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m15d VALUES (7)", "m15 insert d")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15a LEFT JOIN m15b ON m15b.y = m15a.x", 3, "left join basic")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15a LEFT JOIN m15b ON m15b.y = m15a.x WHERE m15b.z IS NOT NULL", 2, "WHERE filters NULL-padded rows")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15a LEFT JOIN m15b ON m15b.y = 99", 3, "no match pads every left row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15a LEFT JOIN m15b", 9, "LEFT JOIN without ON is a cross join")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15a LEFT JOIN m15c", 3, "empty right side pads all rows")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15a LEFT JOIN m15b ON NULL", 3, "ON NULL matches nothing, pads all")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(DISTINCT m15a.x) FROM m15a LEFT JOIN m15b ON m15b.y = m15a.x", 3, "distinct over left join")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15a LEFT JOIN m15b ON m15b.y = m15a.x JOIN m15d", 3, "padded rows still join later inner tables")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15a LEFT JOIN m15b ON m15b.y = m15a.x LEFT JOIN m15c", 3, "chained LEFT JOINs")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15a LEFT JOIN m15b ON m15b.y = (SELECT MIN(x) FROM m15a)", 3, "scalar subquery in ON")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15c LEFT JOIN m15a", 0, "empty left side yields nothing")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m15a LEFT JOIN m15b ON m15b.y = m15a.x WHERE m15b.z = 'B2'", 1, "padded rows filtered by WHERE on right column")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT m15a.x + 1 AS x2 FROM m15a GROUP BY x2)", 3, "GROUP BY output alias (no source column)")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT m15a.x, m15a.y FROM m15a GROUP BY 1)", 3, "GROUP BY ordinal")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT m15a.x AS x3 FROM m15a ORDER BY x3 LIMIT 2)", 2, "ORDER BY output alias")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT m15a.x AS k, m15b.z FROM m15a LEFT JOIN m15b ON m15b.y = m15a.x ORDER BY k)", 3, "ORDER BY alias over a LEFT JOIN")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT m15a.x, COUNT(*) AS n FROM m15a GROUP BY m15a.x ORDER BY n DESC)", 3, "ORDER BY aggregate alias")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT m15a.x, COUNT(m15b.y) AS n FROM m15a LEFT JOIN m15b ON m15b.y = m15a.x GROUP BY m15a.x)", 3, "GROUP BY over LEFT JOIN")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m15p(a INTEGER, b TEXT)", "m15 create p")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m15p VALUES (1,'one'),(1,'uno'),(2,'two')", "m15 insert p")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT a AS b FROM m15p GROUP BY b)", 3, "GROUP BY source column wins over alias")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 2 AS x ORDER BY x", 2, "ORDER BY alias to a literal is not an ordinal")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT COUNT(*) AS cnt FROM m15p GROUP BY cnt", "aggregate alias in GROUP BY is an error")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT a FROM m15p GROUP BY SUM(a)", "aggregate in GROUP BY is an error")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT a FROM m15p GROUP BY 9", "GROUP BY term out of range")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT * FROM m15a LEFT JOIN m15b ON m15b.y = m15c.w, m15c", "ON may not reference tables to its right")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT * FROM m15a RIGHT JOIN m15b ON 1", "RIGHT JOIN is rejected")
     total = total + 1
 
     # ---- negative test: dropping then querying must fail ----

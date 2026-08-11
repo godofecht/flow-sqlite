@@ -46,6 +46,13 @@ export const CONFLICT_NONE: i32 = 0
 export const CONFLICT_NOTHING: i32 = 1
 export const CONFLICT_UPDATE: i32 = 2
 
+# ---- FROM join types (per-entry, parallel to from_tables) ----
+export const JT_INNER: i32 = 0   # comma, INNER JOIN, CROSS JOIN
+# LEFT [OUTER] JOIN: entry keeps its ON in from_on (not folded into WHERE)
+# so the executor can NULL-pad a right side with no match, then apply WHERE
+# (RIGHT / FULL joins are not yet supported)
+export const JT_LEFT: i32 = 1
+
 # ---- Compound SELECT set operators (milestone 8) ----
 # A compound select is a flat list of arms: arm 0 is the SelectStmt itself;
 # for each arm i >= 1, set_ops[i-1] is the operator joining arm i-1 to arm i
@@ -266,6 +273,16 @@ export struct SelectStmt {
     from_count: i32,
     from_tables: ptr<NameBuf>,
     from_cap: i32,
+    from_jtype: ptr<i32>,   # parallel to from_tables: join type of entry t
+                            # (JT_INNER = comma/INNER/CROSS; JT_LEFT = LEFT
+                            # [OUTER] JOIN). Entry 0 is always JT_INNER.
+    from_jtype_cap: i32,
+    from_on: ptr<i32>,      # parallel to from_tables: arena index of the ON
+                            # expression of entry t (-1 = none). For inner
+                            # joins the parser folds ON into WHERE (as before);
+                            # for LEFT joins it stays here so the executor can
+                            # apply it per-step before NULL-padding.
+    from_on_cap: i32,
     has_from: i32,
     from_subq: ptr<i32>,    # parallel to from_tables: -1 = table name, else Parser.subs index
     from_subq_cap: i32,
