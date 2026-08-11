@@ -18,8 +18,8 @@ import sqlite.dynarr {
     tokarr_grow, exparr_grow, pair_i32_grow, name_i32_grow, mem_free, SZ_SELECT
 }
 import sqlite.ast {
-    NameBuf, Expr, ColDef, SelCol, CreateStmt, InsertStmt, SelectStmt,
-    DropStmt, CreateIndexStmt, DropIndexStmt, Stmt, AlterStmt,
+    NameBuf, Expr, CorrFrame, ColDef, SelCol, CreateStmt, InsertStmt,
+    SelectStmt, DropStmt, CreateIndexStmt, DropIndexStmt, Stmt, AlterStmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER,
@@ -62,7 +62,14 @@ export struct Parser {
                         # left-associative
     allow_raise: i32,   # 1 while parsing a trigger body (RAISE() allowed)
     raise_kind: i32,    # RAISE_* set when a trigger-body RAISE() evaluates
-    raise_msg: array<u8, 128>  # optional RAISE(..., 'message') text
+    raise_msg: array<u8, 128>,  # optional RAISE(..., 'message') text
+    corr: ptr<CorrFrame>,   # correlated-subquery scope stack: one frame per
+                            # executing SELECT (innermost last); column
+                            # resolution falls back through these, and the
+                            # EX_SUBQ evaluator attaches the outer row to the
+                            # innermost frame before running a subquery
+    corr_depth: i32,
+    corr_cap: i32
 }
 
 extern {
@@ -76,7 +83,7 @@ extern {
 # ============================================================================
 
 export function new_parser() -> Parser {
-    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, db: null, compound_arm: 0, allow_raise: 0, raise_kind: 0, raise_msg: [] }
+    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, db: null, compound_arm: 0, allow_raise: 0, raise_kind: 0, raise_msg: [], corr: null, corr_depth: 0, corr_cap: 0 }
     tokarr_grow(&p.toks, &p.tok_cap, 64)
     exparr_grow(&p.arena, &p.arena_cap, 64)
     return p
@@ -147,6 +154,10 @@ export function parser_free(p: ptr<Parser>) {
     p[0].subs = null
     p[0].subs_cap = 0
     p[0].nsubs = 0
+    mem_free(p[0].corr as ptr<void>)
+    p[0].corr = null
+    p[0].corr_cap = 0
+    p[0].corr_depth = 0
 }
 
 
@@ -221,7 +232,7 @@ function p_new_expr(p: ptr<Parser>) -> i32 {
     p[0].arena[idx] = Expr {
         kind: EX_LITERAL, op: 0, fnc: 0, col: 0,
         colname: NameBuf { b: [] }, tabname: NameBuf { b: [] }, lit: v_null(),
-        left: 0, right: 0
+        left: 0, right: 0, ti: 0
     }
     return idx
 }

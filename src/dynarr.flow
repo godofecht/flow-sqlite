@@ -25,7 +25,8 @@ export const SZ_COLDEF: i64 = 284
 export const SZ_NAMEBUF: i64 = 128
 export const SZ_SELCOL: i64 = 268
 export const SZ_TOKEN: i64 = 144
-export const SZ_EXPR: i64 = 824
+export const SZ_EXPR: i64 = 832
+export const SZ_CORRFRAME: i64 = 56
 export const SZ_INSTR: i64 = 16
 export const SZ_AGGACC: i64 = 576
 export const SZ_TABLE: i64 = 216
@@ -164,7 +165,7 @@ export function exparr_grow(a: ptr<ptr<Expr> >, cap: ptr<i32>, need: i32) {
             kind: 0, op: 0, fnc: 0, col: 0,
             colname: NameBuf { b: [] }, tabname: NameBuf { b: [] },
             lit: Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: [] },
-            left: 0, right: 0
+            left: 0, right: 0, ti: 0
         }
         i = i + 1
     }

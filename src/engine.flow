@@ -26,7 +26,7 @@ import sqlite.tokenizer {
     TK_EOF, TK_NUMBER, TK_STRING
 }
 import sqlite.ast {
-    NameBuf, Expr, ColDef, CreateStmt, InsertStmt, SelectStmt,
+    NameBuf, Expr, CorrFrame, ColDef, CreateStmt, InsertStmt, SelectStmt,
     DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt,
     AlterStmt, TriggerStmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
@@ -57,7 +57,8 @@ import sqlite.dbtypes {
     resolve_expr_cols, resolve_select, resolve_select_full, ord_target,
     star_range, limit_apply,
     sel_tree_has_join, db_temp_make, db_temp_make_schema, db_drop_temps,
-    row_alloc, row_free, row_clone, row_ensure_cells, rowarr_grow, rowarr_free,
+    corrarr_grow, row_alloc, row_free, row_clone, row_ensure_cells,
+    rowarr_grow, rowarr_free,
     rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow,
     viewarr_grow, trigarr_grow
 }
@@ -2155,7 +2156,9 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
     if u[0].has_where == 1 and resolve_expr_cols(p, db, ti, u[0].where_expr) != 0 {
         return 1
     }
-    # evaluate new values for every matching row (SET exprs see the old row)
+    # evaluate new values for every matching row (SET exprs see the old row);
+    # a single-table scope frame lets subqueries in WHERE / SET reference the
+    # candidate row (correlated subqueries)
     let mut changed: ptr<i32> = null
     let mut changed_cap: i32 = 0
     let mut oldrids: ptr<i64> = null
@@ -2163,6 +2166,11 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
     let mut oldrows: ptr<Row> = null
     let mut oldrows_cap: i32 = 0
     let mut nchanged: i32 = 0
+    let mut utis: array<i32, 1> = []
+    utis[0] = ti
+    let mut ubases: array<i32, 1> = []
+    ubases[0] = 0
+    corr_push(p, utis, 1, ubases, null)
     let mut r: i32 = 0
     while r < db[0].tables[ti].row_count {
         let row: Row = db[0].tables[ti].rows[r]
@@ -2318,6 +2326,7 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
     mem_free(changed as ptr<void>)
     mem_free(oldrids as ptr<void>)
     mem_free(map as ptr<void>)
+    corr_pop(p)
     return 0
 }
 
@@ -2336,10 +2345,17 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i
     if d[0].has_where == 1 and resolve_expr_cols(p, db, ti, d[0].where_expr) != 0 {
         return 1
     }
-    # delete matching rows from the b-tree, collecting their indices
+    # delete matching rows from the b-tree, collecting their indices; a
+    # single-table scope frame lets subqueries in WHERE reference the
+    # candidate row (correlated subqueries)
     let mut del: ptr<i32> = null
     let mut del_cap: i32 = 0
     let mut ndel: i32 = 0
+    let mut dtis: array<i32, 1> = []
+    dtis[0] = ti
+    let mut dbases: array<i32, 1> = []
+    dbases[0] = 0
+    corr_push(p, dtis, 1, dbases, null)
     let mut r: i32 = 0
     while r < db[0].tables[ti].row_count {
         let row: Row = db[0].tables[ti].rows[r]
@@ -2402,6 +2418,7 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i
         i = i - 1
     }
     mem_free(del as ptr<void>)
+    corr_pop(p)
     return 0
 }
 
@@ -2676,6 +2693,15 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
         return e.lit
     }
     if e.kind == EX_COLUMN {
+        if e.ti < 0 {
+            # correlated reference: read the cell from the enclosing query's
+            # attached row (frame depth -ti - 1), like SQLite's outer refs
+            let mut od: i32 = 0 - e.ti - 1
+            if od >= 0 and od < p[0].corr_depth {
+                return p[0].corr[od].row.cells[e.col]
+            }
+            return v_null()
+        }
         return row.cells[e.col]
     }
     if e.kind == EX_UNARY {
@@ -2761,10 +2787,16 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
         return v_scalar_apply(e.fnc, a, b, c, nargs)
     }
     if e.kind == EX_SUBQ {
-        # subqueries are uncorrelated (no outer-column references): running
-        # once per evaluation is correct, just slower than the VDBE path's
-        # compile-time fold. p.db is wired up by db_run / the exec entries.
+        # running the subquery once per evaluation is correct for both
+        # correlated and uncorrelated subqueries (just slower than the VDBE
+        # path's compile-time fold for the latter). For a correlated
+        # subquery, attach this outer row to the innermost scope frame so the
+        # subquery's WHERE can read outer columns. p.db is wired up by
+        # db_run / the exec entries.
         let dbp: ptr<Database> = p[0].db as ptr<Database>
+        if p[0].corr_depth > 0 {
+            p[0].corr[p[0].corr_depth - 1].row = row
+        }
         let sub: SelectStmt = p[0].subs[e.col]
         if sub.col_count != 1 and e.op != SUBQ_EXISTS {
             db_set_err(dbp, "sub-select returns more than 1 column")
@@ -4046,9 +4078,41 @@ function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
 # tables and db.join_mode allows it — then run the shared post-scan pipeline
 # (finish_select) over them, so GROUP BY / HAVING / aggregates / ORDER BY /
 # LIMIT work on joins exactly as on single tables.
+# push one correlated-subquery scope frame: a copy of the FROM tables the
+# query currently executing resolves against (plus its aliases). The EX_SUBQ
+# evaluator attaches the current outer row to the innermost frame before
+# running a subquery, and column resolution falls back through the frames.
+function corr_push(p: ptr<Parser>, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, aliases: ptr<NameBuf>) {
+    corrarr_grow(p, p[0].corr_depth + 1)
+    let f: ptr<CorrFrame> = &p[0].corr[p[0].corr_depth]
+    f[0].ntis = ntis
+    f[0].tis = i32arr_alloc(ntis + 1)
+    f[0].bases = i32arr_alloc(ntis + 1)
+    let mut i: i32 = 0
+    while i < ntis {
+        f[0].tis[i] = tis[i]
+        f[0].bases[i] = bases[i]
+        i = i + 1
+    }
+    f[0].aliases = aliases
+    f[0].row = Row { cells: null, cap: 0, rowid: 0 }
+    p[0].corr_depth = p[0].corr_depth + 1
+}
+
+function corr_pop(p: ptr<Parser>) {
+    if p[0].corr_depth > 0 {
+        p[0].corr_depth = p[0].corr_depth - 1
+        mem_free(p[0].corr[p[0].corr_depth].tis as ptr<void>)
+        mem_free(p[0].corr[p[0].corr_depth].bases as ptr<void>)
+        p[0].corr[p[0].corr_depth].tis = null
+        p[0].corr[p[0].corr_depth].bases = null
+    }
+}
+
 export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     nres[0] = 0
     p[0].db = db as ptr<void>
+    corr_push(p, tis, ntis, bases, sel.from_alias)
     let mut sel_rows: ptr<Row> = null
     let mut sel_cap: i32 = 0
     let mut sel_idx: ptr<i32> = null
@@ -4091,6 +4155,7 @@ export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
     # the selected set is scratch: free its rows + index array after the pipeline
     rowarr_free(sel_rows, nsel)
     mem_free(sel_idx as ptr<void>)
+    corr_pop(p)
     return rc
 }
 

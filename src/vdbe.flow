@@ -429,6 +429,13 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
         return 0
     }
     if e.kind == EX_COLUMN {
+        # a correlated (outer-scope) column can never be compiled: the
+        # tree-walker is forced for queries with correlated subqueries
+        # (sel_tree_has_join), so reaching this is a routing bug
+        if e.ti < 0 {
+            db_set_err(p[0].db as ptr<Database>, "correlated column in VDBE")
+            return 1
+        }
         if ctx == 0 {
             return emit(prog, OP_COLUMN, e.col, 0, 0)
         }

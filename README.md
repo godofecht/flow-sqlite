@@ -27,13 +27,21 @@ queries), and the differential corpus gained a **sqllogictest port**
 `select/aggregates/groupby/select1` records, converted by
 `tests/sqllogictest_import.py` which filters to the supported SQL subset).
 Unary `+` and chained unary operators now parse, and expression headers can
-be 127 chars (up from 31). Milestone 13 (this tag): **triggers** —
+be 127 chars (up from 31). Milestone 13: **triggers** —
 `CREATE TRIGGER` / `DROP TRIGGER` with BEFORE / AFTER / INSTEAD OF timing,
 the `NEW` / `OLD` pseudo-rows (folded into the body's expressions at fire
 time), `WHEN` conditions, `UPDATE OF col` lists, `RAISE(IGNORE / ABORT /
 FAIL / ROLLBACK, 'msg')`, SQLite's reverse-creation firing order, the
 same-trigger recursion limit, OR-clause interactions, trigger rows in
-`sqlite_master`, and full persistence across reopens. Milestone 6 (this tag): **expression
+`sqlite_master`, and full persistence across reopens. Milestone 14 (this tag):
+**correlated subqueries** — `EXISTS`, `IN`/`NOT IN`, and scalar subqueries
+that reference the enclosing query's columns (`WHERE s.x = t.y`), with
+per-outer-row evaluation, nested correlation depth, SQLite's scope rules
+(unqualified names resolve innermost-first, qualified names match aliases),
+correlation in HAVING / GROUP BY / SELECT lists / views, and correlated
+subqueries inside UPDATE / DELETE WHERE (plus a latent `db_drop_temps` bug
+it flushed out: DROP TABLE used to revive a phantom zeroed catalog slot
+visible in `sqlite_master` counts). Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
 SQLite's integer/real semantics), **scalar functions** (`length`, `upper`,
@@ -186,10 +194,10 @@ original CREATE text; this engine does not).
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **427/427 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **477/477 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
 | **Triggers (`src/engine.flow`)** | ✅ `CREATE/DROP TRIGGER`, BEFORE/AFTER/INSTEAD OF, `NEW`/`OLD`, `WHEN`, `UPDATE OF`, `RAISE(...)`, firing order, recursion limit, persistence |
-| **Differential tests (`tests/`)** | ✅ 40 SQL scripts — 36 hand-written (incl. transactions, indexes, joins, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 41 SQL scripts — 37 hand-written (incl. transactions, indexes, joins, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -397,6 +405,33 @@ processed, so `ON CONFLICT (a, b)` against a single-column PK errors with
 "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
 before any write, exactly like SQLite. `OR IGNORE` combined with `DO
 UPDATE` follows SQLite: the upsert's DO UPDATE wins over the OR clause.
+
+### Correlated subqueries (milestone 14)
+
+Subqueries can now reference columns of the enclosing query —
+`WHERE EXISTS (SELECT 1 FROM b WHERE b.x = t.y)`, `t.y IN (SELECT ...
+WHERE ... = t.y)`, and scalar `(SELECT ... FROM b WHERE b.x = t.y)` in the
+SELECT list, WHERE, HAVING, or GROUP BY. Each executing SELECT pushes a
+scope frame (its FROM tables + aliases) onto a stack on the Parser; the
+`EX_SUBQ` evaluator attaches the current outer row to the innermost frame
+before running the subquery, and column resolution that fails against the
+current FROM falls back through the frames innermost-outward, marking the
+`EX_COLUMN` node with a negative table index (`-depth - 1`) so the evaluator
+reads the cell from the right outer row. `EXISTS` is a first-class
+subquery kind (it never errors on zero rows), and `NOT IN` keeps SQLite's
+NULL trap (any NULL in the subquery result makes every comparison NULL).
+
+Scoping matches SQLite: unqualified names bind to the nearest frame that
+has the column (ambiguity inside the current scope is still an error),
+qualified names must match a frame's table name or alias, and correlation
+two levels deep works (`EXISTS (SELECT 1 FROM b WHERE EXISTS (SELECT 1
+FROM c WHERE c.r = b.q AND b.q = a.p))`). The tree-walking join executor
+handles correlated statements (the VDBE folds subqueries at compile time
+and is guarded against correlated columns), UPDATE and DELETE wrap their
+candidate-row scans in a frame so their WHERE subqueries correlate per row,
+and correlated subqueries work inside views and joins. Every form is
+verified byte-identical to the system sqlite3 (corpus `41_correlated.sql`
+and 50 new self-checks).
 
 ### Triggers (milestone 13)
 
@@ -665,12 +700,9 @@ tree-walker before timing.
 
 ## Roadmap
 
-- **Subqueries, continued.** Correlated subqueries (outer-row references —
-  the parser currently rejects them), `IN` with multi-column subqueries,
-  subqueries in UPDATE/DELETE targets, `EXISTS` with correlated columns.
-- **Correlated subqueries.** Outer-row references in subqueries (the parser
-  currently rejects them), `IN` with multi-column subqueries, subqueries in
-  UPDATE/DELETE targets, `EXISTS` with correlated columns.
+- **Subqueries, continued.** `IN` with multi-column subqueries (row-value
+  comparisons), `UPDATE ... FROM` targets, `EXISTS` returning column
+  values, and subquery correlation in ORDER BY / LIMIT expressions.
 - **Constraints.** `FOREIGN KEY` (parse-only today, matching sqlite's
   default `foreign_keys=OFF` behavior) with real enforcement,
   `CURRENT_TIMESTAMP` defaults (needs a wall clock), `RETURNING` clauses,

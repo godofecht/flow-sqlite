@@ -13,13 +13,14 @@ import sqlite.value {
 }
 import sqlite.pager { DbFile, pager_init }
 import sqlite.ast {
-    NameBuf, ColDef, Expr, SelectStmt,
+    NameBuf, ColDef, Expr, CorrFrame, SelectStmt,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR, EX_CASE,
     EX_WHEN, EX_CAST, EX_SUBQ, SUBQ_IN
 }
 import sqlite.parser { Parser }
 import sqlite.dynarr {
-    SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, SZ_VIEW, SZ_TRIGGER, i32arr_alloc, mem_free
+    SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, SZ_VIEW, SZ_TRIGGER, SZ_CORRFRAME,
+    i32arr_alloc, mem_free
 }
 
 extern {
@@ -442,6 +443,7 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>) -> i32 {
 export function db_drop_temps(db: ptr<Database>) {
     let mut w: i32 = db[0].temp_start
     let mut t: i32 = db[0].temp_start
+    let entry: i32 = db[0].table_count
     while t < db[0].table_count {
         if db[0].tables[t].rootpage == 0 {
             # temp table: free its storage
@@ -458,7 +460,29 @@ export function db_drop_temps(db: ptr<Database>) {
         }
         t = t + 1
     }
-    db[0].table_count = w
+    # table_count may only be shrunk by the compaction above when the
+    # statement appended tables (entry > temp_start). When the statement
+    # dropped tables, exec_drop already compacted them below temp_start, so
+    # clobbering table_count with w (= temp_start) would revive the zeroed
+    # trailing slot as a phantom table (visible in sqlite_master counts).
+    if entry > db[0].temp_start {
+        db[0].table_count = w
+    }
+}
+
+export function corrarr_grow(p: ptr<Parser>, need: i32) {
+    if need <= p[0].corr_cap {
+        return
+    }
+    let mut nc: i32 = p[0].corr_cap * 2
+    if nc < 4 {
+        nc = 4
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    p[0].corr = realloc(p[0].corr as ptr<void>, (nc as i64) * SZ_CORRFRAME) as ptr<CorrFrame>
+    p[0].corr_cap = nc
 }
 
 export function find_index(db: ptr<Database>, name: ptr<u8>) -> i32 {
@@ -920,6 +944,70 @@ export function star_range(db: ptr<Database>, sel: SelectStmt, c: i32, tis: ptr<
     return 1
 }
 
+# resolve one EX_COLUMN against an outer scope frame (the enclosing
+# query's FROM): returns 1 if found, setting the frame depth (0-based) in
+# out_depth, the FROM-table index in out_t, and the column index in out_col.
+function corr_scope_lookup(p: ptr<Parser>, db: ptr<Database>, tabname: ptr<u8>, colname: ptr<u8>, out_depth: ptr<i32>, out_t: ptr<i32>, out_col: ptr<i32>) -> i32 {
+    let mut d: i32 = p[0].corr_depth - 1
+    while d >= 0 {
+        let fr: CorrFrame = p[0].corr[d]
+        if tabname[0] == 0 {
+            # unqualified: the nearest frame with the column, uniquely
+            let mut matches: i32 = 0
+            let mut mt: i32 = 0 - 1
+            let mut mcol: i32 = 0 - 1
+            let mut ti: i32 = 0
+            while ti < fr.ntis {
+                let mut k: i32 = 0
+                while k < db[0].tables[fr.tis[ti]].col_count {
+                    if buf_eq_ci(colname, db[0].tables[fr.tis[ti]].cols[k].name.b) == 1 {
+                        matches = matches + 1
+                        mt = ti
+                        mcol = k
+                    }
+                    k = k + 1
+                }
+                ti = ti + 1
+            }
+            if matches > 1 {
+                db_set_err(db, "ambiguous column name")
+                return 0 - 1
+            }
+            if matches == 1 {
+                out_depth[0] = d
+                out_t[0] = mt
+                out_col[0] = mcol
+                return 1
+            }
+        } else {
+            let mut ti: i32 = 0
+            while ti < fr.ntis {
+                let mut tnm: ptr<u8> = db[0].tables[fr.tis[ti]].name.b
+                if fr.aliases != null and fr.aliases[ti].b[0] != 0 {
+                    tnm = fr.aliases[ti].b
+                }
+                if buf_eq_ci(tabname, tnm) == 1 {
+                    let mut k: i32 = 0
+                    while k < db[0].tables[fr.tis[ti]].col_count {
+                        if buf_eq_ci(colname, db[0].tables[fr.tis[ti]].cols[k].name.b) == 1 {
+                            out_depth[0] = d
+                            out_t[0] = ti
+                            out_col[0] = k
+                            return 1
+                        }
+                        k = k + 1
+                    }
+                    db_set_err(db, "no such column")
+                    return 0 - 1
+                }
+                ti = ti + 1
+            }
+        }
+        d = d - 1
+    }
+    return 0
+}
+
 export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, aliases: ptr<NameBuf>, eidx: i32) -> i32 {
     let e: Expr = p[0].arena[eidx]
     if e.kind == EX_COLUMN {
@@ -940,23 +1028,15 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
                 }
                 ti = ti + 1
             }
-            # sqlite3 reports a qualifier that is not in the FROM list as a
-            # missing column, not a missing table
-            if t < 0 {
-                db_set_err(db, "no such column")
-                return 1
-            }
-            let mut k: i32 = 0
-            while k < db[0].tables[tis[t]].col_count {
-                if buf_eq_ci(e.colname.b, db[0].tables[tis[t]].cols[k].name.b) == 1 {
-                    col = k
-                    break
+            if t >= 0 {
+                let mut k: i32 = 0
+                while k < db[0].tables[tis[t]].col_count {
+                    if buf_eq_ci(e.colname.b, db[0].tables[tis[t]].cols[k].name.b) == 1 {
+                        col = k
+                        break
+                    }
+                    k = k + 1
                 }
-                k = k + 1
-            }
-            if col < 0 {
-                db_set_err(db, "no such column")
-                return 1
             }
         } else {
             # unqualified: must match exactly one column across all FROM tables
@@ -976,23 +1056,42 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
                 }
                 ti = ti + 1
             }
-            if matches == 0 {
-                db_set_err(db, "no such column")
-                return 1
-            }
-            if matches > 1 {
+            if matches == 1 {
+                t = mt
+                col = mcol
+            } elif matches > 1 {
+                # ambiguity inside the current scope is an error even when an
+                # outer scope could disambiguate (SQLite: ambiguous column)
                 db_set_err(db, "ambiguous column name")
                 return 1
             }
-            t = mt
-            col = mcol
         }
-        # EX_COLUMN nodes carry their column's affinity in .op (set at
-        # resolve time, read by the comparison codegen/eval to apply SQLite's
-        # comparison affinity to the other operand)
-        p[0].arena[eidx].col = bases[t] + col
-        p[0].arena[eidx].op = db[0].tables[tis[t]].cols[col].aff
-        return 0
+        if t >= 0 and col >= 0 {
+            # in-scope column
+            p[0].arena[eidx].col = bases[t] + col
+            p[0].arena[eidx].op = db[0].tables[tis[t]].cols[col].aff
+            p[0].arena[eidx].ti = 0
+            return 0
+        }
+        # not in this scope: a correlated reference to an enclosing query
+        # (or an error, which corr_scope_lookup reports exactly like SQLite)
+        let mut od: i32 = 0
+        let mut ot: i32 = 0
+        let mut oc: i32 = 0
+        let mut cl: i32 = corr_scope_lookup(p, db, e.tabname.b, e.colname.b, &od, &ot, &oc)
+        if cl < 0 {
+            return 1
+        }
+        if cl == 1 {
+            p[0].arena[eidx].ti = 0 - (od + 1)
+            p[0].arena[eidx].col = p[0].corr[od].bases[ot] + oc
+            p[0].arena[eidx].op = db[0].tables[p[0].corr[od].tis[ot]].cols[oc].aff
+            return 0
+        }
+        # sqlite3 reports a qualifier that is not in the FROM list as a
+        # missing column, not a missing table
+        db_set_err(db, "no such column")
+        return 1
     }
     if e.kind == EX_BINARY {
         if resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, e.left) != 0 {
@@ -1053,13 +1152,158 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
 # ============================================================================
 
 # does one expression tree contain an EX_SUBQ whose subquery (transitively)
-# has a multi-table FROM? (Such statements must run in the tree-walking join
-# executor — the VDBE path cannot run join subqueries.)
+# has a multi-table FROM, or an EX_COLUMN already marked as an outer-scope
+# reference (ti < 0)? (Such statements must run in the tree-walking join
+# executor — the VDBE path cannot run join/correlated subqueries.)
+
+# does a select's own expression trees reference a column that its FROM
+# cannot provide (a candidate correlated reference)? Used at plan time,
+# before the subquery has been resolved, to keep correlated subqueries out
+# of the VDBE path (which folds subqueries at compile time). Known FROM
+# tables are matched by name/alias; an entry that is not a findable table
+# (a FROM subquery not yet materialized) leaves its columns unknown, and any
+# ref that cannot be positively matched to a known table forces the
+# tree-walker (conservative: correct, just slower).
+function select_has_outer_ref(p: ptr<Parser>, sub: SelectStmt) -> i32 {
+    let dbp: ptr<Database> = p[0].db as ptr<Database>
+    let mut known_tis: ptr<i32> = i32arr_alloc(sub.from_count + 1)
+    let mut known_fs: ptr<i32> = i32arr_alloc(sub.from_count + 1)
+    let mut nknown: i32 = 0
+    let mut f: i32 = 0
+    while f < sub.from_count {
+        if sub.from_subq[f] < 0 {
+            let t: i32 = find_table(dbp, sub.from_tables[f].b)
+            if t >= 0 {
+                known_tis[nknown] = t
+                known_fs[nknown] = f
+                nknown = nknown + 1
+            }
+        }
+        f = f + 1
+    }
+    let mut found: i32 = 0
+    let mut c: i32 = 0
+    while c < sub.col_count and found == 0 {
+        if sub.cols[c].is_star == 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, sub.cols[c].expr) == 1 {
+            found = 1
+        }
+        c = c + 1
+    }
+    if found == 0 and sub.has_where == 1 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, sub.where_expr) == 1 {
+        found = 1
+    }
+    let mut g: i32 = 0
+    while g < sub.group_count and found == 0 {
+        if expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, sub.group_exprs[g]) == 1 {
+            found = 1
+        }
+        g = g + 1
+    }
+    if found == 0 and sub.has_having == 1 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, sub.having_expr) == 1 {
+        found = 1
+    }
+    let mut o: i32 = 0
+    while o < sub.order_count and found == 0 {
+        if expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, sub.order_exprs[o]) == 1 {
+            found = 1
+        }
+        o = o + 1
+    }
+    mem_free(known_tis as ptr<void>)
+    mem_free(known_fs as ptr<void>)
+    return found
+}
+
+# walk one expression tree: 1 if an EX_COLUMN cannot be positively matched
+# to a known FROM table of `sub` (a candidate outer ref)
+function expr_refs_unknown(p: ptr<Parser>, dbp: ptr<Database>, sub: SelectStmt, known_tis: ptr<i32>, known_fs: ptr<i32>, nknown: i32, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_COLUMN {
+        if e.ti < 0 {
+            return 1
+        }
+        let mut kt: i32 = 0
+        while kt < nknown {
+            let t: i32 = known_tis[kt]
+            if e.tabname.b[0] != 0 {
+                let mut tnm: ptr<u8> = dbp[0].tables[t].name.b
+                if sub.from_alias != null and sub.from_alias[known_fs[kt]].b[0] != 0 {
+                    tnm = sub.from_alias[known_fs[kt]].b
+                }
+                if buf_eq_ci(e.tabname.b, tnm) == 1 {
+                    let mut k: i32 = 0
+                    while k < dbp[0].tables[t].col_count {
+                        if buf_eq_ci(e.colname.b, dbp[0].tables[t].cols[k].name.b) == 1 {
+                            return 0
+                        }
+                        k = k + 1
+                    }
+                    return 1   # qualified to a known table: bad column
+                }
+            } else {
+                let mut k: i32 = 0
+                while k < dbp[0].tables[t].col_count {
+                    if buf_eq_ci(e.colname.b, dbp[0].tables[t].cols[k].name.b) == 1 {
+                        return 0
+                    }
+                    k = k + 1
+                }
+            }
+            kt = kt + 1
+        }
+        return 1
+    }
+    if e.kind == EX_BINARY or e.kind == EX_WHEN {
+        if e.left >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.left) == 1 {
+            return 1
+        }
+        if expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.right) == 1 {
+            return 1
+        }
+        return expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.col)
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        return expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.right)
+    }
+    if e.kind == EX_FUNC or e.kind == EX_CASE {
+        if e.right >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.col) == 1 {
+            return 1
+        }
+        if e.left >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.left) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_SUBQ {
+        # the IN-probe belongs to this scope; the subquery itself is checked
+        # by the caller via sel_tree_has_join recursion
+        if e.left >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.left) == 1 {
+            return 1
+        }
+        return 0
+    }
+    return 0
+}
+
 function expr_tree_has_join(p: ptr<Parser>, eidx: i32) -> i32 {
     let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_COLUMN {
+        # a column already marked as an outer reference must run in the
+        # tree-walker (the VDBE folds subqueries at compile time)
+        if e.ti < 0 {
+            return 1
+        }
+        return 0
+    }
     if e.kind == EX_SUBQ {
         let sub: SelectStmt = p[0].subs[e.col]
         if sub.from_count >= 2 {
+            return 1
+        }
+        if select_has_outer_ref(p, sub) == 1 {
             return 1
         }
         return sel_tree_has_join(p, sub)

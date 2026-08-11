@@ -159,7 +159,27 @@ export struct Expr {
     tabname: NameBuf,   # table qualifier of a t.col reference (empty if none)
     lit: Value,
     left: i32,
-    right: i32
+    right: i32,
+    ti: i32     # 0 = normal column (col = joined-cell index);
+                # < 0 = outer-scope reference: the column lives in the
+                # enclosing query's row at frame depth (-ti - 1), cell e.col
+}
+
+# one enclosing SELECT's scope for correlated-subquery resolution: the FROM
+# tables of the query currently executing, plus the outer row attached per
+# row by the EX_SUBQ evaluator. Frames form a stack on the Parser (corr); the
+# innermost frame is the query being executed, outer frames are its
+# ancestors. A column that fails to resolve in the current query's FROM is
+# looked up in the frames from innermost outward; matches are marked on the
+# EX_COLUMN node with ti = -(depth + 1). (Defined here, not dbtypes.flow,
+# because the Parser struct in parser.flow references it and parser cannot
+# import dbtypes without a module cycle.)
+export struct CorrFrame {
+    ntis: i32,
+    tis: ptr<i32>,          # heap copies (owned by the frame)
+    bases: ptr<i32>,
+    aliases: ptr<NameBuf>,  # borrows sel.from_alias (valid during exec)
+    row: Row                # the outer row to read correlated cells from
 }
 
 export struct ColDef {

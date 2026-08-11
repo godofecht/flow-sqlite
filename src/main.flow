@@ -1550,6 +1550,112 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13log WHERE msg LIKE 'pbi:%'", 2, "dropped trigger gone after reopen")
     total = total + 1
 
+    # ---- M14: correlated subqueries (EXISTS / IN / scalar with outer refs) ----
+    header("")
+    header("M14: correlated subqueries — EXISTS, IN, scalar subqueries with outer refs:")
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14t(a INTEGER PRIMARY KEY, b TEXT)", "m14 create t")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14t VALUES (1,'one'),(2,'two'),(3,'three'),(4,'four')", "m14 insert t")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14u(x INTEGER, y TEXT)", "m14 create u")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14u VALUES (1,'uno'),(3,'tres'),(3,'trois')", "m14 insert u")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14n(x INTEGER)", "m14 create n")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14n VALUES (2),(4),(NULL)", "m14 insert n")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14t WHERE EXISTS (SELECT 1 FROM m14u WHERE m14u.x = m14t.a)", 2, "exists with outer ref")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14t WHERE NOT EXISTS (SELECT 1 FROM m14u WHERE m14u.x = m14t.a)", 2, "not exists with outer ref")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14t WHERE a IN (SELECT x FROM m14u WHERE x >= m14t.a)", 2, "correlated IN")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14t WHERE a NOT IN (SELECT x FROM m14n)", 0, "NOT IN with NULL trap")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT (SELECT y FROM m14u WHERE m14u.x = m14t.a) FROM m14t WHERE a=1", "uno", "scalar subquery in select list")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14t WHERE (SELECT COUNT(*) FROM m14u WHERE m14u.x = m14t.a) > 1", 1, "correlated aggregate")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14t WHERE a IN (SELECT x FROM m14u WHERE x > m14t.a - 1)", 2, "outer ref in arithmetic")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14n1(p INTEGER)", "m14 create n1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14n1 VALUES (1),(2),(3)", "m14 insert n1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14n2(q INTEGER)", "m14 create n2")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14n2 VALUES (1),(2)", "m14 insert n2")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14n3(r INTEGER)", "m14 create n3")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14n3 VALUES (2),(3)", "m14 insert n3")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14n1 WHERE EXISTS (SELECT 1 FROM m14n2 WHERE EXISTS (SELECT 1 FROM m14n3 WHERE m14n3.r = m14n2.q AND m14n2.q >= m14n1.p))", 2, "two-level nested correlation")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14s1(k INTEGER)", "m14 create s1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14s1 VALUES (1),(2)", "m14 insert s1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14s2(k INTEGER)", "m14 create s2")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14s2 VALUES (2),(3)", "m14 insert s2")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14s1 WHERE EXISTS (SELECT 1 FROM m14s2 WHERE k = m14s1.k)", 1, "unqualified name resolves to inner scope")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT a, EXISTS (SELECT 1 FROM m14u WHERE m14u.x = m14t.a) AS ex FROM m14t) WHERE ex = 1", 2, "EXISTS in select list")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14g(k INTEGER, v INTEGER)", "m14 create g")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14g VALUES (1,10),(1,20),(2,30),(2,40),(3,50)", "m14 insert g")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT k FROM m14g GROUP BY k HAVING EXISTS (SELECT 1 FROM m14u WHERE m14u.x = m14g.k))", 2, "correlated subquery in HAVING")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14up(k INTEGER PRIMARY KEY, v TEXT)", "m14 create up")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14up VALUES (1,'x'),(2,'y'),(3,'z')", "m14 insert up")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "UPDATE m14up SET v = v || '!' WHERE EXISTS (SELECT 1 FROM m14u WHERE m14u.x = m14up.k)", "m14 update with correlated where")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT v FROM m14up WHERE k=3", "z!", "UPDATE correlates per candidate row")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DELETE FROM m14up WHERE NOT EXISTS (SELECT 1 FROM m14u WHERE m14u.x = m14up.k)", "m14 delete with correlated where")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14up", 2, "DELETE correlates per candidate row")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14j1(k INTEGER, v TEXT)", "m14 create j1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14j1 VALUES (1,'A'),(2,'B')", "m14 insert j1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14j2(k INTEGER, w TEXT)", "m14 create j2")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14j2 VALUES (2,'two'),(3,'three')", "m14 insert j2")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14j1 JOIN m14j2 ON m14j2.k >= m14j1.k WHERE EXISTS (SELECT 1 FROM m14u WHERE m14u.x = m14j2.k)", 2, "correlation through a join")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE VIEW m14v AS SELECT a, (SELECT y FROM m14u WHERE m14u.x = m14t.a) AS yy FROM m14t", "m14 create view")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14v WHERE yy IS NOT NULL", 2, "correlated subquery through a view")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14m(x INTEGER, y INTEGER)", "m14 create m")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m14m VALUES (1,10),(1,11),(2,20)", "m14 insert m")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT y FROM m14m WHERE m14m.x = 1)", 10, "multirow scalar takes first row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m14t WHERE (SELECT y FROM m14m WHERE m14m.x = m14t.a) IS NOT NULL", 2, "scalar subquery in where")
+    total = total + 1
+    # regression: a DROP then catalog query must not revive a phantom table
+    # (db_drop_temps used to clobber table_count back up to temp_start)
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m14x(q INTEGER)", "m14 create x")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'm14x%'", 1, "catalog sees table before drop")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE m14x", "m14 drop x")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'm14x%'", 0, "no phantom table after drop")
+    total = total + 1
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0
