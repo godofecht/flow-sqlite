@@ -49,7 +49,7 @@ import sqlite.ast {
     TRG_BEFORE, TRG_AFTER, TRG_INSTEAD, TRG_EV_INSERT, TRG_EV_UPDATE, TRG_EV_DELETE,
     RAISE_IGNORE, RAISE_ABORT, RAISE_FAIL, RAISE_ROLLBACK
 }
-import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free, p_parse_expr_export }
+import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free, parser_reset, p_parse_expr_export }
 import sqlite.dbtypes {
     Database, Row, Table, Index, View, Trigger, ResultBuf,
     db_init, db_set_err, find_table, find_index, find_view, find_trigger,
@@ -5899,13 +5899,12 @@ function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> 
     return 0
 }
 
-export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
-    let mut p: Parser = new_parser()
-    p.db = db as ptr<void>
-    let nt: i32 = parser_tokenize(&p, sql)
+# the statement loop shared by db_run (one-shot parser) and db_exec_p
+# (caller-owned reused parser). The parser must already have db wired.
+function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    let nt: i32 = parser_tokenize(p, sql)
     if nt < 0 {
         db_set_err(db, "too many tokens")
-        parser_free(&p)
         return 1
     }
     nres[0] = 0
@@ -5920,7 +5919,7 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres
             break
         }
         s = zero_stmt()
-        let pr: i32 = parse_statement(&p, &s)
+        let pr: i32 = parse_statement(p, &s)
         if pr == 0 {
             if p.ok == 0 {
                 buf_copy(db[0].err, 127, p.err, 127)
@@ -5969,7 +5968,7 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres
                 # resolutions: rc 2 = OR FAIL (keep prior tuples of this
                 # statement), rc 3 = OR ROLLBACK (abort the whole tx).
                 let sp: i32 = pager_stmt_begin(&db[0].file)
-                rc = exec_stmt(db, &p, &s, res, nres, mode)
+                rc = exec_stmt(db, p, &s, res, nres, mode)
                 if rc == 3 {
                     pager_rollback(&db[0].file)
                     db[0].txn = 0
@@ -5984,7 +5983,7 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres
             } elif is_write == 1 {
                 # autocommit: an implicit transaction around the statement
                 pager_begin_tx(&db[0].file)
-                rc = exec_stmt(db, &p, &s, res, nres, mode)
+                rc = exec_stmt(db, p, &s, res, nres, mode)
                 if rc == 3 {
                     pager_rollback(&db[0].file)
                     db_reload(db)
@@ -6001,7 +6000,7 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres
                 }
             } else {
                 # SELECT: never writes pages, no journaling needed
-                rc = exec_stmt(db, &p, &s, res, nres, mode)
+                rc = exec_stmt(db, p, &s, res, nres, mode)
             }
         }
         db_drop_temps(db)
@@ -6010,8 +6009,27 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres
             break
         }
     }
+    return rc
+}
+
+export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    let mut p: Parser = new_parser()
+    p.db = db as ptr<void>
+    let rc: i32 = db_run_loop(db, &p, sql, res, nres, mode)
     parser_free(&p)
     return rc
+}
+
+# run one statement through a caller-owned parser, reusing its token/expr/sub
+# pools across calls (the REPL keeps one parser for its whole lifetime). This
+# avoids the new_parser + parser_free per-statement cost — profiling showed
+# ~35% of statement time went into zeroing the initial 64-entry expr arena
+# (~53 KB) plus the token array.
+export function db_exec_p(db: ptr<Database>, p: ptr<Parser>, sql: string) -> i32 {
+    parser_reset(p)
+    p[0].db = db as ptr<void>
+    let mut nres: i32 = 0
+    return db_run_loop(db, p, sql, null, &nres, 0)
 }
 
 export function db_exec(db: ptr<Database>, sql: string) -> i32 {

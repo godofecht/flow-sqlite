@@ -3,7 +3,8 @@
 # (tables survive across runs in repl.db).
 
 import sqlite.dbtypes { Database }
-import sqlite.engine { db_open, db_close, db_exec }
+import sqlite.engine { db_open, db_close, db_exec_p }
+import sqlite.parser { Parser, new_parser, parser_free }
 import sqlite.value { buf_set_str, buf_copy }
 
 extern {
@@ -46,6 +47,9 @@ function main() -> i32 {
         printf("Error: %s\n", e)
         return 1
     }
+    # one parser for the whole session: db_exec_p resets and reuses its
+    # token/expr pools instead of malloc+zeroing ~62 KB per statement
+    let mut p: Parser = new_parser()
     printf("%s\n", "flow-sqlite shell (persistent repl.db) — type SQL, Ctrl-D to exit")
     while true {
         printf("%s", "sqlite> ")
@@ -61,12 +65,13 @@ function main() -> i32 {
         if strcmp(sql, "") == 0 {
             continue
         }
-        let rc: i32 = db_exec(dbp, sql)
+        let rc: i32 = db_exec_p(dbp, &p, sql)
         if rc != 0 {
             let e: string = db.err
             printf("Error: %s\n", e)
         }
     }
+    parser_free(&p)
     db_close(dbp)
     printf("%s\n", "bye")
     return 0

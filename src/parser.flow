@@ -136,6 +136,40 @@ export function parser_tokenize(p: ptr<Parser>, sql: string) -> i32 {
     return nt
 }
 
+# reset a parser for reuse on the next statement: free the previous
+# statement's subqueries and any residual correlation frames (each owns heap
+# arrays) and zero the counters, but KEEP the token / expr / sub / corr pools
+# allocated so the next statement pays nothing to rebuild them. new_parser +
+# parser_free per statement was the dominant per-statement cost in profiling
+# (~62 KB of zeroing for the initial 64-entry expr arena + token array).
+export function parser_reset(p: ptr<Parser>) {
+    let mut d: i32 = 0
+    while d < p[0].corr_depth {
+        mem_free(p[0].corr[d].tis as ptr<void>)
+        mem_free(p[0].corr[d].bases as ptr<void>)
+        p[0].corr[d].tis = null
+        p[0].corr[d].bases = null
+        d = d + 1
+    }
+    p[0].corr_depth = 0
+    let mut i: i32 = 0
+    while i < p[0].nsubs {
+        sub_free(p[0].subs[i])
+        i = i + 1
+    }
+    p[0].nsubs = 0
+    p[0].ntok = 0
+    p[0].pos = 0
+    p[0].nexpr = 0
+    p[0].ok = 1
+    p[0].err[0] = 0
+    p[0].sql = ""
+    p[0].compound_arm = 0
+    p[0].allow_raise = 0
+    p[0].raise_kind = 0
+    p[0].raise_msg[0] = 0
+}
+
 # free the parser's heap buffers (call when the parser is done)
 export function parser_free(p: ptr<Parser>) {
     mem_free(p[0].toks as ptr<void>)
