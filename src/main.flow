@@ -1400,6 +1400,122 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m12c", 6, "or-rollback aborts tx")
     total = total + 1
 
+    # ---- M13: triggers (BEFORE/AFTER/INSTEAD OF, NEW/OLD, WHEN, UPDATE OF, RAISE) ----
+    header("")
+    header("M13: triggers — BEFORE/AFTER with NEW/OLD, WHEN, RAISE, INSTEAD OF:")
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m13t(a INTEGER PRIMARY KEY, b TEXT)", "m13 create t")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m13log(id INTEGER PRIMARY KEY, msg TEXT)", "m13 create log")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_bi BEFORE INSERT ON m13t BEGIN INSERT INTO m13log(msg) VALUES ('bi:' || NEW.a || ':' || NEW.b); END", "m13 create trg_bi")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_ai AFTER INSERT ON m13t BEGIN INSERT INTO m13log(msg) VALUES ('ai:' || NEW.b); END", "m13 create trg_ai")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_bu BEFORE UPDATE ON m13t BEGIN INSERT INTO m13log(msg) VALUES ('bu:' || OLD.b || '->' || NEW.b); END", "m13 create trg_bu")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_ad AFTER DELETE ON m13t BEGIN INSERT INTO m13log(msg) VALUES ('ad:' || OLD.b); END", "m13 create trg_ad")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13t VALUES (1,'one')", "m13 insert 1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13t VALUES (2,'two')", "m13 insert 2")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13log", 4, "before+after fire on insert")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT msg FROM m13log WHERE id=1", "bi:1:one", "NEW binds in body")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "UPDATE m13t SET b='TWO' WHERE a=2", "m13 update")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13log", 5, "before update fires")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT msg FROM m13log WHERE id=5", "bu:two->TWO", "OLD->NEW in update body")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DELETE FROM m13t WHERE a=1", "m13 delete")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13log", 6, "after delete fires")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13t", 1, "m13 rows after delete")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_when BEFORE INSERT ON m13t WHEN NEW.a = 9 BEGIN INSERT INTO m13log(msg) VALUES ('nine'); END", "m13 create trg_when")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13t VALUES (9,'nine')", "m13 insert when-true")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13t VALUES (3,'three')", "m13 insert when-false")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13log WHERE msg='nine'", 1, "WHEN gates firing")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_ign BEFORE INSERT ON m13t WHEN NEW.a = 99 BEGIN SELECT RAISE(IGNORE); END", "m13 create trg_ign")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13t VALUES (99,'x')", "m13 raise-ignore insert")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13t WHERE a=99", 0, "RAISE(IGNORE) skips row")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_abt BEFORE INSERT ON m13t WHEN NEW.a = 999 BEGIN SELECT RAISE(ABORT, 'no 999'); END", "m13 create trg_abt")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m13t VALUES (999,'y')", "RAISE(ABORT) errors")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13t WHERE a=999", 0, "RAISE(ABORT) rolls back stmt")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TRIGGER m13_ign", "m13 drop trigger")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13t VALUES (99,'z')", "m13 insert after drop")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13t WHERE a=99", 1, "dropped trigger no longer fires")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'", 6, "triggers in sqlite_master")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE VIEW m13v AS SELECT a, b FROM m13t", "m13 create view")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_vi INSTEAD OF INSERT ON m13v BEGIN INSERT INTO m13log(msg) VALUES ('vi:' || NEW.a); INSERT INTO m13t(a, b) VALUES (NEW.a, 'via-view'); END", "m13 create INSTEAD OF")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13v VALUES (7,'seven')", "m13 view insert")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m13t WHERE a=7", "via-view", "INSTEAD OF redirects write")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13log WHERE msg LIKE 'vi:%'", 1, "INSTEAD OF body runs")
+    total = total + 1
+    # same-timing triggers fire in reverse creation order (like sqlite)
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m13ord(n INTEGER PRIMARY KEY)", "m13 ord table")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m13ordlog(m TEXT)", "m13 ordlog table")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_o1 BEFORE INSERT ON m13ord BEGIN INSERT INTO m13ordlog VALUES ('b1'); END", "m13 ord trg1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_o2 BEFORE INSERT ON m13ord BEGIN INSERT INTO m13ordlog VALUES ('b2'); END", "m13 ord trg2")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_o3 AFTER INSERT ON m13ord BEGIN INSERT INTO m13ordlog VALUES ('a1'); END", "m13 ord trg3")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_o4 AFTER INSERT ON m13ord BEGIN INSERT INTO m13ordlog VALUES ('a2'); END", "m13 ord trg4")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13ord VALUES (1)", "m13 ord insert")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT m FROM m13ordlog LIMIT 1", "b2", "same-timing triggers fire in reverse creation order")
+    total = total + 1
+    # recursion: a trigger that re-inserts fires for the nested insert once
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m13rct(a INTEGER PRIMARY KEY, gen INTEGER)", "m13 rct table")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_rct AFTER INSERT ON m13rct WHEN NEW.gen < 2 BEGIN INSERT INTO m13rct(a, gen) VALUES (NEW.a + 100, NEW.gen + 1); END", "m13 rct trigger")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13rct VALUES (1, 0)", "m13 rct seed")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13rct", 2, "recursive trigger fires once more")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT gen FROM m13rct WHERE a=101", 1, "recursion stops")
+    total = total + 1
+    # dropping the table drops its triggers
+    pass = pass + run_check_ok(dbp, "DROP TABLE m13t", "m13 drop t")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='m13t'", 0, "drop table drops triggers")
+    total = total + 1
+    # a trigger must survive a reopen (reloaded from the catalog)
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m13p(a INTEGER PRIMARY KEY, b TEXT)", "m13 persist table")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TRIGGER m13_pbi BEFORE INSERT ON m13p BEGIN INSERT INTO m13log(msg) VALUES ('pbi:' || NEW.a); END", "m13 persist trigger")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13p VALUES (1,'x')", "m13 persist insert")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13log WHERE msg LIKE 'pbi:%'", 1, "trigger fires before reopen")
+    total = total + 1
+
     # ---- M11 persistence: the ALTERed schema must survive a reopen ----
     header("")
     header("Closing flow_test.db ...")
@@ -1421,6 +1537,17 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "SELECT f FROM m11u WHERE a = 3", 1, "added column persists")
     total = total + 1
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m11u WHERE c = 1.5", 1, "index lookup on renamed table works")
+    total = total + 1
+    # M13: triggers must survive the reopen (reloaded from the catalog)
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13p VALUES (2,'y')", "m13 post-reopen insert")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13log WHERE msg LIKE 'pbi:%'", 2, "trigger fires after reopen")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TRIGGER m13_pbi", "m13 post-reopen drop trigger")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m13p VALUES (3,'z')", "m13 insert after post-reopen drop")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m13log WHERE msg LIKE 'pbi:%'", 2, "dropped trigger gone after reopen")
     total = total + 1
 
     # ---- negative test: dropping then querying must fail ----

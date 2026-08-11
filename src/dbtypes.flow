@@ -19,7 +19,7 @@ import sqlite.ast {
 }
 import sqlite.parser { Parser }
 import sqlite.dynarr {
-    SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, SZ_VIEW, i32arr_alloc, mem_free
+    SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, SZ_VIEW, SZ_TRIGGER, i32arr_alloc, mem_free
 }
 
 extern {
@@ -75,6 +75,45 @@ export struct View {
     sql_len: i32,
     sql: ptr<u8>,      # heap-copied body text (NUL-terminated)
     schema_rowid: i64  # rowid of this view's row in the page-1 catalog
+}
+
+# A trigger: a named, stored program that fires on INSERT/UPDATE/DELETE of a
+# table (BEFORE/AFTER) or view (INSTEAD OF). The full CREATE TRIGGER text is
+# kept (like sqlite_master.sql) and re-parsed at fire time; `running` guards
+# same-trigger re-entry (SQLite's recursive_triggers=OFF semantics: a
+# trigger's own writes to the same table do not re-fire that trigger, but
+# other triggers on the table still fire).
+export struct Trigger {
+    name: NameBuf,
+    tbl_name: NameBuf,
+    sql: ptr<u8>,        # heap-copied full CREATE TRIGGER text
+    sql_len: i32,
+    schema_rowid: i64,   # rowid of this trigger's row in the page-1 catalog
+    running: i32         # 1 while this trigger's body is executing
+}
+
+export struct Database {
+    table_count: i32,
+    tables: ptr<Table>,
+    table_cap: i32,
+    index_count: i32,
+    indexes: ptr<Index>,
+    index_cap: i32,
+    trigger_count: i32,
+    triggers: ptr<Trigger>,
+    trigger_cap: i32,
+    seq: i64,           # next catalog rowid
+    file: DbFile,       # the pager (on-disk pages)
+    txn: i32,           # 1 while an explicit BEGIN..COMMIT transaction is open
+    join_mode: i32,     # SELECT join strategy: 0 auto, 1 nested-loop, 2 hash
+    temp_start: i32,    # first index in tables[] that is a statement-scoped
+                        # temp table (CTE / FROM-subquery materializations);
+                        # find_table prefers these so aliases shadow real tables
+    view_count: i32,
+    views: ptr<View>,
+    view_cap: i32,
+    view_depth: i32,    # active view-expansion depth (guards circular refs)
+    err: array<u8, 128>
 }
 
 export struct Database {
@@ -370,6 +409,28 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>) -> i32 {
         r = r + 1
         ix = ix + 1
     }
+    let mut tg: array<u8, 8> = []
+    buf_set_str(tg, 7, "trigger")
+    let mut tr: i32 = 0
+    while tr < db[0].trigger_count {
+        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+        let mut row4: Row = row_alloc(5)
+        let tgn: i32 = buf_len(db[0].triggers[tr].name.b)
+        let tgt: i32 = buf_len(db[0].triggers[tr].tbl_name.b)
+        row4.cells[0] = v_text(tg, 0, 7)
+        row4.cells[1] = v_text(db[0].triggers[tr].name.b, 0, tgn)
+        row4.cells[2] = v_text(db[0].triggers[tr].tbl_name.b, 0, tgt)
+        row4.cells[3] = v_int(0)
+        if db[0].triggers[tr].sql != null {
+            row4.cells[4] = v_text(db[0].triggers[tr].sql, 0, db[0].triggers[tr].sql_len)
+        } else {
+            row4.cells[4] = v_text(emp, 0, 0)
+        }
+        row4.rowid = (r + 1) as i64
+        db[0].tables[t].rows[r] = row4
+        r = r + 1
+        tr = tr + 1
+    }
     db[0].tables[t].row_count = r
     db[0].tables[t].next_rowid = r as i64 + 1
     return t
@@ -542,6 +603,37 @@ export function idxarr_grow(db: ptr<Database>, need: i32) {
         i = i + 1
     }
     db[0].index_cap = nc
+}
+
+export function find_trigger(db: ptr<Database>, name: ptr<u8>) -> i32 {
+    let mut i: i32 = 0
+    while i < db[0].trigger_count {
+        if buf_eq_ci(db[0].triggers[i].name.b, name) == 1 {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+export function trigarr_grow(db: ptr<Database>, need: i32) {
+    if need <= db[0].trigger_cap {
+        return
+    }
+    let mut nc: i32 = db[0].trigger_cap * 2
+    if nc < 8 {
+        nc = 8
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    db[0].triggers = realloc(db[0].triggers as ptr<void>, (nc as i64) * SZ_TRIGGER) as ptr<Trigger>
+    let mut i: i32 = db[0].trigger_cap
+    while i < nc {
+        db[0].triggers[i] = Trigger { name: NameBuf { b: [] }, tbl_name: NameBuf { b: [] }, sql: null, sql_len: 0, schema_rowid: 0, running: 0 }
+        i = i + 1
+    }
+    db[0].trigger_cap = nc
 }
 
 export function viewarr_grow(db: ptr<Database>, need: i32) {
@@ -895,7 +987,11 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
             t = mt
             col = mcol
         }
+        # EX_COLUMN nodes carry their column's affinity in .op (set at
+        # resolve time, read by the comparison codegen/eval to apply SQLite's
+        # comparison affinity to the other operand)
         p[0].arena[eidx].col = bases[t] + col
+        p[0].arena[eidx].op = db[0].tables[tis[t]].cols[col].aff
         return 0
     }
     if e.kind == EX_BINARY {

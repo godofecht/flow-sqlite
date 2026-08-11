@@ -27,7 +27,13 @@ queries), and the differential corpus gained a **sqllogictest port**
 `select/aggregates/groupby/select1` records, converted by
 `tests/sqllogictest_import.py` which filters to the supported SQL subset).
 Unary `+` and chained unary operators now parse, and expression headers can
-be 127 chars (up from 31). Milestone 6 (this tag): **expression
+be 127 chars (up from 31). Milestone 13 (this tag): **triggers** —
+`CREATE TRIGGER` / `DROP TRIGGER` with BEFORE / AFTER / INSTEAD OF timing,
+the `NEW` / `OLD` pseudo-rows (folded into the body's expressions at fire
+time), `WHEN` conditions, `UPDATE OF col` lists, `RAISE(IGNORE / ABORT /
+FAIL / ROLLBACK, 'msg')`, SQLite's reverse-creation firing order, the
+same-trigger recursion limit, OR-clause interactions, trigger rows in
+`sqlite_master`, and full persistence across reopens. Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
 SQLite's integer/real semantics), **scalar functions** (`length`, `upper`,
@@ -180,9 +186,10 @@ original CREATE text; this engine does not).
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **340/340 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **427/427 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
-| **Differential tests (`tests/`)** | ✅ 38 SQL scripts — 34 hand-written (incl. transactions, indexes, joins, expression-completeness, **subqueries, CTEs, ALTER TABLE**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Triggers (`src/engine.flow`)** | ✅ `CREATE/DROP TRIGGER`, BEFORE/AFTER/INSTEAD OF, `NEW`/`OLD`, `WHEN`, `UPDATE OF`, `RAISE(...)`, firing order, recursion limit, persistence |
+| **Differential tests (`tests/`)** | ✅ 40 SQL scripts — 36 hand-written (incl. transactions, indexes, joins, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -390,6 +397,40 @@ processed, so `ON CONFLICT (a, b)` against a single-column PK errors with
 "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
 before any write, exactly like SQLite. `OR IGNORE` combined with `DO
 UPDATE` follows SQLite: the upsert's DO UPDATE wins over the OR clause.
+
+### Triggers (milestone 13)
+
+`CREATE TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER|INSTEAD OF] INSERT |
+UPDATE [OF col, ...] | DELETE ON table BEGIN ... END` is parsed, validated
+at CREATE time (table/view existence, NEW/OLD column names, body statement
+resolution — same errors as SQLite), persisted as a catalog row (`["trigger",
+name, tbl_name, sql, body]` in the page-1 b-tree), and reloaded on reopen,
+so triggers survive restarts and transactions.
+
+At fire time the body is re-parsed fresh and every `NEW.x` / `OLD.x`
+reference is folded to a literal from the affected row, then the statements
+run through the normal executor (subqueries, CTEs and `||` all work inside
+bodies). BEFORE triggers run after constraint checks and can veto the write
+with `RAISE(IGNORE)` (skip this tuple — later triggers in the cascade and
+AFTER triggers are skipped too) or abort it (`RAISE(ABORT)` rolls back the
+statement, `RAISE(ROLLBACK)` the whole transaction, `RAISE(FAIL)` keeps
+prior tuples of the statement). The optional `RAISE(mode, 'msg')` message
+propagates through both the tree-walking evaluator and the VDBE (the
+message argument is pushed as a normal stack operand).
+
+Semantics match SQLite exactly on the tricky corners: same-timing triggers
+fire in **reverse creation order** (most recent first), a trigger that
+re-inserts into its own table fires once for the nested insert and is then
+blocked by the per-trigger `running` guard (SQLite's recursion limit),
+`UPDATE OF` fires only when a listed column appears in SET, OR IGNORE fires
+BEFORE triggers but not AFTER, OR REPLACE's internal deletes do not fire
+DELETE triggers, INSERT through a view requires an INSTEAD OF trigger (the
+view materializes to a temp table and the trigger redirects the write), and
+`DROP TABLE` cascades to its triggers while `ALTER TABLE ... RENAME TO`
+retargets them. One structural fix this milestone required: the `Value`
+text buffer grew from 64 to 512 bytes (with matching `SZ_*` stride
+constants), because catalog SQL text — trigger and view bodies — was being
+truncated at 63 chars on write, silently breaking reloaded triggers.
 
 ### ALTER TABLE (milestone 11)
 
@@ -627,12 +668,14 @@ tree-walker before timing.
 - **Subqueries, continued.** Correlated subqueries (outer-row references —
   the parser currently rejects them), `IN` with multi-column subqueries,
   subqueries in UPDATE/DELETE targets, `EXISTS` with correlated columns.
-- **Schema evolution.** `ALTER TABLE` (rename / add column), triggers;
-  `INSERT`/`UPDATE`/`DELETE` through views (SQLite routes those via
-  INSTEAD OF triggers, which we don't have yet).
+- **Correlated subqueries.** Outer-row references in subqueries (the parser
+  currently rejects them), `IN` with multi-column subqueries, subqueries in
+  UPDATE/DELETE targets, `EXISTS` with correlated columns.
 - **Constraints.** `FOREIGN KEY` (parse-only today, matching sqlite's
   default `foreign_keys=OFF` behavior) with real enforcement,
-  `CURRENT_TIMESTAMP` defaults (needs a wall clock), `RETURNING` clauses.
+  `CURRENT_TIMESTAMP` defaults (needs a wall clock), `RETURNING` clauses,
+  savepoints, the PRAGMA surface (journal_mode, foreign_keys,
+  integrity_check), ATTACH / VACUUM / ANALYZE.
 - **Compound depth.** `INTERSECT ALL` / `EXCEPT ALL` (implemented, but the
   system sqlite3 here rejects the syntax so the corpus skips them);
   per-arm aggregates.

@@ -30,7 +30,7 @@ export struct Value {
     i: i64,
     r: f64,
     tlen: i32,
-    txt: array<u8, 64>
+    txt: array<u8, 512>
 }
 
 # ============================================================================
@@ -52,7 +52,7 @@ export function v_real(x: f64) -> Value {
 # text value from a byte span src[start .. start+len)
 export function v_text(src: ptr<u8>, start: i32, len: i32) -> Value {
     let mut v: Value = Value { t: TYPE_TEXT, i: 0, r: 0.0, tlen: 0, txt: [] }
-    let mut cap: i32 = 63
+    let mut cap: i32 = 511
     if len < cap {
         cap = len
     }
@@ -306,6 +306,29 @@ export function col_affinity(type_name: ptr<u8>, len: i32) -> i32 {
     return AFF_NUMERIC
 }
 
+# SQLite comparison affinity (datatype3 §5): numeric-class affinity
+# (INTEGER/REAL/NUMERIC) dominates TEXT, which dominates none. Returns the
+# dominant of two column affinities; ties keep the left operand.
+# (The AFF_* values themselves do not encode this order, hence the helper.)
+export function aff_dominate(a: i32, b: i32) -> i32 {
+    let pa: i32 = 0
+    let pb: i32 = 0
+    if a == AFF_INTEGER or a == AFF_REAL or a == AFF_NUMERIC {
+        pa = 2
+    } elif a == AFF_TEXT {
+        pa = 1
+    }
+    if b == AFF_INTEGER or b == AFF_REAL or b == AFF_NUMERIC {
+        pb = 2
+    } elif b == AFF_TEXT {
+        pb = 1
+    }
+    if pb > pa {
+        return b
+    }
+    return a
+}
+
 # Apply column affinity to a value being stored (SQLite datatype3 rules)
 # convert a double to int64 when the conversion is lossless and in range
 # (SQLite: REAL 42.0 -> INTEGER 42, but 42.9 stays REAL)
@@ -346,11 +369,23 @@ export function apply_affinity(v: Value, aff: i32) -> Value {
         if aff == AFF_INTEGER or aff == AFF_NUMERIC {
             return real_to_int_lossless(v.r)
         }
+        if aff == AFF_TEXT {
+            # TEXT affinity converts numeric values to text before storing
+            # (SQLite: "converted into text form before being stored")
+            let mut tbuf: array<u8, 64> = []
+            fmt_f64(tbuf, 63, v.r)
+            return v_text(tbuf, 0, buf_len(tbuf))
+        }
         return v
     }
     if v.t == TYPE_INTEGER {
         if aff == AFF_REAL {
             return v_real(v.i as f64)
+        }
+        if aff == AFF_TEXT {
+            let mut tbuf: array<u8, 64> = []
+            fmt_i64(tbuf, 63, v.i)
+            return v_text(tbuf, 0, buf_len(tbuf))
         }
         return v
     }

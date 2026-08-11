@@ -22,6 +22,8 @@ export const ST_DROP_INDEX: i32 = 11
 export const ST_CREATE_VIEW: i32 = 12
 export const ST_DROP_VIEW: i32 = 13
 export const ST_ALTER: i32 = 14
+export const ST_CREATE_TRIGGER: i32 = 15
+export const ST_DROP_TRIGGER: i32 = 16
 
 # ---- ALTER TABLE operations ----
 export const ALTER_RENAME_TABLE: i32 = 1
@@ -121,6 +123,19 @@ export const FN_RTRIM: i32 = 114
 export const FN_HEX: i32 = 115
 export const FN_MIN2: i32 = 116
 export const FN_MAX2: i32 = 117
+export const FN_RAISE: i32 = 118
+
+# ---- trigger timing / event / RAISE codes ----
+export const TRG_BEFORE: i32 = 1
+export const TRG_AFTER: i32 = 2
+export const TRG_INSTEAD: i32 = 3
+export const TRG_EV_INSERT: i32 = 1
+export const TRG_EV_UPDATE: i32 = 2
+export const TRG_EV_DELETE: i32 = 3
+export const RAISE_IGNORE: i32 = 1
+export const RAISE_ABORT: i32 = 2
+export const RAISE_FAIL: i32 = 3
+export const RAISE_ROLLBACK: i32 = 4
 
 # EX_CASE encodes the branch chain in the fixed 9-field Expr:
 #   left  = base expr index, or -1 for a searched CASE
@@ -201,6 +216,10 @@ export struct InsertStmt {
     col_cap: i32,
     val_count: i32,        # total values across all tuples
     vals: ptr<Value>,
+    val_exprs: ptr<i32>,   # per value slot: arena index of the value's
+                           # expression, or -1 if it's a plain literal (then
+                           # vals[i] holds the literal)
+    val_expr_cap: i32,
     val_cap: i32,
     tuple_count: i32,      # number of VALUE tuples (0 for DEFAULT VALUES)
     tuple_offs: ptr<i32>,  # start offset of each tuple (tuple i spans
@@ -265,7 +284,8 @@ export struct SelectStmt {
 }
 
 export struct DropStmt {
-    table: NameBuf
+    table: NameBuf,
+    if_not_exists: i32
 }
 
 export struct CreateIndexStmt {
@@ -315,7 +335,25 @@ export struct Stmt {
     create_index: CreateIndexStmt,
     drop_index: DropIndexStmt,
     create_view: CreateViewStmt,
-    alter: AlterStmt
+    alter: AlterStmt,
+    trigger: TriggerStmt
+}
+
+export struct TriggerStmt {
+    name: NameBuf,
+    table: NameBuf,
+    timing: i32,          # TRG_BEFORE / TRG_AFTER / TRG_INSTEAD
+    event: i32,           # TRG_EV_INSERT / UPDATE / DELETE
+    of_count: i32,        # UPDATE OF col, ... (0 = any column)
+    of_cols: ptr<NameBuf>,
+    of_cap: i32,
+    has_when: i32,        # 1 if a WHEN expr is present
+    when_expr: i32,       # WHEN expression arena index (parsed at fire time)
+    if_not_exists: i32,   # 1 for CREATE TRIGGER IF NOT EXISTS
+    sql: ptr<u8>,         # the full CREATE TRIGGER text (heap, NUL-terminated)
+    sql_len: i32,
+    body: ptr<u8>,        # the body text between BEGIN and END (heap)
+    body_len: i32
 }
 
 # ALTER TABLE ... — RENAME TO / ADD COLUMN / RENAME COLUMN / DROP COLUMN

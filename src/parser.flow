@@ -35,7 +35,9 @@ import sqlite.ast {
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
-    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2
+    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    TRG_BEFORE, TRG_AFTER, TRG_INSTEAD, TRG_EV_INSERT, TRG_EV_UPDATE, TRG_EV_DELETE,
+    RAISE_IGNORE, RAISE_ABORT, RAISE_FAIL, RAISE_ROLLBACK
 }
 
 export struct Parser {
@@ -54,10 +56,13 @@ export struct Parser {
     nsubs: i32,
     db: ptr<void>,  # current Database (set by db_run / exec entries; lets the
                     # executors run subqueries from expression evaluation)
-    compound_arm: i32   # 1 while parsing the right side of a set operator:
+    compound_arm: i32,  # 1 while parsing the right side of a set operator:
                         # parse_select stops at the next UNION/INTERSECT/EXCEPT
                         # (the outer loop consumes it), keeping chains
                         # left-associative
+    allow_raise: i32,   # 1 while parsing a trigger body (RAISE() allowed)
+    raise_kind: i32,    # RAISE_* set when a trigger-body RAISE() evaluates
+    raise_msg: array<u8, 128>  # optional RAISE(..., 'message') text
 }
 
 extern {
@@ -71,7 +76,7 @@ extern {
 # ============================================================================
 
 export function new_parser() -> Parser {
-    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, db: null, compound_arm: 0 }
+    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, db: null, compound_arm: 0, allow_raise: 0, raise_kind: 0, raise_msg: [] }
     tokarr_grow(&p.toks, &p.tok_cap, 64)
     exparr_grow(&p.arena, &p.arena_cap, 64)
     return p
@@ -1076,6 +1081,9 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     if str_eq(fname, "NONE") == 1 and p_kw(p, "HEX") {
         fname = "HEX"
     }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "RAISE") {
+        fname = "RAISE"
+    }
     if str_eq(fname, "NONE") == 1 {
         p_set_err(p, "unsupported function")
         return 0
@@ -1150,6 +1158,9 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     if str_eq(fname, "HEX") {
         fnc = FN_HEX
     }
+    if str_eq(fname, "RAISE") {
+        fnc = FN_RAISE
+    }
     if fnc == 0 {
         p_set_err(p, "unsupported function")
         return 0
@@ -1158,6 +1169,46 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     p[0].arena[node].right = 0 - 1
     p[0].arena[node].col = 0 - 1
     p[0].arena[node].left = 0 - 1
+    # RAISE(mode [, 'message']) — only legal inside trigger bodies; the mode
+    # keyword is stored in Expr.op, the optional message in e.left
+    if fnc == FN_RAISE {
+        if p[0].allow_raise == 0 {
+            p_set_err(p, "RAISE() may only be used within a trigger-program")
+            return 0
+        }
+        if p_accept_op(p, ")") == 1 {
+            p_set_err(p, "expected RAISE action")
+            return 0
+        }
+        let mut rmode: i32 = 0
+        if p_kw(p, "IGNORE") == 1 {
+            rmode = RAISE_IGNORE
+        } elif p_kw(p, "ABORT") == 1 {
+            rmode = RAISE_ABORT
+        } elif p_kw(p, "FAIL") == 1 {
+            rmode = RAISE_FAIL
+        } elif p_kw(p, "ROLLBACK") == 1 {
+            rmode = RAISE_ROLLBACK
+        }
+        if rmode == 0 {
+            p_set_err(p, "expected IGNORE, ABORT, FAIL or ROLLBACK")
+            return 0
+        }
+        p[0].arena[node].op = rmode
+        p_advance(p)   # mode keyword
+        if p_accept_op(p, ",") == 1 {
+            let msg: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            p[0].arena[node].left = msg
+        }
+        if p_accept_op(p, ")") == 0 {
+            p_set_err(p, "expected )")
+            return 0
+        }
+        return node
+    }
     let mut nargs: i32 = 0
     if p_op(p, "*") == 1 {
         let star: i32 = p_new_expr(p)
@@ -1490,6 +1541,10 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     # CREATE VIEW name AS select-stmt
     if p_kw(p, "VIEW") == 1 {
         return parse_create_view(p, s)
+    }
+    # CREATE TRIGGER ...
+    if p_kw(p, "TRIGGER") == 1 {
+        return parse_create_trigger(p, s)
     }
     if p_accept_kw(p, "TABLE") == 0 {
         p_set_err(p, "expected TABLE")
@@ -1937,6 +1992,164 @@ function parse_fk_clause(p: ptr<Parser>) -> i32 {
     return 1
 }
 
+# CREATE TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER|INSTEAD OF]
+#   [INSERT|DELETE|UPDATE [OF col, ...]] ON table
+#   [FOR EACH ROW] [WHEN expr] BEGIN stmt; ... END
+# The full statement text is captured (like sqlite_master.sql) and re-parsed
+# at fire time. The WHEN expr and body statements are parsed (validated)
+# here; NEW/OLD column validation happens in exec_create_trigger.
+function parse_create_trigger(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    let cpos: i32 = p[0].pos   # token index of TRIGGER (CREATE is cpos - 1)
+    p_advance(p)   # TRIGGER
+    s[0].kind = ST_CREATE_TRIGGER
+    s[0].trigger.if_not_exists = 0
+    if p_accept_kw(p, "IF") == 1 {
+        if p_accept_kw(p, "NOT") == 0 or p_accept_kw(p, "EXISTS") == 0 {
+            p_set_err(p, "expected IF NOT EXISTS")
+            return 0
+        }
+        s[0].trigger.if_not_exists = 1
+    }
+    if p_read_name(p, s[0].trigger.name.b, 127) == 0 {
+        return 0
+    }
+    # timing: BEFORE is the default when omitted
+    let mut timing: i32 = TRG_BEFORE
+    if p_kw(p, "BEFORE") == 1 {
+        p_advance(p)
+    } elif p_kw(p, "AFTER") == 1 {
+        timing = TRG_AFTER
+        p_advance(p)
+    } elif p_kw(p, "INSTEAD") == 1 {
+        p_advance(p)
+        if p_accept_kw(p, "OF") == 0 {
+            p_set_err(p, "expected OF")
+            return 0
+        }
+        timing = TRG_INSTEAD
+    }
+    s[0].trigger.timing = timing
+    # event
+    if p_kw(p, "INSERT") == 1 {
+        s[0].trigger.event = TRG_EV_INSERT
+    } elif p_kw(p, "DELETE") == 1 {
+        s[0].trigger.event = TRG_EV_DELETE
+    } elif p_kw(p, "UPDATE") == 1 {
+        s[0].trigger.event = TRG_EV_UPDATE
+    } else {
+        p_set_err(p, "expected INSERT, DELETE or UPDATE")
+        return 0
+    }
+    p_advance(p)
+    # UPDATE OF col, ...
+    if s[0].trigger.event == TRG_EV_UPDATE and p_accept_kw(p, "OF") == 1 {
+        while true {
+            namearr_grow(&s[0].trigger.of_cols, &s[0].trigger.of_cap, s[0].trigger.of_count + 1)
+            if p_read_name(p, s[0].trigger.of_cols[s[0].trigger.of_count].b, 127) == 0 {
+                return 0
+            }
+            s[0].trigger.of_count = s[0].trigger.of_count + 1
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            break
+        }
+    }
+    if p_accept_kw(p, "ON") == 0 {
+        p_set_err(p, "expected ON")
+        return 0
+    }
+    if p_read_name(p, s[0].trigger.table.b, 127) == 0 {
+        return 0
+    }
+    # FOR EACH ROW (accepted; FOR EACH STATEMENT is rejected like sqlite)
+    if p_kw(p, "FOR") == 1 {
+        p_advance(p)
+        if p_accept_kw(p, "EACH") == 0 or p_accept_kw(p, "ROW") == 0 {
+            p_set_err(p, "expected FOR EACH ROW")
+            return 0
+        }
+    }
+    # WHEN expr
+    if p_accept_kw(p, "WHEN") == 1 {
+        let w: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        s[0].trigger.has_when = 1
+        s[0].trigger.when_expr = w
+    }
+    if p_accept_kw(p, "BEGIN") == 0 {
+        p_set_err(p, "expected BEGIN")
+        return 0
+    }
+    # parse (validate) the body statements; the trigger's END ends the body
+    let bstart: i32 = p[0].pos
+    let saved: i32 = p[0].allow_raise
+    p[0].allow_raise = 1
+    let mut body_stmt: Stmt = zero_stmt()
+    while true {
+        while p_op(p, ";") == 1 {
+            p_advance(p)
+        }
+        if p_at_end(p) == 1 {
+            p[0].allow_raise = saved
+            p_set_err(p, "expected END")
+            return 0
+        }
+        if p_kw(p, "END") == 1 {
+            break
+        }
+        let br: i32 = parse_statement(p, &body_stmt)
+        if br == 0 {
+            p[0].allow_raise = saved
+            return 0
+        }
+        stmt_free(&body_stmt)
+        body_stmt = zero_stmt()
+    }
+    p[0].allow_raise = saved
+    let bend: i32 = p[0].pos   # token index of END
+    p_advance(p)   # END
+    # capture the full CREATE TRIGGER text (CREATE .. END) into a heap buffer
+    if bend <= cpos - 1 {
+        p_set_err(p, "empty trigger body")
+        return 0
+    }
+    let s0: i32 = p[0].toks[cpos - 1].start
+    let e0: i32 = p[0].toks[bend].start + p[0].toks[bend].len
+    let n: i32 = e0 - s0
+    let buf: ptr<u8> = malloc((n + 1) as i64) as ptr<u8>
+    let psrc: ptr<u8> = p[0].sql
+    let mut k: i32 = 0
+    while k < n {
+        buf[k] = psrc[s0 + k]
+        k = k + 1
+    }
+    buf[n] = 0
+    s[0].trigger.sql = buf
+    s[0].trigger.sql_len = n
+    # also capture the body text (between BEGIN and END)
+    if bstart < bend {
+        let bs0: i32 = p[0].toks[bstart].start
+        let be0: i32 = p[0].toks[bend - 1].start + p[0].toks[bend - 1].len
+        let bn: i32 = be0 - bs0
+        let bbuf: ptr<u8> = malloc((bn + 1) as i64) as ptr<u8>
+        let mut k2: i32 = 0
+        while k2 < bn {
+            bbuf[k2] = psrc[bs0 + k2]
+            k2 = k2 + 1
+        }
+        bbuf[bn] = 0
+        s[0].trigger.body = bbuf
+        s[0].trigger.body_len = bn
+    } else {
+        s[0].trigger.body = null
+        s[0].trigger.body_len = 0
+    }
+    return 1
+}
+
 # CREATE [UNIQUE] INDEX name ON table (col, ...)  — no IF NOT EXISTS
 # (mirrors CREATE TABLE's unsupported-IF-NOT-EXISTS limitation).
 function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
@@ -2243,6 +2456,20 @@ function parse_drop(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
         return 1
     }
+    if p_accept_kw(p, "TRIGGER") == 1 {
+        s[0].kind = ST_DROP_TRIGGER
+        if p_accept_kw(p, "IF") == 1 {
+            if p_accept_kw(p, "NOT") == 0 or p_accept_kw(p, "EXISTS") == 0 {
+                p_set_err(p, "expected IF NOT EXISTS")
+                return 0
+            }
+            s[0].drop.if_not_exists = 1
+        }
+        if p_read_name(p, s[0].drop.table.b, 127) == 0 {
+            return 0
+        }
+        return 1
+    }
     if p_accept_kw(p, "TABLE") == 0 {
         p_set_err(p, "expected TABLE")
         return 0
@@ -2335,34 +2562,21 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         s[0].insert.tuple_offs[s[0].insert.tuple_count] = nvals
         while true {
             valarr_grow(&s[0].insert.vals, &s[0].insert.val_cap, nvals + 1)
-            let t: Token = p_peek(p)
-            if t.kind == TK_NUMBER {
-                let pnum: ptr<u8> = t.raw
-                if span_is_int(pnum, 0, t.len) == 1 {
-                    s[0].insert.vals[nvals] = v_int(parse_i64_span(pnum, 0, t.len))
-                } else {
-                    s[0].insert.vals[nvals] = v_real(parse_f64_span(pnum, 0, t.len))
-                }
-                p_advance(p)
-            } elif t.kind == TK_STRING {
-                s[0].insert.vals[nvals] = string_literal_value(p, &t)
-                p_advance(p)
-            } elif p_kw(p, "NULL") == 1 {
-                s[0].insert.vals[nvals] = v_null()
-                p_advance(p)
-            } elif p_op(p, "-") == 1 and p_peek_next(p).kind == TK_NUMBER {
-                p_advance(p)   # -
-                let tn: Token = p_peek(p)
-                let pnum: ptr<u8> = tn.raw
-                if span_is_int(pnum, 0, tn.len) == 1 {
-                    s[0].insert.vals[nvals] = v_int(0 - parse_i64_span(pnum, 0, tn.len))
-                } else {
-                    s[0].insert.vals[nvals] = v_real(0.0 - parse_f64_span(pnum, 0, tn.len))
-                }
-                p_advance(p)
-            } else {
-                p_set_err(p, "expected value")
+            i32arr_grow(&s[0].insert.val_exprs, &s[0].insert.val_expr_cap, nvals + 1)
+            # each value is a full expression; a plain literal is folded into
+            # vals[] (val_exprs = -1), everything else keeps its arena index
+            # and is evaluated at exec time (so trigger bodies can use
+            # NEW.a + 1 and the like)
+            let e: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
                 return 0
+            }
+            if p[0].arena[e].kind == EX_LITERAL {
+                s[0].insert.vals[nvals] = p[0].arena[e].lit
+                s[0].insert.val_exprs[nvals] = 0 - 1
+            } else {
+                s[0].insert.vals[nvals] = v_null()
+                s[0].insert.val_exprs[nvals] = e
             }
             nvals = nvals + 1
             if p_accept_op(p, ",") == 1 {

@@ -14,7 +14,7 @@ extern {
 }
 
 export const MAX_RECORD: i32 = 1024
-export const MAX_TEXT: i32 = 63
+export const MAX_TEXT: i32 = 511
 
 # ============================================================================
 # Varints (unsigned 64-bit; signed values cast to u64 for storage)

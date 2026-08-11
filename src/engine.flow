@@ -7,9 +7,9 @@
 
 import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_eq_ci, buf_set_str, buf_len,
-    buf_copy, apply_affinity, col_affinity, v_compare, v_truth, v_format,
-    v_like, v_glob, v_cast, v_scalar_apply, v_scalar_concat,
-    TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT,
+    buf_copy, apply_affinity, aff_dominate, col_affinity, v_compare,
+    v_truth, v_format, v_like, v_glob, v_cast, v_scalar_apply,
+    v_scalar_concat, TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT,
     AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT
 }
 import sqlite.pager {
@@ -28,10 +28,10 @@ import sqlite.tokenizer {
 import sqlite.ast {
     NameBuf, Expr, ColDef, CreateStmt, InsertStmt, SelectStmt,
     DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt,
-    AlterStmt,
+    AlterStmt, TriggerStmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
-    ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER,
+    ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER, ST_CREATE_TRIGGER, ST_DROP_TRIGGER,
     ALTER_RENAME_TABLE, ALTER_ADD_COLUMN, ALTER_RENAME_COLUMN, ALTER_DROP_COLUMN,
     OR_NONE, OR_REPLACE, OR_IGNORE, OR_ABORT, OR_FAIL, OR_ROLLBACK,
     CONFLICT_NONE, CONFLICT_NOTHING, CONFLICT_UPDATE,
@@ -45,19 +45,21 @@ import sqlite.ast {
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
-    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2
+    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    TRG_BEFORE, TRG_AFTER, TRG_INSTEAD, TRG_EV_INSERT, TRG_EV_UPDATE, TRG_EV_DELETE,
+    RAISE_IGNORE, RAISE_ABORT, RAISE_FAIL, RAISE_ROLLBACK
 }
 import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free, p_parse_expr_export }
 import sqlite.dbtypes {
-    Database, Row, Table, Index, View, ResultBuf,
-    db_init, db_set_err, find_table, find_index, find_view,
+    Database, Row, Table, Index, View, Trigger, ResultBuf,
+    db_init, db_set_err, find_table, find_index, find_view, find_trigger,
     to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
     resolve_expr_cols, resolve_select, resolve_select_full, ord_target,
     star_range, limit_apply,
     sel_tree_has_join, db_temp_make, db_temp_make_schema, db_drop_temps,
     row_alloc, row_free, row_clone, row_ensure_cells, rowarr_grow, rowarr_free,
     rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow,
-    viewarr_grow
+    viewarr_grow, trigarr_grow
 }
 import sqlite.dynarr {
     i32arr_alloc, i32arr_grow, i64arr_alloc, i64arr_grow, valarr_alloc,
@@ -157,6 +159,28 @@ export function db_reload(db: ptr<Database>) -> i32 {
                     seq = rid + 1
                 }
             }
+        } elif nv >= 5 and vals[0].t == TYPE_TEXT and vals[0].tlen == 7 and vals[0].txt[0] == 116 {
+            # "trigger" catalog rows: [type, name, tbl_name, sql, body]
+            let mut tbuf: ptr<u8> = malloc((vals[3].tlen + 1) as i64) as ptr<u8>
+            let mut k3: i32 = 0
+            while k3 < vals[3].tlen {
+                tbuf[k3] = vals[3].txt[k3]
+                k3 = k3 + 1
+            }
+            tbuf[vals[3].tlen] = 0
+            trigarr_grow(db, db[0].trigger_count + 1)
+            buf_set_str(db[0].triggers[db[0].trigger_count].name.b, 127, "")
+            buf_copy(db[0].triggers[db[0].trigger_count].name.b, 127, vals[1].txt, vals[1].tlen)
+            buf_set_str(db[0].triggers[db[0].trigger_count].tbl_name.b, 127, "")
+            buf_copy(db[0].triggers[db[0].trigger_count].tbl_name.b, 127, vals[2].txt, vals[2].tlen)
+            db[0].triggers[db[0].trigger_count].sql = tbuf
+            db[0].triggers[db[0].trigger_count].sql_len = vals[3].tlen
+            db[0].triggers[db[0].trigger_count].schema_rowid = rid
+            db[0].triggers[db[0].trigger_count].running = 0
+            db[0].trigger_count = db[0].trigger_count + 1
+            if rid >= seq {
+                seq = rid + 1
+            }
         }
         mem_free(vals as ptr<void>)
         btree_next(&db[0].file, &cur)
@@ -196,6 +220,13 @@ function db_free_storage(db: ptr<Database>) {
         db[0].views[v].sql_len = 0
         v = v + 1
     }
+    let mut g: i32 = 0
+    while g < db[0].trigger_count {
+        mem_free(db[0].triggers[g].sql as ptr<void>)
+        db[0].triggers[g].sql = null
+        db[0].triggers[g].sql_len = 0
+        g = g + 1
+    }
     mem_free(db[0].tables as ptr<void>)
     db[0].tables = null
     db[0].table_cap = 0
@@ -205,11 +236,15 @@ function db_free_storage(db: ptr<Database>) {
     mem_free(db[0].views as ptr<void>)
     db[0].views = null
     db[0].view_cap = 0
+    mem_free(db[0].triggers as ptr<void>)
+    db[0].triggers = null
+    db[0].trigger_cap = 0
     db[0].table_count = 0
     db[0].temp_start = 0
     db[0].index_count = 0
     db[0].view_count = 0
     db[0].view_depth = 0
+    db[0].trigger_count = 0
 }
 
 export function db_close(db: ptr<Database>) {
@@ -736,6 +771,41 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
         }
         ii = ii + 1
     }
+    # retarget every trigger on the table (its catalog row stores tbl_name;
+    # re-parse the stored SQL to rebuild the record with the new name)
+    let mut gi: i32 = 0
+    while gi < db[0].trigger_count {
+        if buf_eq_ci(db[0].triggers[gi].tbl_name.b, a[0].table.b) == 1 {
+            let mut hp2: Parser = new_parser()
+            hp2.db = db as ptr<void>
+            let mut hs2: Stmt = zero_stmt()
+            if parser_tokenize(&hp2, db[0].triggers[gi].sql) >= 0 and
+               parse_statement(&hp2, &hs2) == 1 and hs2.kind == ST_CREATE_TRIGGER {
+                let mut sv: ptr<Value> = valarr_alloc(5)
+                let mut tb2: array<u8, 16> = []
+                buf_set_str(tb2, 15, "trigger")
+                sv[0] = v_text(tb2, 0, 7)
+                let nlen: i32 = buf_len(db[0].triggers[gi].name.b)
+                sv[1] = v_text(db[0].triggers[gi].name.b, 0, nlen)
+                let nlen2: i32 = buf_len(a[0].new_name.b)
+                sv[2] = v_text(a[0].new_name.b, 0, nlen2)
+                sv[3] = v_text(db[0].triggers[gi].sql, 0, db[0].triggers[gi].sql_len)
+                sv[4] = v_text(hs2.trigger.body, 0, hs2.trigger.body_len)
+                let mut srec2: array<u8, 4096> = []
+                let sl2: i32 = record_encode(sv, 5, srec2, 4096)
+                mem_free(sv as ptr<void>)
+                if sl2 >= 0 {
+                    btree_delete(&db[0].file, 1, db[0].triggers[gi].schema_rowid)
+                    if btree_insert(&db[0].file, 1, db[0].triggers[gi].schema_rowid, srec2, sl2) >= 0 {
+                        buf_set_str(db[0].triggers[gi].tbl_name.b, 127, a[0].new_name.b)
+                    }
+                }
+            }
+            stmt_free(&hs2)
+            parser_free(&hp2)
+        }
+        gi = gi + 1
+    }
     buf_set_str(db[0].tables[ti].name.b, 127, a[0].new_name.b)
     if update_schema_rootpage(db, ti) != 0 {
         db_set_err(db, "schema write failed")
@@ -915,7 +985,7 @@ function exec_create_view(db: ptr<Database>, v: ptr<CreateViewStmt>) -> i32 {
         db_set_err(db, "view already exists")
         return 1
     }
-    if v[0].sql_len < 1 or v[0].sql_len > 63 {
+    if v[0].sql_len < 1 or v[0].sql_len > 511 {
         db_set_err(db, "view body too long")
         return 1
     }
@@ -1062,6 +1132,28 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
             ki = ki - 1
         }
         ki = ki + 1
+    }
+    # SQLite drops a table's triggers with it too
+    let mut gi: i32 = 0
+    while gi < db[0].trigger_count {
+        if buf_eq_ci(db[0].triggers[gi].tbl_name.b, d[0].table.b) == 1 {
+            btree_delete(&db[0].file, 1, db[0].triggers[gi].schema_rowid)
+            mem_free(db[0].triggers[gi].sql as ptr<void>)
+            db[0].triggers[gi].sql = null
+            db[0].triggers[gi].sql_len = 0
+            let mut m2: i32 = gi
+            while m2 < db[0].trigger_count - 1 {
+                db[0].triggers[m2] = db[0].triggers[m2 + 1]
+                m2 = m2 + 1
+            }
+            db[0].trigger_count = db[0].trigger_count - 1
+            db[0].triggers[db[0].trigger_count] = Trigger {
+                name: NameBuf { b: [] }, tbl_name: NameBuf { b: [] },
+                sql: null, sql_len: 0, schema_rowid: 0, running: 0
+            }
+            gi = gi - 1
+        }
+        gi = gi + 1
     }
     return 0
 }
@@ -1728,6 +1820,10 @@ function upsert_run_update(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStm
 function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) -> i32 {
     let ti: i32 = find_table(db, ins[0].table.b)
     if ti < 0 {
+        # a write through a view requires an INSTEAD OF INSERT trigger
+        if find_view(db, ins[0].table.b) >= 0 {
+            return exec_insert_view(db, p, ins)
+        }
         db_set_err(db, "no such table")
         return 1
     }
@@ -1825,7 +1921,21 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) ->
         while j < nprov {
             let ci: i32 = map[j]
             let aff: i32 = db[0].tables[ti].cols[ci].aff
-            row.cells[ci] = apply_affinity(ins[0].vals[base + j], aff)
+            let mut vv: Value = ins[0].vals[base + j]
+            if ins[0].val_exprs[base + j] >= 0 {
+                let eidx: i32 = ins[0].val_exprs[base + j]
+                # column refs in VALUES are only legal inside trigger bodies
+                # (folded to literals before execution); elsewhere they are
+                # "no such column" like SQLite
+                if expr_has_col(p, eidx) == 1 {
+                    db_set_err(db, "no such column")
+                    row_free(&row)
+                    mem_free(map as ptr<void>)
+                    return 1
+                }
+                vv = eval_expr(p, row, eidx)
+            }
+            row.cells[ci] = apply_affinity(vv, aff)
             j = j + 1
         }
         # rowid: the INTEGER PRIMARY KEY alias takes the pk value; a NULL pk
@@ -1862,6 +1972,21 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) ->
             row_free(&row)
             mem_free(map as ptr<void>)
             return 1
+        }
+        # BEFORE INSERT triggers (constraints already passed; the rowid is
+        # assigned). RAISE(IGNORE) skips this tuple — the write never happens
+        # and AFTER triggers do not fire.
+        let mut zrow: Row = Row { cells: null, cap: 0, rowid: 0 }
+        let btrc: i32 = fire_triggers(db, ti, TRG_EV_INSERT, TRG_BEFORE, 1, row, 0, zrow, null, 0)
+        if btrc == RAISE_IGNORE {
+            row_free(&row)
+            t = t + 1
+            continue
+        }
+        if btrc != 0 {
+            row_free(&row)
+            mem_free(map as ptr<void>)
+            return btrc
         }
         # conflict resolution: rowid collision or unique-index key match
         let mut ckind: i32 = 0
@@ -1962,6 +2087,13 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) ->
                 }
             }
             ki = ki + 1
+        }
+        # AFTER INSERT triggers (the row is on disk and in memory now).
+        # RAISE(IGNORE) here is a no-op for the write — the row stays.
+        let atrc: i32 = fire_triggers(db, ti, TRG_EV_INSERT, TRG_AFTER, 1, row, 0, zrow, null, 0)
+        if atrc != 0 and atrc != RAISE_IGNORE {
+            mem_free(map as ptr<void>)
+            return atrc
         }
         t = t + 1
     }
@@ -2083,6 +2215,18 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
             row_free(&newrow)
             return 1
         }
+        # BEFORE UPDATE triggers (OLD = current row, NEW = new values).
+        # RAISE(IGNORE) leaves the row untouched.
+        let btrc: i32 = fire_triggers(db, ti, TRG_EV_UPDATE, TRG_BEFORE, 1, newrow, 1, row, u[0].colnames, u[0].col_count)
+        if btrc == RAISE_IGNORE {
+            row_free(&newrow)
+            r = r + 1
+            continue
+        }
+        if btrc != 0 {
+            row_free(&newrow)
+            return btrc
+        }
         i32arr_grow(&changed, &changed_cap, nchanged + 1)
         i64arr_grow(&oldrids, &oldrids_cap, nchanged + 1)
         rowarr_grow(&oldrows, &oldrows_cap, nchanged + 1)
@@ -2147,6 +2291,11 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
             }
             ki = ki + 1
         }
+        # AFTER UPDATE triggers (row rewritten; OLD is the pre-update row)
+        let atrc: i32 = fire_triggers(db, ti, TRG_EV_UPDATE, TRG_AFTER, 1, row, 1, oldrows[i], u[0].colnames, u[0].col_count)
+        if atrc != 0 and atrc != RAISE_IGNORE {
+            return atrc
+        }
         i = i + 1
     }
     # rowids may have moved: re-sort the in-memory rows into rowid order
@@ -2176,6 +2325,10 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
 function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i32 {
     let ti: i32 = find_table(db, d[0].table.b)
     if ti < 0 {
+        # a delete through a view requires an INSTEAD OF DELETE trigger
+        if find_view(db, d[0].table.b) >= 0 {
+            return exec_delete_view(db, p, d)
+        }
         db_set_err(db, "no such table")
         return 1
     }
@@ -2197,6 +2350,15 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i
                 continue
             }
         }
+        # BEFORE DELETE triggers; RAISE(IGNORE) keeps the row
+        let btrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_BEFORE, 0, row, 1, row, null, 0)
+        if btrc == RAISE_IGNORE {
+            r = r + 1
+            continue
+        }
+        if btrc != 0 {
+            return btrc
+        }
         let dr: i32 = btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
         if dr != 0 {
             db_set_err(db, "delete failed")
@@ -2209,6 +2371,13 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i
                 idx_maintain_delete(db, ki, row)
             }
             ki = ki + 1
+        }
+        # AFTER DELETE triggers (row is off the b-tree; in-memory removal and
+        # cell freeing happen below — firing here keeps row order)
+        let atrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_AFTER, 0, row, 1, row, null, 0)
+        if atrc != 0 and atrc != RAISE_IGNORE {
+            mem_free(del as ptr<void>)
+            return atrc
         }
         i32arr_grow(&del, &del_cap, ndel + 1)
         del[ndel] = r
@@ -2273,10 +2442,27 @@ function eval_binary(p: ptr<Parser>, row: Row, e: Expr) -> Value {
         return v_null()
     }
     if op == OP_EQ or op == OP_NE or op == OP_LT or op == OP_LE or op == OP_GT or op == OP_GE {
-        let l: Value = eval_expr(p, row, e.left)
-        let r: Value = eval_expr(p, row, e.right)
+        let mut l: Value = eval_expr(p, row, e.left)
+        let mut r: Value = eval_expr(p, row, e.right)
         if l.t == TYPE_NULL or r.t == TYPE_NULL {
             return v_null()
+        }
+        # comparison affinity (SQLite datatype3 §5): the dominant of the two
+        # operands' column affinities (numeric-class > TEXT > none), applied
+        # to both sides. The affinity was stored on EX_COLUMN nodes at
+        # resolve.
+        let le: Expr = p[0].arena[e.left]
+        let re: Expr = p[0].arena[e.right]
+        let mut aff: i32 = AFF_NONE
+        if le.kind == EX_COLUMN {
+            aff = le.op
+        }
+        if re.kind == EX_COLUMN {
+            aff = aff_dominate(aff, re.op)
+        }
+        if aff != AFF_NONE {
+            l = apply_affinity(l, aff)
+            r = apply_affinity(r, aff)
         }
         let cmp: i32 = v_compare(l, r)
         let mut res: i32 = 0
@@ -2536,6 +2722,29 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
         return eval_case(p, row, idx)
     }
     if e.kind == EX_FUNC {
+        # RAISE(mode [, 'msg']) — only reachable inside trigger bodies; sets
+        # the parser's raise flag, which the trigger runner translates into
+        # statement control flow
+        if e.fnc == FN_RAISE {
+            p[0].raise_kind = e.op
+            p[0].raise_msg[0] = 0
+            if e.left >= 0 {
+                let mv: Value = eval_expr(p, row, e.left)
+                if mv.t == TYPE_TEXT {
+                    let mut mn: i32 = mv.tlen
+                    if mn > 127 {
+                        mn = 127
+                    }
+                    let mut m2: i32 = 0
+                    while m2 < mn {
+                        p[0].raise_msg[m2] = mv.txt[m2]
+                        m2 = m2 + 1
+                    }
+                    p[0].raise_msg[mn] = 0
+                }
+            }
+            return v_null()
+        }
         # scalar function (aggregates are handled by the group path)
         let a: Value = eval_expr(p, row, e.right)
         let mut b: Value = v_null()
@@ -2645,10 +2854,25 @@ function eval_binary_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>
         return v_null()
     }
     if op == OP_EQ or op == OP_NE or op == OP_LT or op == OP_LE or op == OP_GT or op == OP_GE {
-        let l: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.left)
-        let r: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.right)
+        let mut l: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.left)
+        let mut r: Value = eval_expr_group(p, db, src_rows, rows, start, nrows, e.right)
         if l.t == TYPE_NULL or r.t == TYPE_NULL {
             return v_null()
+        }
+        # comparison affinity (SQLite datatype3 §5): the dominant of the two
+        # operands' column affinities, applied to both sides
+        let le: Expr = p[0].arena[e.left]
+        let re: Expr = p[0].arena[e.right]
+        let mut aff: i32 = AFF_NONE
+        if le.kind == EX_COLUMN {
+            aff = le.op
+        }
+        if re.kind == EX_COLUMN {
+            aff = aff_dominate(aff, re.op)
+        }
+        if aff != AFF_NONE {
+            l = apply_affinity(l, aff)
+            r = apply_affinity(r, aff)
         }
         let cmp: i32 = v_compare(l, r)
         let mut res: i32 = 0
@@ -4092,6 +4316,12 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     if s[0].kind == ST_ALTER {
         return exec_alter(db, &s[0].alter)
     }
+    if s[0].kind == ST_CREATE_TRIGGER {
+        return exec_create_trigger(db, &s[0].trigger)
+    }
+    if s[0].kind == ST_DROP_TRIGGER {
+        return exec_drop_trigger(db, &s[0].drop)
+    }
     if s[0].kind == ST_INSERT {
         return exec_insert(db, p, &s[0].insert)
     }
@@ -4739,6 +4969,755 @@ export function exec_compound(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt
 }
 
 # ============================================================================
+# Triggers (milestone 13)
+# ============================================================================
+# A trigger stores the full CREATE TRIGGER text (like sqlite_master.sql) and
+# re-parses it at fire time. NEW./OLD. column references in the WHEN clause
+# and body statements are folded into literals of the current row before the
+# body runs (like the upsert's excluded.* fold), so the body statements
+# execute through the ordinary exec machinery. Firing order is reverse
+# creation order (SQLite builds its trigger list by prepending); a trigger
+# whose body is already running is skipped (recursive_triggers=OFF: its own
+# writes to the same table don't re-fire it, but other triggers still do).
+# RAISE(IGNORE) aborts the rest of the cascade and skips the row's write for
+# BEFORE triggers; RAISE(ABORT/FAIL/ROLLBACK[,msg]) map to the same rc
+# codes as the INSERT OR clauses.
+
+# fold every NEW.<col> / OLD.<col> reference in one expression tree into a
+# literal of the current row's value (validation when the row is absent:
+# has_new/has_old say which pseudo-rows this event provides, and a
+# nonexistent column is an error exactly like SQLite's "no such column").
+# NEW.rowid / OLD.rowid read the row's rowid. Returns 0 on success.
+function fold_newold(p: ptr<Parser>, db: ptr<Database>, ti: i32, eidx: i32, has_new: i32, newrow: Row, has_old: i32, oldrow: Row) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_COLUMN and e.tabname.b[0] != 0 {
+        let mut nw: array<u8, 8> = []
+        buf_set_str(nw, 7, "NEW")
+        let mut od: array<u8, 8> = []
+        buf_set_str(od, 7, "OLD")
+        let mut row: Row = newrow
+        let mut present: i32 = has_new
+        let mut tname: array<u8, 8> = []
+        buf_set_str(tname, 7, "NEW")
+        if buf_eq_ci(e.tabname.b, od) == 1 {
+            row = oldrow
+            present = has_old
+            buf_set_str(tname, 7, "OLD")
+        } elif buf_eq_ci(e.tabname.b, nw) == 0 {
+            return 0   # not a NEW/OLD reference
+        }
+        if present == 0 {
+            db_set_err(db, "no such column: " + tname + "." + e.colname.b)
+            return 1
+        }
+        let mut ridx: array<u8, 8> = []
+        buf_set_str(ridx, 7, "rowid")
+        if buf_eq_ci(e.colname.b, ridx) == 1 {
+            p[0].arena[eidx].kind = EX_LITERAL
+            p[0].arena[eidx].lit = v_int(row.rowid)
+            return 0
+        }
+        # ti < 0 happens at CREATE time for INSTEAD OF triggers on views
+        # (the view's columns are only known once materialized): accept any
+        # column name there and validate at fire time instead
+        if ti >= 0 {
+            let mut k: i32 = 0
+            while k < db[0].tables[ti].col_count {
+                if buf_eq_ci(e.colname.b, db[0].tables[ti].cols[k].name.b) == 1 {
+                    p[0].arena[eidx].kind = EX_LITERAL
+                    if row.cells == null {
+                        # validation only: no real row, use a NULL placeholder
+                        p[0].arena[eidx].lit = v_null()
+                    } else {
+                        p[0].arena[eidx].lit = row.cells[k]
+                    }
+                    return 0
+                }
+                k = k + 1
+            }
+            db_set_err(db, "no such column: " + tname + "." + e.colname.b)
+            return 1
+        }
+        # view trigger validation: fold to a literal placeholder
+        p[0].arena[eidx].kind = EX_LITERAL
+        if row.cells == null {
+            p[0].arena[eidx].lit = v_null()
+        } else {
+            db_set_err(db, "internal: view fold needs a column index")
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_BINARY or e.kind == EX_CAST {
+        if fold_newold(p, db, ti, e.left, has_new, newrow, has_old, oldrow) != 0 {
+            return 1
+        }
+        return fold_newold(p, db, ti, e.right, has_new, newrow, has_old, oldrow)
+    }
+    if e.kind == EX_UNARY {
+        return fold_newold(p, db, ti, e.right, has_new, newrow, has_old, oldrow)
+    }
+    if e.kind == EX_FUNC {
+        if e.right >= 0 and fold_newold(p, db, ti, e.right, has_new, newrow, has_old, oldrow) != 0 {
+            return 1
+        }
+        if e.col >= 0 and fold_newold(p, db, ti, e.col, has_new, newrow, has_old, oldrow) != 0 {
+            return 1
+        }
+        if e.left >= 0 and fold_newold(p, db, ti, e.left, has_new, newrow, has_old, oldrow) != 0 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_CASE {
+        if e.left >= 0 and fold_newold(p, db, ti, e.left, has_new, newrow, has_old, oldrow) != 0 {
+            return 1
+        }
+        if e.right >= 0 and fold_newold(p, db, ti, e.right, has_new, newrow, has_old, oldrow) != 0 {
+            return 1
+        }
+        if e.col >= 0 and fold_newold(p, db, ti, e.col, has_new, newrow, has_old, oldrow) != 0 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_WHEN {
+        if e.left >= 0 and fold_newold(p, db, ti, e.left, has_new, newrow, has_old, oldrow) != 0 {
+            return 1
+        }
+        if fold_newold(p, db, ti, e.right, has_new, newrow, has_old, oldrow) != 0 {
+            return 1
+        }
+        return fold_newold(p, db, ti, e.col, has_new, newrow, has_old, oldrow)
+    }
+    return 0
+}
+
+# fold NEW/OLD over the whole arena of one parser (all body statements share
+# it; the fold is idempotent and sees the same rows for every statement)
+function fold_arena_newold(p: ptr<Parser>, db: ptr<Database>, ti: i32, has_new: i32, newrow: Row, has_old: i32, oldrow: Row) -> i32 {
+    let mut i: i32 = 0
+    while i < p[0].nexpr {
+        if fold_newold(p, db, ti, i, has_new, newrow, has_old, oldrow) != 0 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+# execute one trigger's body statements (already folded): parse the body text
+# fresh, run each statement through exec_stmt with a nested temp-table
+# boundary, and translate RAISE() results into the statement rc codes
+# (RAISE_IGNORE is returned as-is so a BEFORE caller can skip the write).
+function run_trigger_body(db: ptr<Database>, ti: i32, trg: ptr<TriggerStmt>, has_new: i32, newrow: Row, has_old: i32, oldrow: Row) -> i32 {
+    let mut bp: Parser = new_parser()
+    bp.db = db as ptr<void>
+    bp.allow_raise = 1
+    if parser_tokenize(&bp, trg[0].body) < 0 {
+        parser_free(&bp)
+        db_set_err(db, "trigger body too large")
+        return 1
+    }
+    let t0: i32 = db[0].temp_start
+    let mut bs: Stmt = zero_stmt()
+    let mut rc: i32 = 0
+    while true {
+        while tok_is_op(bp.toks, bp.pos, ";") == 1 {
+            bp.pos = bp.pos + 1
+        }
+        if tok_kind(bp.toks, bp.pos) == TK_EOF {
+            break
+        }
+        bs = zero_stmt()
+        let pr: i32 = parse_statement(&bp, &bs)
+        if pr == 0 {
+            db_set_err(db, "trigger body parse failed")
+            rc = 1
+            stmt_free(&bs)
+            break
+        }
+        # body statements may materialize CTEs/subqueries into temp tables
+        db[0].temp_start = db[0].table_count
+        if fold_arena_newold(&bp, db, ti, has_new, newrow, has_old, oldrow) != 0 {
+            rc = 1
+            stmt_free(&bs)
+            break
+        }
+        let mut rb: ResultBuf = rbuf_new()
+        let mut nr: i32 = 0
+        rc = exec_stmt(db, &bp, &bs, &rb, &nr, 1)
+        rbuf_free(&rb)
+        db_drop_temps(db)
+        db[0].temp_start = t0
+        if rc != 0 {
+            # a plain body-statement failure must not look like RAISE(IGNORE)
+            # to the firing caller (both were rc 1): remap the generic error
+            if rc == 1 {
+                rc = 4
+            }
+            stmt_free(&bs)
+            break
+        }
+        # RAISE() evaluated during this statement?
+        if bp.raise_kind != 0 {
+            let rk: i32 = bp.raise_kind
+            bp.raise_kind = 0
+            stmt_free(&bs)
+            if rk == RAISE_IGNORE {
+                # the ONLY code that means "skip this row": the BEFORE
+                # callers check for it explicitly
+                rc = RAISE_IGNORE
+            } elif rk == RAISE_FAIL {
+                rc = 2
+            } elif rk == RAISE_ROLLBACK {
+                rc = 3
+            } else {
+                # RAISE(ABORT): a generic statement error. Deliberately NOT
+                # rc 1 (that collides with RAISE_IGNORE) — any other nonzero
+                # code hits db_run's plain statement-rollback path
+                rc = 4
+            }
+            # RAISE(mode, 'msg') — propagate the message for every abort
+            # mode (ABORT/FAIL/ROLLBACK), exactly like sqlite does
+            if rk != RAISE_IGNORE and bp.raise_msg[0] != 0 {
+                let msg: string = bp.raise_msg
+                db_set_err(db, msg)
+            }
+            break
+        }
+        stmt_free(&bs)
+    }
+    parser_free(&bp)
+    return rc
+}
+
+# resolve every column reference in one parsed body statement (for CREATE
+# validation): NEW/OLD refs were already folded to literals, so this is the
+# normal per-statement resolution, which fails with "no such column" exactly
+# like SQLite does at CREATE TRIGGER time.
+function validate_trigger_stmt(p: ptr<Parser>, db: ptr<Database>, s: ptr<Stmt>) -> i32 {
+    if s[0].kind == ST_INSERT {
+        let ti: i32 = find_table(db, s[0].insert.table.b)
+        if ti < 0 {
+            db_set_err(db, "no such table")
+            return 1
+        }
+        let mut v: i32 = 0
+        while v < s[0].insert.val_count {
+            if s[0].insert.val_exprs[v] >= 0 and resolve_expr_cols(p, db, ti, s[0].insert.val_exprs[v]) != 0 {
+                return 1
+            }
+            v = v + 1
+        }
+        let mut ue: i32 = 0
+        while ue < s[0].insert.upd_count {
+            if resolve_expr_cols(p, db, ti, s[0].insert.upd_exprs[ue]) != 0 {
+                return 1
+            }
+            ue = ue + 1
+        }
+        if s[0].insert.has_upd_where == 1 and resolve_expr_cols(p, db, ti, s[0].insert.upd_where) != 0 {
+            return 1
+        }
+        return 0
+    }
+    if s[0].kind == ST_UPDATE {
+        let ti: i32 = find_table(db, s[0].update.table.b)
+        if ti < 0 {
+            db_set_err(db, "no such table")
+            return 1
+        }
+        let mut e2: i32 = 0
+        while e2 < s[0].update.col_count {
+            if resolve_expr_cols(p, db, ti, s[0].update.exprs[e2]) != 0 {
+                return 1
+            }
+            e2 = e2 + 1
+        }
+        if s[0].update.has_where == 1 and resolve_expr_cols(p, db, ti, s[0].update.where_expr) != 0 {
+            return 1
+        }
+        return 0
+    }
+    if s[0].kind == ST_DELETE {
+        let ti: i32 = find_table(db, s[0].delete.table.b)
+        if ti < 0 {
+            db_set_err(db, "no such table")
+            return 1
+        }
+        if s[0].delete.has_where == 1 and resolve_expr_cols(p, db, ti, s[0].delete.where_expr) != 0 {
+            return 1
+        }
+        return 0
+    }
+    if s[0].kind == ST_SELECT {
+        let mut ti2: i32 = 0 - 1
+        if resolve_select(db, p, s[0].select, &ti2) != 0 {
+            return 1
+        }
+        return 0
+    }
+    db_set_err(db, "unsupported statement in trigger body")
+    return 1
+}
+
+# fire every matching trigger of table ti for one event/timing. ti must be a
+# materialized table (a view target is materialized into a temp table first,
+# so INSTEAD OF triggers resolve against the view's column list). upd_cols /
+# upd_n carry the UPDATE SET column names for UPDATE OF filtering. Returns 0
+# (ok), RAISE_IGNORE (a BEFORE trigger asked to skip the row), or an error rc
+# (1 = abort, 2 = FAIL, 3 = ROLLBACK).
+function fire_triggers(db: ptr<Database>, ti: i32, event: i32, timing: i32, has_new: i32, newrow: Row, has_old: i32, oldrow: Row, upd_cols: ptr<NameBuf>, upd_n: i32) -> i32 {
+    if db[0].trigger_count == 0 {
+        return 0
+    }
+    let mut g: i32 = db[0].trigger_count - 1
+    while g >= 0 {
+        let tname: string = db[0].tables[ti].name.b
+        if db[0].triggers[g].running == 0 and buf_eq_ci(db[0].triggers[g].tbl_name.b, tname) == 1 {
+            let mut hp: Parser = new_parser()
+            hp.db = db as ptr<void>
+            hp.allow_raise = 1
+            let mut hs: Stmt = zero_stmt()
+            let mut good: i32 = 1
+            let mut hdr_ok: i32 = 0
+            if parser_tokenize(&hp, db[0].triggers[g].sql) >= 0 and
+               parse_statement(&hp, &hs) == 1 and hs.kind == ST_CREATE_TRIGGER and
+               hs.trigger.event == event and hs.trigger.timing == timing {
+                hdr_ok = 1
+                # UPDATE OF col, ...: fires only when a SET column is listed
+                if hs.trigger.of_count > 0 and event == TRG_EV_UPDATE {
+                    good = 0
+                    let mut oi: i32 = 0
+                    while oi < hs.trigger.of_count {
+                        let mut ui: i32 = 0
+                        while ui < upd_n {
+                            if buf_eq_ci(hs.trigger.of_cols[oi].b, upd_cols[ui].b) == 1 {
+                                good = 1
+                            }
+                            ui = ui + 1
+                        }
+                        oi = oi + 1
+                    }
+                }
+                # WHEN clause: fold NEW/OLD and evaluate
+                if good == 1 and hs.trigger.has_when == 1 {
+                    if fold_newold(&hp, db, ti, hs.trigger.when_expr, has_new, newrow, has_old, oldrow) != 0 {
+                        stmt_free(&hs)
+                        parser_free(&hp)
+                        return 1
+                    }
+                    let mut zrow: Row = Row { cells: null, cap: 0, rowid: 0 }
+                    let wv: Value = eval_expr(&hp, zrow, hs.trigger.when_expr)
+                    if v_truth(wv) == 0 {
+                        good = 0
+                    }
+                }
+                if good == 1 {
+                    db[0].triggers[g].running = 1
+                    let rc: i32 = run_trigger_body(db, ti, &hs.trigger, has_new, newrow, has_old, oldrow)
+                    db[0].triggers[g].running = 0
+                    if rc != 0 {
+                        stmt_free(&hs)
+                        parser_free(&hp)
+                        return rc
+                    }
+                }
+            }
+            if hdr_ok == 0 or good == 0 {
+                stmt_free(&hs)
+                parser_free(&hp)
+            }
+        }
+        g = g - 1
+    }
+    return 0
+}
+
+# CREATE TRIGGER: validate (table/view, timing rules, NEW/OLD columns and
+# body statement resolution), persist the catalog row ["trigger", name,
+# tbl_name, sql, body], and register the in-memory trigger.
+function exec_create_trigger(db: ptr<Database>, t: ptr<TriggerStmt>) -> i32 {
+    if find_trigger(db, t[0].name.b) >= 0 {
+        if t[0].if_not_exists == 1 {
+            return 0
+        }
+        db_set_err(db, "trigger already exists")
+        return 1
+    }
+    let ti: i32 = find_table(db, t[0].table.b)
+    let is_view: i32 = find_view(db, t[0].table.b)
+    if ti < 0 and is_view < 0 {
+        db_set_err(db, "no such table")
+        return 1
+    }
+    if t[0].timing == TRG_INSTEAD and ti >= 0 {
+        db_set_err(db, "cannot create INSTEAD OF trigger on table: " + t[0].table.b)
+        return 1
+    }
+    if t[0].timing != TRG_INSTEAD and is_view >= 0 {
+        db_set_err(db, "cannot create trigger on view: " + t[0].table.b)
+        return 1
+    }
+    # NEW/OLD availability by event
+    let mut has_new: i32 = 0
+    let mut has_old: i32 = 0
+    if t[0].event == TRG_EV_INSERT {
+        has_new = 1
+    } elif t[0].event == TRG_EV_UPDATE {
+        has_new = 1
+        has_old = 1
+    } else {
+        has_old = 1
+    }
+    # validate the WHEN clause (fold NEW/OLD with null rows — a bad column
+    # or an unavailable pseudo-row is an error here, like SQLite at CREATE)
+    let mut hp: Parser = new_parser()
+    hp.db = db as ptr<void>
+    hp.allow_raise = 1
+    let mut hst: Stmt = zero_stmt()
+    if parser_tokenize(&hp, t[0].sql) >= 0 and parse_statement(&hp, &hst) == 1 and
+       hst.kind == ST_CREATE_TRIGGER and hst.trigger.has_when == 1 {
+        let mut zrow0: Row = Row { cells: null, cap: 0, rowid: 0 }
+        if fold_newold(&hp, db, ti, hst.trigger.when_expr, has_new, zrow0, has_old, zrow0) != 0 {
+            stmt_free(&hst)
+            parser_free(&hp)
+            return 1
+        }
+    }
+    stmt_free(&hst)
+    parser_free(&hp)
+    # validate the body: parse with a throwaway parser, fold NEW/OLD with
+    # null rows (column validation), then resolve the remaining references
+    let mut vp: Parser = new_parser()
+    vp.db = db as ptr<void>
+    vp.allow_raise = 1
+    if parser_tokenize(&vp, t[0].body) >= 0 {
+        let mut zrow: Row = Row { cells: null, cap: 0, rowid: 0 }            let mut vs: Stmt = zero_stmt()
+        while true {
+            while tok_is_op(vp.toks, vp.pos, ";") == 1 {
+                vp.pos = vp.pos + 1
+            }
+            if tok_kind(vp.toks, vp.pos) == TK_EOF {
+                break
+            }
+            vs = zero_stmt()
+            if parse_statement(&vp, &vs) == 0 {
+                break
+            }
+            if fold_arena_newold(&vp, db, ti, has_new, zrow, has_old, zrow) != 0 or
+               validate_trigger_stmt(&vp, db, &vs) != 0 {
+                stmt_free(&vs)
+                parser_free(&vp)
+                return 1
+            }
+            stmt_free(&vs)
+        }
+        parser_free(&vp)
+    }
+    # persist the catalog row ["trigger", name, tbl_name, sql, body]
+    let mut sv: ptr<Value> = valarr_alloc(5)
+    let mut tb: array<u8, 16> = []
+    buf_set_str(tb, 15, "trigger")
+    sv[0] = v_text(tb, 0, 7)
+    let nlen: i32 = buf_len(t[0].name.b)
+    sv[1] = v_text(t[0].name.b, 0, nlen)
+    let tlen: i32 = buf_len(t[0].table.b)
+    sv[2] = v_text(t[0].table.b, 0, tlen)
+    sv[3] = v_text(t[0].sql, 0, t[0].sql_len)
+    sv[4] = v_text(t[0].body, 0, t[0].body_len)
+    let mut srec: array<u8, 4096> = []
+    let sl: i32 = record_encode(sv, 5, srec, 4096)
+    mem_free(sv as ptr<void>)
+    if sl < 0 {
+        db_set_err(db, "schema record too large")
+        return 1
+    }
+    let sr: i32 = btree_insert(&db[0].file, 1, db[0].seq, srec, sl)
+    if sr < 0 {
+        db_set_err(db, "schema write failed")
+        return 1
+    }
+    db[0].seq = db[0].seq + 1
+    # in-memory trigger entry (owns copies of the sql / body buffers)
+    trigarr_grow(db, db[0].trigger_count + 1)
+    buf_set_str(db[0].triggers[db[0].trigger_count].name.b, 127, "")
+    buf_copy(db[0].triggers[db[0].trigger_count].name.b, 127, t[0].name.b, 128)
+    buf_set_str(db[0].triggers[db[0].trigger_count].tbl_name.b, 127, "")
+    buf_copy(db[0].triggers[db[0].trigger_count].tbl_name.b, 127, t[0].table.b, 128)
+    let sb: ptr<u8> = malloc((t[0].sql_len + 1) as i64) as ptr<u8>
+    let mut k: i32 = 0
+    while k < t[0].sql_len {
+        sb[k] = t[0].sql[k]
+        k = k + 1
+    }
+    sb[t[0].sql_len] = 0
+    db[0].triggers[db[0].trigger_count].sql = sb
+    db[0].triggers[db[0].trigger_count].sql_len = t[0].sql_len
+    db[0].triggers[db[0].trigger_count].schema_rowid = db[0].seq - 1
+    db[0].triggers[db[0].trigger_count].running = 0
+    db[0].trigger_count = db[0].trigger_count + 1
+    return 0
+}
+
+# DROP TRIGGER name — removes the in-memory entry and its page-1 catalog row
+function exec_drop_trigger(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
+    let gi: i32 = find_trigger(db, d[0].table.b)
+    if gi < 0 {
+        if d[0].if_not_exists == 1 {
+            return 0
+        }
+        db_set_err(db, "no such trigger")
+        return 1
+    }
+    btree_delete(&db[0].file, 1, db[0].triggers[gi].schema_rowid)
+    mem_free(db[0].triggers[gi].sql as ptr<void>)
+    db[0].triggers[gi].sql = null
+    db[0].triggers[gi].sql_len = 0
+    let mut i: i32 = gi
+    while i < db[0].trigger_count - 1 {
+        db[0].triggers[i] = db[0].triggers[i + 1]
+        i = i + 1
+    }
+    db[0].trigger_count = db[0].trigger_count - 1
+    db[0].triggers[db[0].trigger_count] = Trigger { name: NameBuf { b: [] }, tbl_name: NameBuf { b: [] }, sql: null, sql_len: 0, schema_rowid: 0, running: 0 }
+    return 0
+}
+
+# does table `name` have an INSTEAD OF trigger for this event?
+function view_has_instead(db: ptr<Database>, name: ptr<u8>, event: i32) -> i32 {
+    let mut g: i32 = 0
+    while g < db[0].trigger_count {
+        if buf_eq_ci(db[0].triggers[g].tbl_name.b, name) == 1 {
+            # re-parse the header to learn event/timing
+            let mut hp: Parser = new_parser()
+            hp.db = db as ptr<void>
+            let mut hs: Stmt = zero_stmt()
+            if parser_tokenize(&hp, db[0].triggers[g].sql) >= 0 and
+               parse_statement(&hp, &hs) == 1 and hs.kind == ST_CREATE_TRIGGER and
+               hs.trigger.timing == TRG_INSTEAD and hs.trigger.event == event {
+                stmt_free(&hs)
+                parser_free(&hp)
+                return 1
+            }
+            stmt_free(&hs)
+            parser_free(&hp)
+        }
+        g = g + 1
+    }
+    return 0
+}
+
+# INSTEAD OF INSERT on a view: materialize the view's column list, build the
+# NEW row from the provided values, and run the trigger (the view itself is
+# never modified).
+function exec_insert_view(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) -> i32 {
+    if view_has_instead(db, ins[0].table.b, TRG_EV_INSERT) == 0 {
+        db_set_err(db, "cannot modify " + ins[0].table.b + " because it is a view")
+        return 1
+    }
+    if materialize_view(db, p, ins[0].table.b) != 0 {
+        return 1
+    }
+    let ti: i32 = find_table(db, ins[0].table.b)
+    if ti < 0 {
+        db_set_err(db, "no such table")
+        return 1
+    }
+    let ncols: i32 = db[0].tables[ti].col_count
+    let mut map: ptr<i32> = i32arr_alloc(ncols)
+    let mut nprov: i32 = 0
+    if ins[0].col_count == 0 {
+        nprov = ncols
+        let mut j: i32 = 0
+        while j < ncols {
+            map[j] = j
+            j = j + 1
+        }
+    } else {
+        nprov = ins[0].col_count
+        let mut j: i32 = 0
+        while j < ins[0].col_count {
+            let mut found: i32 = 0
+            let mut k: i32 = 0
+            while k < ncols {
+                if buf_eq_ci(ins[0].colnames[j].b, db[0].tables[ti].cols[k].name.b) == 1 {
+                    map[j] = k
+                    found = 1
+                    break
+                }
+                k = k + 1
+            }
+            if found == 0 {
+                mem_free(map as ptr<void>)
+                db_set_err(db, "no such column")
+                return 1
+            }
+            j = j + 1
+        }
+    }
+    let mut rc: i32 = 0
+    let mut t: i32 = 0
+    while t < ins[0].tuple_count {
+        let base: i32 = ins[0].tuple_offs[t]
+        if ins[0].tuple_offs[t + 1] - base != nprov {
+            db_set_err(db, "wrong number of values")
+            mem_free(map as ptr<void>)
+            return 1
+        }
+        let mut row: Row = row_alloc(ncols)
+        let mut c0: i32 = 0
+        while c0 < ncols {
+            row.cells[c0] = v_null()
+            c0 = c0 + 1
+        }
+        let mut j: i32 = 0
+        while j < nprov {
+            let mut vv: Value = ins[0].vals[base + j]
+            if ins[0].val_exprs[base + j] >= 0 {
+                let eidx: i32 = ins[0].val_exprs[base + j]
+                if expr_has_col(p, eidx) == 1 {
+                    db_set_err(db, "no such column")
+                    row_free(&row)
+                    mem_free(map as ptr<void>)
+                    return 1
+                }
+                vv = eval_expr(p, row, eidx)
+            }
+            row.cells[map[j]] = vv
+            j = j + 1
+        }
+        row.rowid = 0
+        let mut zrow: Row = Row { cells: null, cap: 0, rowid: 0 }
+        let trc: i32 = fire_triggers(db, ti, TRG_EV_INSERT, TRG_INSTEAD, 1, row, 0, zrow, null, 0)
+        row_free(&row)
+        if trc == RAISE_IGNORE {
+            t = t + 1
+            continue
+        }
+        if trc != 0 {
+            mem_free(map as ptr<void>)
+            return trc
+        }
+        t = t + 1
+    }
+    mem_free(map as ptr<void>)
+    return rc
+}
+
+# INSTEAD OF UPDATE on a view: for every materialized row matching the WHERE,
+# run the trigger with OLD = the row and NEW = the row after the SET list.
+function exec_update_view(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i32 {
+    if view_has_instead(db, u[0].table.b, TRG_EV_UPDATE) == 0 {
+        db_set_err(db, "cannot modify " + u[0].table.b + " because it is a view")
+        return 1
+    }
+    if materialize_view(db, p, u[0].table.b) != 0 {
+        return 1
+    }
+    let ti: i32 = find_table(db, u[0].table.b)
+    if ti < 0 {
+        db_set_err(db, "no such table")
+        return 1
+    }
+    let ncols: i32 = db[0].tables[ti].col_count
+    let mut map: ptr<i32> = i32arr_alloc(u[0].col_count)
+    let mut j: i32 = 0
+    while j < u[0].col_count {
+        let mut found: i32 = 0
+        let mut k: i32 = 0
+        while k < ncols {
+            if buf_eq_ci(u[0].colnames[j].b, db[0].tables[ti].cols[k].name.b) == 1 {
+                map[j] = k
+                found = 1
+                break
+            }
+            k = k + 1
+        }
+        if found == 0 {
+            mem_free(map as ptr<void>)
+            db_set_err(db, "no such column")
+            return 1
+        }
+        if resolve_expr_cols(p, db, ti, u[0].exprs[j]) != 0 {
+            mem_free(map as ptr<void>)
+            return 1
+        }
+        j = j + 1
+    }
+    if u[0].has_where == 1 and resolve_expr_cols(p, db, ti, u[0].where_expr) != 0 {
+        mem_free(map as ptr<void>)
+        return 1
+    }
+    let mut r: i32 = 0
+    while r < db[0].tables[ti].row_count {
+        let row: Row = db[0].tables[ti].rows[r]
+        if u[0].has_where == 1 {
+            let wv: Value = eval_expr(p, row, u[0].where_expr)
+            if v_truth(wv) == 0 {
+                r = r + 1
+                continue
+            }
+        }
+        let mut newrow: Row = row_clone(row, ncols)
+        let mut j2: i32 = 0
+        while j2 < u[0].col_count {
+            newrow.cells[map[j2]] = eval_expr(p, row, u[0].exprs[j2])
+            j2 = j2 + 1
+        }
+        let mut zrow: Row = Row { cells: null, cap: 0, rowid: 0 }
+        let trc: i32 = fire_triggers(db, ti, TRG_EV_UPDATE, TRG_INSTEAD, 1, newrow, 1, row, u[0].colnames, u[0].col_count)
+        row_free(&newrow)
+        if trc != 0 and trc != RAISE_IGNORE {
+            mem_free(map as ptr<void>)
+            return trc
+        }
+        r = r + 1
+    }
+    mem_free(map as ptr<void>)
+    return 0
+}
+
+# INSTEAD OF DELETE on a view: for every materialized row matching the WHERE,
+# run the trigger with OLD = the row.
+function exec_delete_view(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i32 {
+    if view_has_instead(db, d[0].table.b, TRG_EV_DELETE) == 0 {
+        db_set_err(db, "cannot modify " + d[0].table.b + " because it is a view")
+        return 1
+    }
+    if materialize_view(db, p, d[0].table.b) != 0 {
+        return 1
+    }
+    let ti: i32 = find_table(db, d[0].table.b)
+    if ti < 0 {
+        db_set_err(db, "no such table")
+        return 1
+    }
+    if d[0].has_where == 1 and resolve_expr_cols(p, db, ti, d[0].where_expr) != 0 {
+        return 1
+    }
+    let mut r: i32 = 0
+    while r < db[0].tables[ti].row_count {
+        let row: Row = db[0].tables[ti].rows[r]
+        if d[0].has_where == 1 {
+            let wv: Value = eval_expr(p, row, d[0].where_expr)
+            if v_truth(wv) == 0 {
+                r = r + 1
+                continue
+            }
+        }
+        let mut zrow: Row = Row { cells: null, cap: 0, rowid: 0 }
+        let trc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_INSTEAD, 0, zrow, 1, row, null, 0)
+        if trc != 0 and trc != RAISE_IGNORE {
+            return trc
+        }
+        r = r + 1
+    }
+    return 0
+}
+
+# ============================================================================
 # Views (milestone 8)
 # ============================================================================
 
@@ -4916,7 +5895,7 @@ export function db_run(db: ptr<Database>, sql: string, res: ptr<ResultBuf>, nres
             # this statement: everything from here on is dropped when it ends
             db[0].temp_start = db[0].table_count
             let mut is_write: i32 = 0
-            if s.kind == ST_CREATE or s.kind == ST_DROP or s.kind == ST_INSERT or s.kind == ST_UPDATE or s.kind == ST_DELETE or s.kind == ST_CREATE_INDEX or s.kind == ST_DROP_INDEX or s.kind == ST_CREATE_VIEW or s.kind == ST_DROP_VIEW or s.kind == ST_ALTER {
+            if s.kind == ST_CREATE or s.kind == ST_DROP or s.kind == ST_INSERT or s.kind == ST_UPDATE or s.kind == ST_DELETE or s.kind == ST_CREATE_INDEX or s.kind == ST_DROP_INDEX or s.kind == ST_CREATE_VIEW or s.kind == ST_DROP_VIEW or s.kind == ST_ALTER or s.kind == ST_CREATE_TRIGGER or s.kind == ST_DROP_TRIGGER {
                 is_write = 1
             }
             if is_write == 1 and db[0].txn == 1 {
@@ -5101,6 +6080,18 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].create_view.sql as ptr<void>)
     s[0].create_view.sql = null
     s[0].create_view.sql_len = 0
+    mem_free(s[0].insert.val_exprs as ptr<void>)
+    s[0].insert.val_exprs = null
+    s[0].insert.val_expr_cap = 0
+    mem_free(s[0].trigger.of_cols as ptr<void>)
+    s[0].trigger.of_cols = null
+    s[0].trigger.of_cap = 0
+    mem_free(s[0].trigger.sql as ptr<void>)
+    s[0].trigger.sql = null
+    s[0].trigger.sql_len = 0
+    mem_free(s[0].trigger.body as ptr<void>)
+    s[0].trigger.body = null
+    s[0].trigger.body_len = 0
 }
 
 export function zero_stmt() -> Stmt {
@@ -5132,7 +6123,7 @@ export function zero_stmt() -> Stmt {
             cte_count: 0, cte_names: null, cte_subs: null, cte_cap: 0, cte_subs_cap: 0,
             set_count: 0, set_ops: null, set_ops_cap: 0, set_subs: null, set_subs_cap: 0
         },
-        drop: DropStmt { table: NameBuf { b: [] } },
+        drop: DropStmt { table: NameBuf { b: [] }, if_not_exists: 0 },
         update: UpdateStmt {
             table: NameBuf { b: [] }, col_count: 0, colnames: null, exprs: null, col_cap: 0,
             has_where: 0, where_expr: 0
@@ -5152,6 +6143,12 @@ export function zero_stmt() -> Stmt {
                 pk_rowid: 0, unique: 0, has_default: 0, dflt_lit: 0, dflt: NameBuf { b: [] }
             },
             chk: NameBuf { b: [] }
+        },
+        trigger: TriggerStmt {
+            name: NameBuf { b: [] }, table: NameBuf { b: [] },
+            timing: 0, event: 0, of_count: 0, of_cols: null, of_cap: 0,
+            has_when: 0, when_expr: 0, if_not_exists: 0, sql: null, sql_len: 0,
+            body: null, body_len: 0
         }
     }
 }

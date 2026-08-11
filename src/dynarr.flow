@@ -19,19 +19,20 @@ import sqlite.tokenizer { Token }
 import sqlite.ast { Expr, ColDef, NameBuf, SelCol }
 
 # ---- struct sizes (must match the generated C; verify on struct changes) ----
-export const SZ_VALUE: i64 = 96
+export const SZ_VALUE: i64 = 544
 export const SZ_ROW: i64 = 24
 export const SZ_COLDEF: i64 = 284
 export const SZ_NAMEBUF: i64 = 128
 export const SZ_SELCOL: i64 = 268
 export const SZ_TOKEN: i64 = 144
-export const SZ_EXPR: i64 = 376
+export const SZ_EXPR: i64 = 824
 export const SZ_INSTR: i64 = 16
-export const SZ_AGGACC: i64 = 128
+export const SZ_AGGACC: i64 = 576
 export const SZ_TABLE: i64 = 216
 export const SZ_INDEX: i64 = 296
 export const SZ_SELECT: i64 = 248
 export const SZ_VIEW: i64 = 152
+export const SZ_TRIGGER: i64 = 304
 export const SZ_RBUF: i64 = 16
 
 # free a heap block (null-safe)

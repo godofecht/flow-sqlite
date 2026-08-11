@@ -20,6 +20,7 @@
 import sqlite.value {
     Value, v_null, v_int, v_real, v_compare, v_truth,
     v_like, v_glob, v_cast, v_scalar_apply, v_scalar_concat, buf_eq_ci,
+    apply_affinity, aff_dominate, AFF_NONE,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL
 }
 import sqlite.dbtypes {
@@ -38,7 +39,7 @@ import sqlite.ast {
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
-    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2
+    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE
 }
 import sqlite.dynarr {
     valarr_alloc, valarr_grow, i32arr_grow, i32arr_alloc, mem_free,
@@ -274,7 +275,9 @@ export struct Vm {
     dists: ptr<ptr<Value> >,
     dist_caps: ptr<i32>,
     dist_cnt: ptr<i32>,
-    dist_meta_cap: i32
+    dist_meta_cap: i32,
+    raise_kind: i32     # RAISE_* when a trigger-body RAISE() evaluated
+    raise_msg: array<u8, 128>   # optional RAISE(..., 'message') text
 }
 
 function emit(prog: ptr<Program>, op: i32, p1: i32, p2: i32, p3: i32) -> i32 {
@@ -452,6 +455,18 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
             }
             return emit(prog, OP_AGG_FINAL, prog[0].aggfnc[slot], slot, 0)
         }
+        # RAISE: the action is carried in p3; the optional message argument
+        # is pushed (p2 = 1) so the VM can propagate it
+        if e.fnc == FN_RAISE {
+            if e.left >= 0 and emit_expr(p, prog, aggmap, e.left, ctx) != 0 {
+                return 1
+            }
+            let mut ra: i32 = 0
+            if e.left >= 0 {
+                ra = 1
+            }
+            return emit(prog, OP_SCALAR, e.fnc, ra, e.op)
+        }
         # scalar function: push its arguments, then OP_SCALAR (p2 = arg count)
         if e.right >= 0 and emit_expr(p, prog, aggmap, e.right, ctx) != 0 {
             return 1
@@ -482,7 +497,26 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
         if e.op == OP_LIKE {
             return emit(prog, OP_LIKE, e.lit.i as i32, 0, 0)
         }
-        # arithmetic/comparison/logic opcodes reuse the AST OP_* values
+        # comparison opcodes carry the comparison affinity in p2 (SQLite
+        # datatype3 rule 2: a column operand's affinity is applied to the
+        # other operand before comparing; none when neither side is a column
+        # directly). The affinity was stored on EX_COLUMN nodes by
+        # resolve_expr_cols_multi.
+        if e.op == OP_EQ or e.op == OP_NE or e.op == OP_LT or e.op == OP_LE or e.op == OP_GT or e.op == OP_GE or e.op == OP_IS or e.op == OP_ISNOT {
+            let le: Expr = p[0].arena[e.left]
+            let re: Expr = p[0].arena[e.right]
+            # SQLite comparison affinity: the dominant of the two operands'
+            # column affinities (numeric-class > TEXT > none)
+            let mut aff: i32 = AFF_NONE
+            if le.kind == EX_COLUMN {
+                aff = le.op
+            }
+            if re.kind == EX_COLUMN {
+                aff = aff_dominate(aff, re.op)
+            }
+            return emit(prog, e.op, 0, aff, 0)
+        }
+        # arithmetic/logic opcodes reuse the AST OP_* values
         return emit(prog, e.op, 0, 0, 0)
     }
     if e.kind == EX_CAST {
@@ -578,9 +612,18 @@ function emit_case(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
             mem_free(end_jumps as ptr<void>)
             return 1
         }
-        if e.left >= 0 and emit(prog, OP_EQ, 0, 0, 0) != 0 {
-            mem_free(end_jumps as ptr<void>)
-            return 1
+        if e.left >= 0 {
+            # simple CASE compares the base expr to the WHEN value with the
+            # base's column affinity, like any other comparison
+            let be: Expr = p[0].arena[e.left]
+            let mut case_aff: i32 = AFF_NONE
+            if be.kind == EX_COLUMN {
+                case_aff = be.op
+            }
+            if emit(prog, OP_EQ, 0, case_aff, 0) != 0 {
+                mem_free(end_jumps as ptr<void>)
+                return 1
+            }
         }
         # if the condition holds, skip to the result; else to the next WHEN
         let cond_true: i32 = prog[0].n_instr
@@ -1420,8 +1463,15 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
         # plus OP_MOD (17) and OP_CONCAT (18, after the LIKE/GLOB/IS block);
         # checked first since expression-heavy queries issue them most
         if (op >= OP_ADD and op <= OP_OR) or op == OP_MOD or op == OP_CONCAT {
-            let r: Value = stk_pop(vm)
-            let l: Value = stk_pop(vm)
+            let mut r: Value = stk_pop(vm)
+            let mut l: Value = stk_pop(vm)
+            # comparison opcodes carry the comparison affinity in p2: apply it
+            # to both operands (SQLite applies the column's affinity to the
+            # whole comparison; the column side is already conformed)
+            if ins.p2 != AFF_NONE {
+                l = apply_affinity(l, ins.p2)
+                r = apply_affinity(r, ins.p2)
+            }
             stk_push(vm, vm_binary(op, l, r))
             vm[0].pc = vm[0].pc + 1
             continue
@@ -1429,14 +1479,18 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
         # LIKE / GLOB / IS / IS NOT are binary opcodes 13-16, handled here
         # (not by vm_binary, which stops at OP_OR)
         if op == OP_LIKE or op == OP_GLOB or op == OP_IS or op == OP_ISNOT {
-            let r: Value = stk_pop(vm)
-            let l: Value = stk_pop(vm)
+            let mut r: Value = stk_pop(vm)
+            let mut l: Value = stk_pop(vm)
             if op == OP_LIKE {
                 stk_push(vm, v_like(l, r, ins.p2))
             } elif op == OP_GLOB {
                 stk_push(vm, v_glob(l, r))
             } elif op == OP_IS or op == OP_ISNOT {
                 # IS / IS NOT treat NULL as a value: NULL IS NULL = 1
+                if ins.p2 != AFF_NONE {
+                    l = apply_affinity(l, ins.p2)
+                    r = apply_affinity(r, ins.p2)
+                }
                 if l.t == TYPE_NULL and r.t == TYPE_NULL {
                     if op == OP_IS {
                         stk_push(vm, v_int(1))
@@ -1725,6 +1779,27 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             stk_push(vm, v_cast(v, ins.p1))
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_SCALAR {
+            # RAISE() — the action is in p3, optional message in p2 args
+            if ins.p1 == FN_RAISE {
+                vm[0].raise_kind = ins.p3
+                if ins.p2 >= 1 {
+                    let mv: Value = stk_pop(vm)
+                    if mv.t == TYPE_TEXT {
+                        let mut mn: i32 = mv.tlen
+                        if mn > 127 {
+                            mn = 127
+                        }
+                        let mut m2: i32 = 0
+                        while m2 < mn {
+                            vm[0].raise_msg[m2] = mv.txt[m2]
+                            m2 = m2 + 1
+                        }
+                        vm[0].raise_msg[mn] = 0
+                    }
+                }
+                vm[0].pc = vm[0].pc + 1
+                continue
+            }
             # arguments were pushed in order arg1, arg2, arg3; p2 = arg count
             let mut c: Value = v_null()
             let mut b: Value = v_null()
@@ -1928,8 +2003,21 @@ export function exec_select_vdbe_r(db: ptr<Database>, p: ptr<Parser>, sel: Selec
         program_free(&prog)
         return 1
     }
-    let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0, dists: null, dist_caps: null, dist_cnt: null, dist_meta_cap: 0 }
+    let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0, dists: null, dist_caps: null, dist_cnt: null, dist_meta_cap: 0, raise_kind: 0, raise_msg: [] }
     let rc: i32 = vdbe_run_r(db, ti, &prog, &vm, res, nres, restr, nrestr)
+    if vm.raise_kind != 0 {
+        # propagate a trigger-body RAISE() to the caller (the trigger runner
+        # reads it off the parser), including the optional message
+        p[0].raise_kind = vm.raise_kind
+        if vm.raise_msg[0] != 0 {
+            let mut rm: i32 = 0
+            while rm < 128 and vm.raise_msg[rm] != 0 {
+                p[0].raise_msg[rm] = vm.raise_msg[rm]
+                rm = rm + 1
+            }
+            p[0].raise_msg[rm] = 0
+        }
+    }
     program_free(&prog)
     vm_free(&vm)
     return rc
