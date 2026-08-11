@@ -1730,7 +1730,57 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "SELECT * FROM m15a LEFT JOIN m15b ON m15b.y = m15c.w, m15c", "ON may not reference tables to its right")
     total = total + 1
-    pass = pass + run_check_err(dbp, "SELECT * FROM m15a RIGHT JOIN m15b ON 1", "RIGHT JOIN is rejected")
+
+    # ---- M16: RIGHT / FULL OUTER JOIN (flip semantics) ----
+    header("")
+    header("M16: RIGHT / FULL OUTER JOIN (flips, chains, aggregates):")
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m16a(x INTEGER, p TEXT)", "m16 create a")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m16a VALUES (1,'a1'),(2,'a2'),(3,'a3')", "m16 insert a")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m16b(y INTEGER, q TEXT)", "m16 create b")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m16b VALUES (2,'b2'),(4,'b4')", "m16 insert b")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a RIGHT JOIN m16b ON m16a.x = m16b.y", 2, "right join keeps every right row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a RIGHT JOIN m16b ON m16a.x = m16b.y WHERE m16a.x IS NULL", 1, "right join pads unmatched right row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a RIGHT JOIN m16b ON m16a.x = 99", 2, "no match pads every right row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a RIGHT JOIN m16b", 6, "RIGHT JOIN without ON is a cross join")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a FULL JOIN m16b ON m16a.x = m16b.y", 4, "full join keeps both unmatched sides")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a FULL JOIN m16b ON m16a.x = m16b.y WHERE m16b.y IS NULL", 2, "full join pads unmatched left rows")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a FULL JOIN m16b ON m16a.x = m16b.y WHERE m16a.x IS NULL", 1, "full join pads unmatched right row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a FULL JOIN m16b ON m16a.x = m16b.y WHERE m16a.x IS NULL AND m16b.y IS NULL", 0, "no all-null row in a full join")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a FULL JOIN m16b", 6, "FULL JOIN without ON is a cross join")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m16c(z INTEGER)", "m16 create c")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m16c VALUES (3),(5)", "m16 insert c")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a RIGHT JOIN m16b ON m16a.x = m16b.y LEFT JOIN m16c ON m16b.y = m16c.z", 2, "flip then LEFT step")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a FULL JOIN m16b ON m16a.x = m16b.y FULL JOIN m16c ON m16b.y = m16c.z", 6, "chained FULL joins emit each row once")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16a RIGHT JOIN m16b ON m16a.x = m16b.y WHERE m16b.y > 2", 1, "WHERE on the driving table")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT SUM(m16b.y) FROM m16a RIGHT JOIN m16b ON m16a.x = m16b.y", 6, "aggregate over a RIGHT JOIN")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT m16b.y, COUNT(m16a.x) AS c FROM m16a RIGHT JOIN m16b ON m16a.x = m16b.y GROUP BY m16b.y) WHERE c = 0", 1, "GROUP BY over a RIGHT JOIN keeps zero groups")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m16d(w INTEGER)", "m16 create d")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m16d VALUES (2)", "m16 insert d")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m16d LEFT JOIN m16a ON m16d.w = m16a.x RIGHT JOIN m16b ON m16a.x = m16b.y", 2, "LEFT result is the flip's left input")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT * FROM m16a RIGHT JOIN m16b ON m16b.y = m16c.z, m16c", "ON may not reference a table to its right")
     total = total + 1
 
     # ---- negative test: dropping then querying must fail ----

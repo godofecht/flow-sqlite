@@ -48,10 +48,13 @@ export const CONFLICT_UPDATE: i32 = 2
 
 # ---- FROM join types (per-entry, parallel to from_tables) ----
 export const JT_INNER: i32 = 0   # comma, INNER JOIN, CROSS JOIN
-# LEFT [OUTER] JOIN: entry keeps its ON in from_on (not folded into WHERE)
-# so the executor can NULL-pad a right side with no match, then apply WHERE
-# (RIGHT / FULL joins are not yet supported)
+# LEFT/RIGHT/FULL [OUTER] JOIN: entry keeps its ON in from_on (not folded
+# into WHERE) so the executor can NULL-pad a side with no match, then apply
+# WHERE. RIGHT/FULL execute as flips: the right table drives and the whole
+# left prefix NULL-pads as a unit on no match (SQLite semantics).
 export const JT_LEFT: i32 = 1
+export const JT_RIGHT: i32 = 2
+export const JT_FULL: i32 = 3
 
 # ---- Compound SELECT set operators (milestone 8) ----
 # A compound select is a flat list of arms: arm 0 is the SelectStmt itself;

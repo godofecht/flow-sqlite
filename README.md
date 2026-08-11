@@ -53,7 +53,18 @@ column, sqlite >= 3.25) with the ordinal-collision guard. The differential
 corpus gained `42_app_workload.sql`, a realistic e-commerce workload
 (users/products/orders/reviews/tags with indexes, revenue rollups, LEFT
 JOIN dashboards, correlated analytics — byte-identical to sqlite3), and
-`43_leftjoin.sql` (LEFT JOIN edge semantics). Milestone 6 (this tag): **expression
+`43_leftjoin.sql` (LEFT JOIN edge semantics). Milestone 16 (this tag): **RIGHT /
+FULL [OUTER] JOIN** — SQLite's flip semantics: the right table drives, the
+entire left input is matched against each right row, unmatched right rows
+NULL-pad the whole left input, and FULL additionally keeps unmatched left
+rows NULL-padded for the right table. Executed by a new flat level-by-level
+join pass (each step consumes one row buffer and produces the next), so a
+flip happens exactly once per join position — a per-row recursion would
+re-materialize and re-emit the whole chain. Chains compose (flip-then-LEFT,
+LEFT-then-flip, FULL over FULL), aggregates/GROUP BY/ORDER BY work over the
+padded set, and the ON clause enforces SQLite's scope rule with the dedicated
+`ON clause references tables to its right` error. The corpus gained
+`44_rightfulljoin.sql`. Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
 SQLite's integer/real semantics), **scalar functions** (`length`, `upper`,
@@ -194,7 +205,7 @@ original CREATE text; this engine does not).
 | Piece | Status |
 |-------|--------|
 | SQL lexer (`src/tokenizer.flow`) | ✅ words, numbers, strings (`''` escapes), operators (`<>`), `--` and `/* */` comments |
-| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON` + `LEFT [OUTER] JOIN .. ON`; **`ALTER TABLE`**: `RENAME TO`, `ADD [COLUMN]`, `RENAME [COLUMN]`, `DROP [COLUMN]`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)`; **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW` |
+| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON` + `LEFT/RIGHT/FULL [OUTER] JOIN .. ON`; **`ALTER TABLE`**: `RENAME TO`, `ADD [COLUMN]`, `RENAME [COLUMN]`, `DROP [COLUMN]`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)`; **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW` |
 | Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; **ALTER TABLE** rewrites catalog rows + row records on disk (with backfill, index retarget/rename, and rowid-safe delete+reinsert row rewrites); SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement); **compound SELECTs** merge arm results left-to-right with sqlite-matching semantics; **views** expand to temp tables on reference |
 | Value system (`src/value.flow`) | ✅ 5 storage classes, type affinity, comparison rules |
 | Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor |
@@ -209,7 +220,7 @@ original CREATE text; this engine does not).
 | Self-test demo (`src/main.flow`) | ✅ **511/511 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
 | **Triggers (`src/engine.flow`)** | ✅ `CREATE/DROP TRIGGER`, BEFORE/AFTER/INSTEAD OF, `NEW`/`OLD`, `WHEN`, `UPDATE OF`, `RAISE(...)`, firing order, recursion limit, persistence |
-| **Differential tests (`tests/`)** | ✅ 43 SQL scripts — 39 hand-written (incl. transactions, indexes, joins, **LEFT JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 44 SQL scripts — 40 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -275,7 +286,7 @@ src/
 │                  # pipeline (GROUP BY / aggregates / ORDER BY / projection)
 ├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
 │                  # stack VM (vdbe_run), accumulator slots, result-buffer sort
-├── main.flow      # self-testing demo (513 checks, incl. joins)
+├── main.flow      # self-testing demo (536 checks, incl. joins)
 ├── repl.flow      # persistent interactive shell
 ├── bench.flow     # VDBE vs tree-walker: result-diff harness + timing table
 ├── persist_write.flow / persist_read.flow  # cross-run persistence demo
@@ -622,7 +633,11 @@ padded row, exactly like SQLite. The outer WHERE applies after padding, so
 `WHERE b.col IS NULL` finds unmatched left rows while the ON condition
 cannot. Chains (`a LEFT JOIN b ON ... LEFT JOIN c`), mixed inner/left, empty
 sides, and ON clauses with scalar subqueries are all output-identical to
-sqlite3. RIGHT and FULL JOIN are still rejected as unsupported (roadmap).
+sqlite3. **RIGHT / FULL [OUTER] JOIN** (milestone 16) run as SQLite flips: a
+flat level-by-level executor drives the right table against the whole left
+input, pads unmatched right rows over the entire left input, and (FULL only)
+keeps unmatched left rows NULL-padded for the right table — so chains emit
+each row exactly once.
 
 ### The on-disk format (SQLite `fileformat2.html`)
 
@@ -745,9 +760,8 @@ tree-walker before timing.
 
 ## Roadmap
 
-- **Join types.** `RIGHT` and `FULL [OUTER] JOIN` (the parser rejects them
-  today; LEFT JOIN is done), ON clauses for inner joins kept out of WHERE
-  (only needed for right/full), and hash-join plans for LEFT joins.
+- **Join plans.** ON clauses for inner joins kept out of WHERE, and
+  hash-join plans for LEFT joins.
 - **Subqueries, continued.** `IN` with multi-column subqueries (row-value
   comparisons), `UPDATE ... FROM` targets, `EXISTS` returning column
   values, and subquery correlation in ORDER BY / LIMIT expressions.

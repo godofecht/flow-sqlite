@@ -4070,6 +4070,10 @@ function gen_left_step(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
     }
     let tbl: Table = db[0].tables[tis[t]]
     let w2: i32 = plen + tbl.col_count
+    let mut jt: i32 = JT_INNER
+    if sel.from_jtype != null {
+        jt = sel.from_jtype[t]
+    }
     let mut matched: i32 = 0
     let mut r: i32 = 0
     while r < tbl.row_count {
@@ -4089,7 +4093,7 @@ function gen_left_step(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
         if t == 0 {
             row.rowid = src.rowid
         }
-        # entry t's ON condition (only LEFT entries carry one; inner entries
+        # entry t's ON condition (outer entries carry one; inner entries
         # have their ON folded into the outer WHERE)
         let mut ok: i32 = 1
         if sel.from_on != null and sel.from_on[t] >= 0 {
@@ -4104,7 +4108,7 @@ function gen_left_step(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
         r = r + 1
     }
     # no match on a LEFT step: emit the prefix NULL-padded for this table
-    if matched == 0 and t > 0 and sel.from_jtype != null and sel.from_jtype[t] == JT_LEFT {
+    if matched == 0 and t > 0 and jt == JT_LEFT {
         let row: Row = row_alloc(w2)
         row.rowid = prefix.rowid
         let mut k: i32 = 0
@@ -4120,6 +4124,225 @@ function gen_left_step(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
         gen_left_step(db, p, sel, tis, ntis, bases, t + 1, row, w2, sel_rows, sel_cap, sel_idx, sel_idx_cap, nsel)
     }
     row_free(&prefix)
+}
+
+# RIGHT / FULL join executor — flat and level-by-level. SQLite executes
+# RIGHT/FULL joins as flips: the right table drives, and the ENTIRE left
+# input (all rows of tables 0..t-1, under their own join semantics) is
+# matched against each right row via the ON condition; a right row with no
+# match keeps its own cells and NULL-pads the whole left input, and a FULL
+# step additionally keeps each unmatched left row NULL-padded for this table.
+# Because a flip depends on the whole intermediate, each step consumes the
+# current row buffer and produces the next, so a flip happens exactly once
+# per join position (a per-row recursion would re-materialize and re-emit
+# the entire chain once per incoming prefix row).
+function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, sel_rows: ptr<ptr<Row> >, sel_cap: ptr<i32>, sel_idx: ptr<ptr<i32> >, sel_idx_cap: ptr<i32>, nsel: ptr<i32>) {
+    # intermediate rows: cur holds the result of tables 0..t-1 (one empty row
+    # to start); each step builds nxt and retires cur
+    let mut cur: ptr<Row> = null
+    let mut curc: i32 = 0
+    let mut ncur: i32 = 0
+    rowarr_grow(&cur, &curc, 1)
+    cur[0] = row_alloc(0)
+    ncur = 1
+    let mut plen: i32 = 0
+    let mut t: i32 = 0
+    while t < ntis {
+        let tbl: Table = db[0].tables[tis[t]]
+        let w2: i32 = plen + tbl.col_count
+        let mut jt: i32 = JT_INNER
+        if sel.from_jtype != null {
+            jt = sel.from_jtype[t]
+        }
+        let mut nxt: ptr<Row> = null
+        let mut nxtc: i32 = 0
+        let mut nnxt: i32 = 0
+        let mut matched: ptr<i32> = i32arr_alloc(ncur)
+        let mut q: i32 = 0
+        while q < ncur {
+            matched[q] = 0
+            q = q + 1
+        }
+        let mut r: i32 = 0
+        # RIGHT / FULL: drive with the right table; ON is evaluated on the
+        # joined row (prefix + right cells)
+        if jt == JT_RIGHT or jt == JT_FULL {
+            while r < tbl.row_count {
+                let src: Row = tbl.rows[r]
+                let mut any: i32 = 0
+                q = 0
+                while q < ncur {
+                    let prow: Row = cur[q]
+                    let row: Row = row_alloc(w2)
+                    row.rowid = prow.rowid
+                    let mut k: i32 = 0
+                    while k < plen {
+                        row.cells[k] = prow.cells[k]
+                        k = k + 1
+                    }
+                    k = 0
+                    while k < tbl.col_count {
+                        row.cells[plen + k] = src.cells[k]
+                        k = k + 1
+                    }
+                    let mut ok: i32 = 1
+                    if sel.from_on != null and sel.from_on[t] >= 0 {
+                        ok = v_truth(eval_expr(p, row, sel.from_on[t]))
+                    }
+                    if ok == 1 {
+                        any = 1
+                        matched[q] = 1
+                        rowarr_grow(&nxt, &nxtc, nnxt + 1)
+                        nxt[nnxt] = row
+                        nnxt = nnxt + 1
+                    } else {
+                        row_free(&row)
+                    }
+                    q = q + 1
+                }
+                if any == 0 {
+                    # preserve this right row: NULL-pad the whole left input
+                    let row: Row = row_alloc(w2)
+                    row.rowid = 0
+                    let mut k: i32 = 0
+                    while k < tbl.col_count {
+                        row.cells[plen + k] = src.cells[k]
+                        k = k + 1
+                    }
+                    rowarr_grow(&nxt, &nxtc, nnxt + 1)
+                    nxt[nnxt] = row
+                    nnxt = nnxt + 1
+                }
+                r = r + 1
+            }
+        }
+        # LEFT: per intermediate row, keep every match, pad on none
+        if jt == JT_LEFT {
+            q = 0
+            while q < ncur {
+                let prow: Row = cur[q]
+                let mut any: i32 = 0
+                r = 0
+                while r < tbl.row_count {
+                    let src: Row = tbl.rows[r]
+                    let row: Row = row_alloc(w2)
+                    row.rowid = prow.rowid
+                    let mut k: i32 = 0
+                    while k < plen {
+                        row.cells[k] = prow.cells[k]
+                        k = k + 1
+                    }
+                    k = 0
+                    while k < tbl.col_count {
+                        row.cells[plen + k] = src.cells[k]
+                        k = k + 1
+                    }
+                    let mut ok: i32 = 1
+                    if sel.from_on != null and sel.from_on[t] >= 0 {
+                        ok = v_truth(eval_expr(p, row, sel.from_on[t]))
+                    }
+                    if ok == 1 {
+                        any = 1
+                        rowarr_grow(&nxt, &nxtc, nnxt + 1)
+                        nxt[nnxt] = row
+                        nnxt = nnxt + 1
+                    } else {
+                        row_free(&row)
+                    }
+                    r = r + 1
+                }
+                if any == 0 {
+                    let row: Row = row_alloc(w2)
+                    row.rowid = prow.rowid
+                    let mut k: i32 = 0
+                    while k < plen {
+                        row.cells[k] = prow.cells[k]
+                        k = k + 1
+                    }
+                    rowarr_grow(&nxt, &nxtc, nnxt + 1)
+                    nxt[nnxt] = row
+                    nnxt = nnxt + 1
+                }
+                q = q + 1
+            }
+        }
+        # INNER (comma / INNER JOIN / CROSS JOIN): keep every ON match
+        if jt == JT_INNER {
+            q = 0
+            while q < ncur {
+                let prow: Row = cur[q]
+                r = 0
+                while r < tbl.row_count {
+                    let src: Row = tbl.rows[r]
+                    let row: Row = row_alloc(w2)
+                    row.rowid = prow.rowid
+                    let mut k: i32 = 0
+                    while k < plen {
+                        row.cells[k] = prow.cells[k]
+                        k = k + 1
+                    }
+                    k = 0
+                    while k < tbl.col_count {
+                        row.cells[plen + k] = src.cells[k]
+                        k = k + 1
+                    }
+                    let mut ok: i32 = 1
+                    if sel.from_on != null and sel.from_on[t] >= 0 {
+                        ok = v_truth(eval_expr(p, row, sel.from_on[t]))
+                    }
+                    if ok == 1 {
+                        rowarr_grow(&nxt, &nxtc, nnxt + 1)
+                        nxt[nnxt] = row
+                        nnxt = nnxt + 1
+                    } else {
+                        row_free(&row)
+                    }
+                    r = r + 1
+                }
+                q = q + 1
+            }
+        }
+        # FULL: every left row that matched no right row also survives
+        if jt == JT_FULL {
+            q = 0
+            while q < ncur {
+                if matched[q] == 0 {
+                    let prow: Row = cur[q]
+                    let row: Row = row_alloc(w2)
+                    row.rowid = prow.rowid
+                    let mut k: i32 = 0
+                    while k < plen {
+                        row.cells[k] = prow.cells[k]
+                        k = k + 1
+                    }
+                    rowarr_grow(&nxt, &nxtc, nnxt + 1)
+                    nxt[nnxt] = row
+                    nnxt = nnxt + 1
+                }
+                q = q + 1
+            }
+        }
+        # retire the current buffer
+        q = 0
+        while q < ncur {
+            row_free(&cur[q])
+            q = q + 1
+        }
+        mem_free(cur as ptr<void>)
+        cur = nxt
+        curc = nxtc
+        ncur = nnxt
+        mem_free(matched as ptr<void>)
+        plen = w2
+        t = t + 1
+    }
+    # emit the final rows (WHERE applies inside join_emit_row)
+    let mut i: i32 = 0
+    while i < ncur {
+        join_emit_row(db, p, sel, cur[i], sel_rows, sel_cap, sel_idx, sel_idx_cap, nsel)
+        i = i + 1
+    }
+    mem_free(cur as ptr<void>)
 }
 
 # hash join: build a hash table over the inner table's join-key column (table
@@ -4241,13 +4464,21 @@ export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
     let mut sel_idx: ptr<i32> = null
     let mut sel_idx_cap: i32 = 0
     let mut nsel: i32 = 0
-    # a LEFT JOIN cannot use the 2-table equi-join hash path (the ON must be
-    # applied per-step before NULL-padding), so check for any outer entry
+    # LEFT / RIGHT / FULL joins cannot use the 2-table equi-join hash path
+    # (the ON must be applied per-step before NULL-padding), so check for any
+    # outer entry; a RIGHT or FULL join also switches the executor to the
+    # flat level-by-level pass (flips are one-shot barriers)
     let mut has_outer: i32 = 0
+    let mut has_rightfull: i32 = 0
     let mut jt: i32 = 0
-    while jt < ntis and has_outer == 0 {
-        if sel.from_jtype != null and sel.from_jtype[jt] == JT_LEFT {
+    while jt < ntis {
+        if sel.from_jtype != null and (sel.from_jtype[jt] == JT_LEFT or
+           sel.from_jtype[jt] == JT_RIGHT or sel.from_jtype[jt] == JT_FULL) {
             has_outer = 1
+        }
+        if sel.from_jtype != null and (sel.from_jtype[jt] == JT_RIGHT or
+           sel.from_jtype[jt] == JT_FULL) {
+            has_rightfull = 1
         }
         jt = jt + 1
     }
@@ -4281,7 +4512,9 @@ export function exec_select_join(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
         }
         mem_free(ends as ptr<void>)
     }
-    if has_outer == 1 {
+    if has_rightfull == 1 {
+        gen_outer_flat(db, p, sel, tis, ntis, bases, &sel_rows, &sel_cap, &sel_idx, &sel_idx_cap, &nsel)
+    } elif has_outer == 1 {
         gen_left_rows(db, p, sel, tis, ntis, bases, &sel_rows, &sel_cap, &sel_idx, &sel_idx_cap, &nsel)
     } elif hashed == 0 {
         gen_nested_rows(db, p, sel, tis, ntis, bases, &sel_rows, &sel_cap, &sel_idx, &sel_idx_cap, &nsel)

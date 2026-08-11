@@ -22,7 +22,7 @@ import sqlite.ast {
     SelectStmt, DropStmt, CreateIndexStmt, DropIndexStmt, Stmt, AlterStmt,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
-    ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER, JT_INNER, JT_LEFT,
+    ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER, JT_INNER, JT_LEFT, JT_RIGHT, JT_FULL,
     ALTER_RENAME_TABLE, ALTER_ADD_COLUMN, ALTER_RENAME_COLUMN, ALTER_DROP_COLUMN,
     OR_NONE, OR_REPLACE, OR_IGNORE, OR_ABORT, OR_FAIL, OR_ROLLBACK,
     CONFLICT_NONE, CONFLICT_NOTHING, CONFLICT_UPDATE,
@@ -2856,11 +2856,17 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             if p_kw(p, "LEFT") == 1 or p_kw(p, "RIGHT") == 1 or p_kw(p, "FULL") == 1 {
                 let mut jt: i32 = JT_LEFT
                 if p_kw(p, "LEFT") == 1 {
+                    jt = JT_LEFT
+                    p_advance(p)
+                    p_accept_kw(p, "OUTER")
+                } elif p_kw(p, "RIGHT") == 1 {
+                    jt = JT_RIGHT
                     p_advance(p)
                     p_accept_kw(p, "OUTER")
                 } else {
-                    p_set_err(p, "RIGHT/FULL JOIN not supported")
-                    return 0
+                    jt = JT_FULL
+                    p_advance(p)
+                    p_accept_kw(p, "OUTER")
                 }
                 if p_accept_kw(p, "JOIN") == 0 {
                     p_set_err(p, "expected JOIN")
