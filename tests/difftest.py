@@ -7,9 +7,11 @@ different row counts, different error behavior) fails the run.
 
 Engines
 -------
-* flow-sqlite: the compiled REPL binary (~/flow/build/repl), run against a
-  fresh repl.db (the REPL reloads that file, so deleting it per script gives a
-  clean start). The binary is rebuilt when any src/*.flow is newer.
+* flow-sqlite: the compiled REPL binary (build/repl in this repo, rebuilt
+  whenever any src/*.flow is newer), run against a fresh repl.db (the REPL
+  reloads that file, so deleting it per script gives a clean start). The build
+  is hermetic (Python transpiler + clang into build/, not the shared
+  ~/flow/build dir), so concurrent builds elsewhere can't collide with it.
 * sqlite3: the system CLI with `-header` on `:memory:` (list mode is the
   default pipe-separated output; NULL renders as the empty string, matching
   the flow REPL).
@@ -33,7 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPUS = os.path.join(ROOT, "tests", "corpus")
 REPL_SRC = os.path.join(ROOT, "src", "repl.flow")
 FLOW = os.environ.get("FLOW", os.path.expanduser("~/flow/flow"))
-BUILD = os.path.join(os.path.expanduser("~/flow"), "build", "repl")
+BUILD = os.path.join(ROOT, "build", "repl")
 SQLITE3 = os.environ.get("SQLITE3", "sqlite3")
 DB = os.path.join(ROOT, "repl.db")
 
@@ -138,19 +140,30 @@ def canon_sqlite(out: str):
 # ---------------------------------------------------------------------------
 # Engine runners
 # ---------------------------------------------------------------------------
+def _build_hermetic():
+    """Build the REPL into build/ via the Python transpiler + clang.
+
+    Deliberately avoids the shared ~/flow/build dir and the `flow run`
+    launcher: a concurrent build elsewhere on the machine cannot clobber this
+    build, and the binary provably comes from this checkout's own tree.
+    """
+    build_dir = os.path.dirname(BUILD)
+    os.makedirs(build_dir, exist_ok=True)
+    c_path = BUILD + ".c"
+    flow_src = os.path.join(os.path.dirname(FLOW), "src")
+    env = dict(os.environ, PYTHONPATH=flow_src)
+    print("building flow REPL binary...")
+    subprocess.run([sys.executable, "-m", "flow.transpiler", REPL_SRC, "--c", "--lenient", "-o", c_path],
+                   cwd=ROOT, check=True, env=env, capture_output=True, text=True)
+    subprocess.run(["clang", "-std=c11", "-O2", "-Wno-everything", "-lm", c_path, "-o", BUILD],
+                   check=True, capture_output=True, text=True)
+
+
 def ensure_built():
-    if not os.path.exists(BUILD):
-        print("building flow REPL binary...")
-        subprocess.run([FLOW, "run", REPL_SRC], cwd=ROOT, check=True,
-                       env=dict(os.environ, FLOW_HOST="python"),
-                       capture_output=True, text=True)
-        return
     newest = max(os.path.getmtime(p) for p in glob.glob(os.path.join(ROOT, "src", "*.flow")))
-    if os.path.getmtime(BUILD) < newest:
-        print("rebuilding flow REPL binary (src changed)...")
-        subprocess.run([FLOW, "run", REPL_SRC], cwd=ROOT, check=True,
-                       env=dict(os.environ, FLOW_HOST="python"),
-                       capture_output=True, text=True)
+    if os.path.exists(BUILD) and os.path.getmtime(BUILD) >= newest:
+        return
+    _build_hermetic()
 
 
 def run_flow(sql: str) -> str:
@@ -195,6 +208,9 @@ def main(argv):
     scripts = sorted(glob.glob(os.path.join(CORPUS, "*.sql")))
     if only:
         scripts = [s for s in scripts if os.path.basename(s) in only]
+    if not scripts:
+        print("FAIL: no corpus scripts found under tests/corpus/ (0-script run is never a pass)")
+        return 1
     total = failed = known = 0
     for path in scripts:
         sql = open(path).read()

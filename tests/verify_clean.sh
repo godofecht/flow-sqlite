@@ -25,7 +25,10 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FLOW_BIN="${FLOW:-$HOME/flow/flow}"
 REF="${1:-$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null || echo HEAD)}"
-WORK="$(mktemp -d /tmp/flow-sqlite-verify.XXXXXX)"
+# Neutral temp prefix: on shared machines other agents' test suites have been
+# seen cleaning dirs matching this repo's name under /tmp. Use an anonymous
+# prefix so a concurrent cleanup cannot delete the clone mid-verify.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/fsqverify.XXXXXX")"
 
 # use coreutils timeout when present so a stalled build/corpus can't hang
 TIMEOUT=""
@@ -62,21 +65,33 @@ if [ -n "$(git status --porcelain)" ]; then
     fail "dirty tree after checkout"
 fi
 
-# Force a rebuild from THIS tree. The launcher skips recompiling when the
-# cached ~/flow/build binary is newer than the sources; without the touch a
-# checkout of an older tag could silently run a newer milestone's binary.
+# Force a rebuild from THIS tree: the hermetic build below always compiles,
+# but touching keeps every file's mtime newer than any stale cached binary in
+# case a later step reverts to the shared ~/flow/build launcher.
 find src -name '*.flow' -exec touch {} +
 
 echo "==> self-test demo (src/main.flow)"
-$TIMEOUT env FLOW_HOST=python "$FLOW_BIN" run src/main.flow > main.log 2>&1
-MAIN_RC=$?
-RESULT="$(grep -E 'RESULT: [0-9]+/[0-9]+ checks passed' main.log | tail -1)"
-if [ $MAIN_RC -eq 0 ] && [ -n "$RESULT" ]; then
-    echo "    $RESULT"
-else
-    echo "    self-test failed (rc=$MAIN_RC)"
+# Hermetic build: Python transpiler + clang into build/ (not the shared
+# ~/flow/build dir), so a concurrent build elsewhere on the machine cannot
+# clobber this run and the binary provably comes from this checkout's tree.
+FLOW_SRC="$(dirname "$FLOW_BIN")/src"
+mkdir -p build
+if ! $TIMEOUT env PYTHONPATH="$FLOW_SRC" python3 -m flow.transpiler src/main.flow --c --lenient -o build/main.c > main.log 2>&1 \
+    || ! $TIMEOUT clang -std=c11 -O2 -Wno-everything -lm build/main.c -o build/main >> main.log 2>&1; then
+    echo "    self-test build failed"
     tail -5 main.log
     fail "self-test"
+else
+    $TIMEOUT ./build/main > main.log 2>&1
+    MAIN_RC=$?
+    RESULT="$(grep -E 'RESULT: [0-9]+/[0-9]+ checks passed' main.log | tail -1)"
+    if [ $MAIN_RC -eq 0 ] && [ -n "$RESULT" ]; then
+        echo "    $RESULT"
+    else
+        echo "    self-test failed (rc=$MAIN_RC)"
+        tail -5 main.log
+        fail "self-test"
+    fi
 fi
 
 echo "==> differential corpus (tests/difftest.py)"
@@ -93,6 +108,13 @@ else
         echo "    corpus failed (rc=$DIFF_RC): ${SUMMARY:-no summary}"
         tail -5 diff.log
         fail "corpus"
+    fi
+    # interference check: if anything external deleted files from the clone
+    # during the run (seen on shared machines), fail loudly instead of
+    # trusting a truncated corpus
+    NSCRIPTS2="$(ls tests/corpus/*.sql 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "${NSCRIPTS2:-0}" -lt "$NSCRIPTS" ]; then
+        fail "interference detected: corpus scripts vanished during difftest ($NSCRIPTS -> ${NSCRIPTS2:-0})"
     fi
 fi
 
