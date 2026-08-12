@@ -87,6 +87,32 @@ export const EX_ROW: i32 = 10   # a parenthesized row value (a, b, ...) used as
                                 # subquery), where left = first element expr
                                 # and the chain is: left = element, right =
                                 # next EX_ROW node (-1 ends), col = width
+export const EX_WIN: i32 = 11   # a window function call (aggregate or
+                                # ranking/value function with an OVER clause).
+                                # right = arg 1, col = arg 2, left = arg 3;
+                                # op = index into Parser.wins (the WinSpec);
+                                # the fnc field keeps the underlying
+                                # function code (FN_*)
+
+# ---- Window frame codes (WinSpec.start_kind / end_kind) ----
+export const WF_UNBOUNDED_PRECEDING: i32 = 0
+export const WF_OFFSET_PRECEDING: i32 = 1
+export const WF_CURRENT_ROW: i32 = 2
+export const WF_OFFSET_FOLLOWING: i32 = 3
+export const WF_UNBOUNDED_FOLLOWING: i32 = 4
+
+# ---- Window function codes (fnc >= 200 are window-only) ----
+export const FN_ROW_NUMBER: i32 = 200
+export const FN_RANK: i32 = 201
+export const FN_DENSE_RANK: i32 = 202
+export const FN_NTILE: i32 = 203
+export const FN_LAG: i32 = 204
+export const FN_LEAD: i32 = 205
+export const FN_FIRST_VALUE: i32 = 206
+export const FN_LAST_VALUE: i32 = 207
+export const FN_NTH_VALUE: i32 = 208
+export const FN_CUME_DIST: i32 = 209
+export const FN_PERCENT_RANK: i32 = 210
 
 # EX_SUBQ modes (stored in Expr.op)
 export const SUBQ_VALUE: i32 = 1   # scalar: first row / first column (NULL if empty)
@@ -191,6 +217,30 @@ export struct Expr {
 # EX_COLUMN node with ti = -(depth + 1). (Defined here, not dbtypes.flow,
 # because the Parser struct in parser.flow references it and parser cannot
 # import dbtypes without a module cycle.)
+#
+# a window specification (one OVER (...) clause). Partition and ORDER BY
+# expression lists are arena indices (parser-owned heap arrays, freed with the
+# parser). The default frame is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT
+# ROW when the window has an ORDER BY, else RANGE BETWEEN UNBOUNDED PRECEDING
+# AND UNBOUNDED FOLLOWING; frame_set marks an explicit frame clause.
+export struct WinSpec {
+    part_count: i32,
+    part_exprs: ptr<i32>,
+    part_cap: i32,
+    order_count: i32,
+    order_exprs: ptr<i32>,
+    order_descs: ptr<i32>,
+    order_nulls: ptr<i32>,   # per-term NULLS override: 0 = default, 1 = FIRST, 2 = LAST
+    order_nulls_cap: i32,
+    order_cap: i32,
+    frame_set: i32,      # 1 if an explicit ROWS/RANGE frame was given
+    frame_rows: i32,     # 1 = ROWS mode, 0 = RANGE mode
+    start_kind: i32,     # WF_* code of the frame start boundary
+    start_expr: i32,     # arena index of the offset expr (-1 if none)
+    end_kind: i32,       # WF_* code of the frame end boundary
+    end_expr: i32        # arena index of the offset expr (-1 if none)
+}
+
 export struct CorrFrame {
     ntis: i32,
     tis: ptr<i32>,          # heap copies (owned by the frame)
@@ -313,6 +363,9 @@ export struct SelectStmt {
     order_exprs: ptr<i32>,
     order_descs: ptr<i32>,
     order_cap: i32,
+    has_window: i32,      # 1 if any expression in this select (projection or
+                          # ORDER BY, including inside subqueries) contains an
+                          # EX_WIN node; set by parse, enforced by resolve
     has_limit: i32,
     limit: i64,
     has_offset: i32,

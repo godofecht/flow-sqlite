@@ -1890,6 +1890,59 @@ function main() -> i32 {
     pass = pass + run_check_err(dbp, "UPDATE m17t SET v = m17u.w FROM m17u WHERE m17u.k = m17t.k RETURNING m17u.w", "update from returning hides from columns")
     total = total + 1
 
+    # ---- milestone 18: window functions ----
+    header("")
+    header("Window functions (milestone 18): OVER clauses, frames, rankings, LAG/LEAD")
+    db_exec(dbp, "CREATE TABLE m18t(g INTEGER, v INTEGER);")
+    db_exec(dbp, "INSERT INTO m18t VALUES (1,10),(1,20),(2,30),(2,40),(2,50);")
+    db_exec(dbp, "CREATE TABLE m18r(v INTEGER);")
+    db_exec(dbp, "INSERT INTO m18r VALUES (10),(10),(20),(30),(30);")
+    db_exec(dbp, "CREATE TABLE m18n(x INTEGER, v INTEGER);")
+    db_exec(dbp, "INSERT INTO m18n VALUES (1,NULL),(2,5),(3,NULL),(4,15);")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT sum(v) OVER () FROM m18t LIMIT 1", 150, "window total over whole set")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT sum(v) OVER (ORDER BY v ROWS UNBOUNDED PRECEDING) FROM m18t ORDER BY v DESC LIMIT 1", 150, "window rows frame unbounded")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT sum(v) OVER (PARTITION BY g) FROM m18t WHERE g = 2 LIMIT 1", 120, "window partition sum")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) OVER (PARTITION BY g) FROM m18t WHERE g = 1 LIMIT 1", 2, "window partition count")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT row_number() OVER (ORDER BY v) FROM m18t ORDER BY v DESC LIMIT 1", 5, "window row_number")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT max(v) OVER (PARTITION BY g) FROM m18t WHERE g = 2 LIMIT 1", 50, "window partition max")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT lag(v,1,-1) OVER (ORDER BY g, v) FROM m18t ORDER BY g, v LIMIT 1", 0 - 1, "window lag default")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT lead(v,1,-1) OVER (ORDER BY g, v) FROM m18t ORDER BY g, v DESC LIMIT 1", 30, "window lead past end")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT v - lag(v) OVER (ORDER BY g, v) FROM m18t WHERE g = 2 ORDER BY v DESC LIMIT 1", 10, "window delta in expression")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT v FROM (SELECT g, v, row_number() OVER (PARTITION BY g ORDER BY v) rn FROM m18t) WHERE rn = 1 AND g = 2", 30, "window in from subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) OVER () FROM m18t GROUP BY g ORDER BY g LIMIT 1", 2, "window over group by")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) OVER () FROM m18t LIMIT 1", 5, "window count all rows")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT v FROM (SELECT v, rank() OVER (ORDER BY v) rk FROM m18r) WHERE rk = 1 ORDER BY v LIMIT 1", 10, "window rank ties")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT v FROM (SELECT v, dense_rank() OVER (ORDER BY v) dr FROM m18r) WHERE dr = 3 ORDER BY v LIMIT 1", 30, "window dense_rank")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT v FROM (SELECT v, ntile(2) OVER (ORDER BY v) nt FROM m18r) WHERE nt = 2 ORDER BY v LIMIT 1", 30, "window ntile")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT sum(v) OVER (ORDER BY v) FROM m18n WHERE x = 4", 15, "window nulls order peer")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(v) OVER (ORDER BY v) FROM m18n WHERE x = 2", 1, "window count ignores null")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT row_number() OVER (ORDER BY v DESC NULLS FIRST) FROM m18n WHERE x = 4", 1, "window nulls first desc")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT row_number() FROM m18t", "window misuse without over")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT sum(DISTINCT v) OVER (ORDER BY v) FROM m18t", "window distinct rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT lag() OVER (ORDER BY v) FROM m18t", "window lag arity")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

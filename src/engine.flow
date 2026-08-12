@@ -38,14 +38,19 @@ import sqlite.ast {
     SET_UNION_ALL, SET_UNION, SET_INTERSECT_ALL, SET_INTERSECT,
     SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, SUBQ_VALUE, SUBQ_EXISTS,
+    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN, SUBQ_VALUE, SUBQ_EXISTS,
     SUBQ_IN, SUBQ_NOTIN, JT_INNER, JT_LEFT,
+    WinSpec,
+    WF_UNBOUNDED_PRECEDING, WF_OFFSET_PRECEDING, WF_CURRENT_ROW,
+    WF_OFFSET_FOLLOWING, WF_UNBOUNDED_FOLLOWING,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
     OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
     FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    FN_ROW_NUMBER, FN_RANK, FN_DENSE_RANK, FN_NTILE, FN_LAG, FN_LEAD,
+    FN_FIRST_VALUE, FN_LAST_VALUE, FN_NTH_VALUE, FN_CUME_DIST, FN_PERCENT_RANK,
     TRG_BEFORE, TRG_AFTER, TRG_INSTEAD, TRG_EV_INSERT, TRG_EV_UPDATE, TRG_EV_DELETE,
     RAISE_IGNORE, RAISE_ABORT, RAISE_FAIL, RAISE_ROLLBACK
 }
@@ -54,6 +59,7 @@ import sqlite.dbtypes {
     Database, Row, Table, Index, View, Trigger, ResultBuf,
     db_init, db_set_err, find_table, find_index, find_view, find_trigger,
     to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
+    expr_has_window, sel_has_window_deep, win_fnc_name,
     resolve_expr_cols, resolve_select, resolve_select_full, ord_target, order_is_aliased,
     star_range, limit_apply,
     sel_tree_has_join, db_temp_make, db_temp_make_schema, db_drop_temps,
@@ -3473,6 +3479,21 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
         db_set_err(p[0].db as ptr<Database>, "row value misused")
         return v_null()
     }
+    if e.kind == EX_WIN {
+        # window functions are evaluated by the window pass (win_compute in
+        # finish_select / finish_group), which stores one value per row per
+        # EX_WIN node. The pass runs before projection / ORDER BY and sets
+        # win_row to the position of the row being evaluated.
+        let slot: i32 = 0 - 1
+        if p[0].win_slot != null and idx >= 0 and idx < p[0].win_alloc {
+            slot = p[0].win_slot[idx]
+        }
+        if slot < 0 or p[0].win_row < 0 or p[0].win_row >= p[0].win_n or p[0].win_vals == null {
+            db_set_err(p[0].db as ptr<Database>, "misuse of window function")
+            return v_null()
+        }
+        return p[0].win_vals[slot * p[0].win_n + p[0].win_row]
+    }
     if e.kind == EX_SUBQ {
         # running the subquery once per evaluation is correct for both
         # correlated and uncorrelated subqueries (just slower than the VDBE
@@ -4021,13 +4042,932 @@ export function exec_select_tree(db: ptr<Database>, p: ptr<Parser>, sel: SelectS
 }
 
 # ============================================================================
-# The shared post-scan SELECT pipeline (single-table and joins)
+# Window functions (milestone 18)
 # ============================================================================
 
-# The post-scan pipeline shared by the tree-walking executor (single table)
-# and the join executor: GROUP BY / HAVING, non-grouped aggregates, ORDER BY,
-# LIMIT, and projection (star expansion across every FROM table in order).
-# sel_idx indexes into src_rows (table row indices for a single table, or
+# Row source for a window pass. Plain selects evaluate window expressions over
+# src_rows[sel_idx[pos]]; grouped selects evaluate them with the group context
+# of the group at output position pos (g_members/g_start/g_count/g_grep).
+struct WinRowCtx {
+    src_rows: ptr<Row>,
+    sel_idx: ptr<i32>,    # plain: position -> row index (grouped: unused)
+    g_members: ptr<i32>,  # grouped: member lists (null for plain selects)
+    g_start: ptr<i32>,
+    g_count: ptr<i32>,
+    g_grep: ptr<i32>,
+    db: ptr<Database>
+}
+
+# evaluate expression eidx for the windowed row at position pos
+function win_eval(p: ptr<Parser>, ctx: WinRowCtx, pos: i32, eidx: i32) -> Value {
+    if ctx.g_members == null {
+        return eval_expr(p, ctx.src_rows[ctx.sel_idx[pos]], eidx)
+    }
+    return eval_expr_group(p, ctx.db, ctx.src_rows, ctx.g_members, ctx.g_start[pos], ctx.g_count[pos], eidx)
+}
+
+# per-spec scratch: the sorted position order and per-sorted-index partition /
+# peer (rank) boundaries. All arrays are indexed by position in sorted order
+# (spos[si]); win values are scattered back to original positions at the end.
+struct WinSpecCache {
+    spos: ptr<i32>,    # sorted positions
+    spos_cap: i32,
+    pstart: ptr<i32>,  # first sorted index of this position's partition
+    pstart_cap: i32,
+    pend: ptr<i32>,    # last sorted index (inclusive) of the partition
+    pend_cap: i32,
+    psz: ptr<i32>,     # partition row count
+    psz_cap: i32,
+    rstart: ptr<i32>,  # first sorted index of this position's peer group
+    rstart_cap: i32,
+    rend: ptr<i32>,    # last sorted index (inclusive) of the peer group
+    rend_cap: i32,
+    rdense: ptr<i32>   # 0-based peer ordinal within the partition
+    rdense_cap: i32
+}
+
+# collect the EX_WIN arena indices used by this select's projection and ORDER
+# BY expressions (does not descend into EX_SUBQ — nested selects handle their
+# own windows). Returns the node count.
+function win_collect_nodes(p: ptr<Parser>, sel: SelectStmt, nodes: ptr<i32>, cap: i32) -> i32 {
+    let mut n: i32 = 0
+    let mut c: i32 = 0
+    while c < sel.col_count and n < cap {
+        if sel.cols[c].is_star == 0 {
+            win_collect_expr(p, sel.cols[c].expr, nodes, cap, &n)
+        }
+        c = c + 1
+    }
+    let mut o: i32 = 0
+    while o < sel.order_count and n < cap {
+        win_collect_expr(p, sel.order_exprs[o], nodes, cap, &n)
+        o = o + 1
+    }
+    return n
+}
+
+function win_collect_expr(p: ptr<Parser>, eidx: i32, nodes: ptr<i32>, cap: i32, n: ptr<i32>) {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_WIN {
+        if n[0] < cap {
+            nodes[n[0]] = eidx
+            n[0] = n[0] + 1
+        }
+        return
+    }
+    if e.kind == EX_FUNC or e.kind == EX_BINARY {
+        if e.left >= 0 {
+            win_collect_expr(p, e.left, nodes, cap, n)
+        }
+        if e.right >= 0 {
+            win_collect_expr(p, e.right, nodes, cap, n)
+        }
+        if e.col >= 0 {
+            win_collect_expr(p, e.col, nodes, cap, n)
+        }
+        return
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        if e.right >= 0 {
+            win_collect_expr(p, e.right, nodes, cap, n)
+        }
+        return
+    }
+    if e.kind == EX_CASE or e.kind == EX_WHEN {
+        if e.left >= 0 {
+            win_collect_expr(p, e.left, nodes, cap, n)
+        }
+        if e.right >= 0 {
+            win_collect_expr(p, e.right, nodes, cap, n)
+        }
+        if e.col >= 0 {
+            win_collect_expr(p, e.col, nodes, cap, n)
+        }
+        return
+    }
+    if e.kind == EX_ROW {
+        let mut cn9: i32 = eidx
+        while cn9 >= 0 {
+            win_collect_expr(p, p[0].arena[cn9].left, nodes, cap, n)
+            cn9 = p[0].arena[cn9].right
+        }
+        return
+    }
+}
+
+# compare the sort keys (partition then order) of two sorted positions a and b
+# for one window spec; returns <0 / 0 / >0. partv/ordv are flattened value
+# arrays indexed [row * k + term].
+function win_key_cmp(p: ptr<Parser>, ws: WinSpec, partv: ptr<Value>, ordv: ptr<Value>, nrows: i32, a: i32, b: i32) -> i32 {
+    let mut t: i32 = 0
+    while t < ws.part_count {
+        let ca: i32 = v_compare(partv[a * ws.part_count + t], partv[b * ws.part_count + t])
+        if ca != 0 {
+            return ca
+        }
+        t = t + 1
+    }
+    t = 0
+    while t < ws.order_count {
+        let va: Value = ordv[a * ws.order_count + t]
+        let vb: Value = ordv[b * ws.order_count + t]
+        let an: i32 = 0
+        let bn: i32 = 0
+        if va.t == TYPE_NULL {
+            an = 1
+        }
+        if vb.t == TYPE_NULL {
+            bn = 1
+        }
+        if an == 1 or bn == 1 {
+            if an == 1 and bn == 1 {
+                t = t + 1
+                continue
+            }
+            # NULLS FIRST / LAST override the sqlite default (NULLs first on
+            # ASC, last on DESC)
+            let nn: i32 = 0
+            if ws.order_nulls != null and t < ws.order_nulls_cap {
+                nn = ws.order_nulls[t]
+            }
+            if nn == 1 {
+                if an == 1 {
+                    return 0 - 1
+                }
+                return 1
+            }
+            if nn == 2 {
+                if an == 1 {
+                    return 1
+                }
+                return 0 - 1
+            }
+            # default: NULLs sort first, DESC flips them last
+            let cd: i32 = 0 - 1
+            if an == 0 {
+                cd = 1
+            }
+            if ws.order_descs[t] == 1 {
+                return 0 - cd
+            }
+            return cd
+        }
+        let ca2: i32 = v_compare(va, vb)
+        if ca2 != 0 {
+            if ws.order_descs[t] == 1 {
+                return 0 - ca2
+            }
+            return ca2
+        }
+        t = t + 1
+    }
+    return 0
+}
+
+# stable insertion sort of positions 0..nrows-1 by the window spec's keys
+function win_sort(p: ptr<Parser>, ws: WinSpec, partv: ptr<Value>, ordv: ptr<Value>, nrows: i32, spos: ptr<i32>) {
+    let mut i: i32 = 1
+    while i < nrows {
+        let key: i32 = spos[i]
+        let mut j: i32 = i
+        while j > 0 and win_key_cmp(p, ws, partv, ordv, nrows, key, spos[j - 1]) < 0 {
+            spos[j] = spos[j - 1]
+            j = j - 1
+        }
+        spos[j] = key
+        i = i + 1
+    }
+}
+
+# compare two sorted positions on the PARTITION keys only. Partition
+# boundaries must ignore the ORDER BY keys — rows sharing every partition
+# key stay in one partition even when their order keys differ (a partition
+# is ordered internally, not split by it).
+function win_part_cmp(p: ptr<Parser>, ws: WinSpec, partv: ptr<Value>, nrows: i32, a: i32, b: i32) -> i32 {
+    let mut t: i32 = 0
+    while t < ws.part_count {
+        let ca: i32 = v_compare(partv[a * ws.part_count + t], partv[b * ws.part_count + t])
+        if ca != 0 {
+            return ca
+        }
+        t = t + 1
+    }
+    return 0
+}
+
+# build the per-sorted-index partition / peer arrays for one spec
+function win_build_partitions(p: ptr<Parser>, ws: WinSpec, partv: ptr<Value>, ordv: ptr<Value>, nrows: i32, sc: ptr<WinSpecCache>) {
+    let mut si: i32 = 0
+    while si < nrows {
+        i32arr_grow(&sc[0].pstart, &sc[0].pstart_cap, si + 1)
+        i32arr_grow(&sc[0].pend, &sc[0].pend_cap, si + 1)
+        i32arr_grow(&sc[0].psz, &sc[0].psz_cap, si + 1)
+        i32arr_grow(&sc[0].rstart, &sc[0].rstart_cap, si + 1)
+        i32arr_grow(&sc[0].rend, &sc[0].rend_cap, si + 1)
+        i32arr_grow(&sc[0].rdense, &sc[0].rdense_cap, si + 1)
+        si = si + 1
+    }
+    let mut pstart: i32 = 0
+    let mut pid: i32 = 0
+    si = 0
+    while si < nrows {
+        # partition boundary: differs from the previous position on any part key
+        if si > 0 and ws.part_count > 0 and win_part_cmp(p, ws, partv, nrows, sc[0].spos[si], sc[0].spos[si - 1]) != 0 {
+            pstart = si
+            pid = pid + 1
+        }
+        let mut rstart: i32 = si
+        let mut dense: i32 = 0
+        if ws.order_count > 0 and si > 0 {
+            # peer group: equal on every order key (partitions already delimit)
+            let mut same: i32 = 1
+            let mut t: i32 = 0
+            while t < ws.order_count {
+                let a1: i32 = sc[0].spos[si]
+                let a2: i32 = sc[0].spos[si - 1]
+                let cv: i32 = v_compare(ordv[a1 * ws.order_count + t], ordv[a2 * ws.order_count + t])
+                if cv != 0 {
+                    same = 0
+                }
+                t = t + 1
+            }
+            if same == 0 {
+                rstart = si
+                dense = sc[0].rdense[si - 1] + 1
+            } else {
+                rstart = sc[0].rstart[si - 1]
+                dense = sc[0].rdense[si - 1]
+            }
+        }
+        sc[0].pstart[si] = pstart
+        sc[0].rstart[si] = rstart
+        sc[0].rdense[si] = dense
+        si = si + 1
+    }
+    # partition end + size, peer end: scan backward
+    let mut pend: i32 = nrows - 1
+    si = nrows - 1
+    while si >= 0 {
+        sc[0].pend[si] = pend
+        sc[0].psz[si] = pend - sc[0].pstart[si] + 1
+        if si > 0 and ws.part_count > 0 and win_part_cmp(p, ws, partv, nrows, sc[0].spos[si], sc[0].spos[si - 1]) != 0 {
+            pend = si - 1
+        }
+        si = si - 1
+    }
+    # peer end (only meaningful with ORDER BY; else the whole partition): the
+    # last sorted index sharing si's order keys. Scan backward; when si differs
+    # from the row AFTER it (si + 1), si closes its own peer group.
+    let mut rend: i32 = nrows - 1
+    si = nrows - 1
+    while si >= 0 {
+        if ws.order_count > 0 and si < nrows - 1 {
+            let mut same2: i32 = 1
+            let mut t2: i32 = 0
+            while t2 < ws.order_count {
+                let b1: i32 = sc[0].spos[si]
+                let b2: i32 = sc[0].spos[si + 1]
+                let cv2: i32 = v_compare(ordv[b1 * ws.order_count + t2], ordv[b2 * ws.order_count + t2])
+                if cv2 != 0 {
+                    same2 = 0
+                }
+                t2 = t2 + 1
+            }
+            if same2 == 0 {
+                rend = si
+            }
+            sc[0].rend[si] = rend
+        } else {
+            sc[0].rend[si] = sc[0].pend[si]
+        }
+        si = si - 1
+    }
+}
+
+# compute the frame [start, end] (sorted indices, clamped to the partition)
+# for the row at sorted index si. Returns 0 ok; 1 = error (db err set).
+function win_frame(p: ptr<Parser>, db: ptr<Database>, ctx: WinRowCtx, ws: WinSpec, sc: ptr<WinSpecCache>, ordv: ptr<Value>, si: i32, nrows: i32, out_s: ptr<i32>, out_e: ptr<i32>) -> i32 {
+    let pstart: i32 = sc[0].pstart[si]
+    let pend: i32 = sc[0].pend[si]
+    let mut s: i32 = 0
+    let mut e: i32 = 0
+    if ws.start_kind == WF_UNBOUNDED_PRECEDING {
+        s = pstart
+    } elif ws.start_kind == WF_CURRENT_ROW {
+        if ws.frame_rows == 1 {
+            s = si
+        } else {
+            s = sc[0].rstart[si]
+        }
+    } elif ws.start_kind == WF_UNBOUNDED_FOLLOWING {
+        s = pend
+    } elif ws.start_kind == WF_OFFSET_PRECEDING or ws.start_kind == WF_OFFSET_FOLLOWING {
+        if ws.frame_rows == 1 {
+            let mut off: i64 = 0
+            if win_frame_off(p, db, ctx, ws.start_expr, si, &off, 1) != 0 {
+                return 1
+            }
+            if ws.start_kind == WF_OFFSET_PRECEDING {
+                s = si - off as i32
+            } else {
+                s = si + off as i32
+            }
+        } else {
+            s = win_range_bound(p, ctx, ws, sc, ordv, si, pstart, 1)
+        }
+    }
+    if ws.end_kind == WF_UNBOUNDED_PRECEDING {
+        e = pstart
+    } elif ws.end_kind == WF_CURRENT_ROW {
+        if ws.frame_rows == 1 {
+            e = si
+        } else {
+            e = sc[0].rend[si]
+        }
+    } elif ws.end_kind == WF_UNBOUNDED_FOLLOWING {
+        e = pend
+    } elif ws.end_kind == WF_OFFSET_PRECEDING or ws.end_kind == WF_OFFSET_FOLLOWING {
+        if ws.frame_rows == 1 {
+            let mut off2: i64 = 0
+            if win_frame_off(p, db, ctx, ws.end_expr, si, &off2, 0) != 0 {
+                return 1
+            }
+            if ws.end_kind == WF_OFFSET_PRECEDING {
+                e = si - off2 as i32
+            } else {
+                e = si + off2 as i32
+            }
+        } else {
+            e = win_range_bound(p, ctx, ws, sc, ordv, si, pend, 0)
+        }
+    }
+    # clamp to the partition; an inverted frame is empty (sqlite: no rows)
+    if s < pstart {
+        s = pstart
+    }
+    if e > pend {
+        e = pend
+    }
+    if s > e {
+        s = e + 1
+    }
+    out_s[0] = s
+    out_e[0] = e
+    return 0
+}
+
+# evaluate a ROWS frame offset expression (must be a non-negative integer)
+function win_frame_off(p: ptr<Parser>, db: ptr<Database>, ctx: WinRowCtx, eidx: i32, si: i32, out: ptr<i64>, is_start: i32) -> i32 {
+    let v: Value = win_eval(p, ctx, si, eidx)
+    let mut n: i64 = 0
+    if v.t == TYPE_INTEGER {
+        n = v.i
+    } elif v.t == TYPE_REAL {
+        n = v.r as i64
+    }
+    if v.t != TYPE_INTEGER and v.t != TYPE_REAL or n < 0 {
+        if is_start == 1 {
+            db_set_err(db, "frame starting offset must be a non-negative integer")
+        } else {
+            db_set_err(db, "frame ending offset must be a non-negative integer")
+        }
+        return 1
+    }
+    out[0] = n
+    return 0
+}
+
+# RANGE offset boundary. For the PRECEDING side (start), returns the smallest
+# sorted index k in [edge, si] with key(k) >= key(si) - off (the first row
+# whose value is within the preceding window); for the FOLLOWING side (end),
+# the largest k in [si, edge] with key(k) <= key(si) + off. If the current
+# row's own key is already outside its window (non-numeric keys coerce to 0,
+# so this happens), the frame is empty: si + 1 for the start, si - 1 for the
+# end, which win_frame turns into an empty frame.
+function win_range_bound(p: ptr<Parser>, ctx: WinRowCtx, ws: WinSpec, sc: ptr<WinSpecCache>, ordv: ptr<Value>, si: i32, edge: i32, side: i32) -> i32 {
+    let cur_n: f64 = v_as_f64(to_number(ordv[sc[0].spos[si] * ws.order_count + 0]))
+    let mut off_n: f64 = 0.0
+    if side == 1 {
+        off_n = v_as_f64(to_number(win_eval(p, ctx, si, ws.start_expr)))
+    } else {
+        off_n = v_as_f64(to_number(win_eval(p, ctx, si, ws.end_expr)))
+    }
+    let mut bound: i32 = si
+    if side == 1 {
+        # start boundary: smallest index with key >= cur - off
+        if v_as_f64(to_number(ordv[sc[0].spos[si] * ws.order_count + 0])) < cur_n - off_n {
+            return si + 1
+        }
+        let mut k: i32 = si
+        while k >= edge {
+            let kv: f64 = v_as_f64(to_number(ordv[sc[0].spos[k] * ws.order_count + 0]))
+            if kv >= cur_n - off_n {
+                bound = k
+            } else {
+                k = edge - 1
+                continue
+            }
+            k = k - 1
+        }
+    } else {
+        # end boundary: largest index with key <= cur + off
+        if v_as_f64(to_number(ordv[sc[0].spos[si] * ws.order_count + 0])) > cur_n + off_n {
+            return si - 1
+        }
+        let mut k2: i32 = si
+        while k2 <= edge {
+            let kv2: f64 = v_as_f64(to_number(ordv[sc[0].spos[k2] * ws.order_count + 0]))
+            if kv2 <= cur_n + off_n {
+                bound = k2
+            } else {
+                k2 = edge + 1
+                continue
+            }
+            k2 = k2 + 1
+        }
+    }
+    return bound
+}
+
+# numeric value of a Value as f64 (int and real both carry meaningful numbers)
+function v_as_f64(v: Value) -> f64 {
+    if v.t == TYPE_REAL {
+        return v.r
+    }
+    return v.i as f64
+}
+
+# aggregate the window argument over frame positions [fs, fe]: COUNT counts
+# rows (COUNT(*) counts every row, COUNT(arg) skips NULLs), the others ignore
+# NULLs and an empty frame yields NULL. Mirrors the group aggregate semantics
+# (SUM/AVG via to_sum_number, int->real carry).
+function win_agg_frame(p: ptr<Parser>, ctx: WinRowCtx, sc: ptr<WinSpecCache>, arg: i32, fnc: i32, is_star: i32, fs: i32, fe: i32) -> Value {
+    let mut all_int: i32 = 1
+    let mut isum: i64 = 0
+    let mut fsum: f64 = 0.0
+    let mut cnt: i64 = 0
+    let mut nvals: i64 = 0
+    let mut best: Value = v_null()
+    let mut seen: i32 = 0
+    let mut si: i32 = fs
+    while si <= fe {
+        cnt = cnt + 1
+        if is_star == 0 {
+            let avv: Value = win_eval(p, ctx, sc[0].spos[si], arg)
+            if avv.t == TYPE_NULL {
+                si = si + 1
+                continue
+            }
+            nvals = nvals + 1
+            if fnc == FN_MIN or fnc == FN_MAX {
+                if seen == 0 {
+                    best = avv
+                    seen = 1
+                } else {
+                    let cmp: i32 = v_compare(avv, best)
+                    if fnc == FN_MIN {
+                        if cmp < 0 {
+                            best = avv
+                        }
+                    } else {
+                        if cmp > 0 {
+                            best = avv
+                        }
+                    }
+                }
+            } elif fnc == FN_SUM or fnc == FN_AVG {
+                let n: Value = to_sum_number(avv)
+                if n.t == TYPE_REAL {
+                    if all_int == 1 {
+                        fsum = fsum + (isum as f64)
+                        isum = 0
+                    }
+                    all_int = 0
+                    fsum = fsum + n.r
+                } else {
+                    if all_int == 1 {
+                        isum = isum + n.i
+                    } else {
+                        fsum = fsum + (n.i as f64)
+                    }
+                }
+            }
+        }
+        si = si + 1
+    }
+    if fnc == FN_COUNT {
+        if is_star == 1 {
+            return v_int(cnt)
+        }
+        return v_int(nvals)
+    }
+    if fnc == FN_MIN or fnc == FN_MAX {
+        return best
+    }
+    if nvals == 0 {
+        return v_null()
+    }
+    if fnc == FN_SUM {
+        if all_int == 1 {
+            return v_int(isum)
+        }
+        return v_real(fsum)
+    }
+    # AVG
+    if all_int == 1 {
+        return v_real(isum as f64 / nvals as f64)
+    }
+    return v_real(fsum / (nvals as f64))
+}
+
+# compute window values for every EX_WIN node used by sel (projection and
+# ORDER BY expressions) over the nrows windowed rows described by ctx, and
+# publish the parser's window state (win_slot / win_vals / win_n / win_m) so
+# eval_expr's EX_WIN branch can look up values during projection / ORDER BY.
+# *order_out receives the controlling window's sorted position order (or null
+# for a window with no partition/order keys) — the output order SQLite uses
+# when the query has no outer ORDER BY. pos0 (sized nslots) receives, per
+# slot, the original position of that window's first sorted row (the is_agg
+# single-output-row read position). Returns 0 ok, 1 with db.err set.
+function win_compute(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, ctx: WinRowCtx, nrows: i32, order_out: ptr<ptr<i32> >, pos0: ptr<i32>) -> i32 {
+    order_out[0] = null
+    let mut nodes: array<i32, 16> = []
+    let nnodes: i32 = win_collect_nodes(p, sel, nodes, 16)
+    if nnodes == 0 {
+        return 0
+    }
+    # assign one slot per unique window spec, in node discovery order; the
+    # controlling window is the first with ORDER BY keys, else the first with
+    # partition keys
+    let mut slot_of_node: array<i32, 16> = []
+    let mut spec_of_slot: array<i32, 16> = []
+    let mut ctrl_slot: i32 = 0 - 1
+    let mut ctrl_cand: i32 = 0 - 1
+    let mut nslots: i32 = 0
+    let mut ni: i32 = 0
+    while ni < nnodes {
+        let e: Expr = p[0].arena[nodes[ni]]
+        let ws: WinSpec = p[0].wins[e.op]
+        let mut found: i32 = 0 - 1
+        let mut k: i32 = 0
+        while k < nslots {
+            if spec_of_slot[k] == e.op {
+                found = k
+            }
+            k = k + 1
+        }
+        if found < 0 {
+            found = nslots
+            spec_of_slot[nslots] = e.op
+            nslots = nslots + 1
+        }
+        slot_of_node[ni] = found
+        if ctrl_slot < 0 and ws.order_count > 0 {
+            ctrl_slot = found
+        }
+        if ctrl_cand < 0 and ws.part_count > 0 {
+            ctrl_cand = found
+        }
+        ni = ni + 1
+    }
+    if ctrl_slot < 0 {
+        ctrl_slot = ctrl_cand
+    }
+    # per-slot value array (flattened [slot * nrows + position]); kept in
+    # locals during computation so nested subquery execution (which publishes
+    # its own window state) cannot clobber it, published at the end
+    let mut vals: ptr<Value> = null
+    let mut vals_cap: i32 = 0
+    valarr_grow(&vals, &vals_cap, nslots * nrows)
+    let mut slotarr: ptr<i32> = null
+    let mut slotarr_cap: i32 = 0
+    i32arr_grow(&slotarr, &slotarr_cap, p[0].nexpr)
+    let mut zi: i32 = 0
+    while zi < p[0].nexpr {
+        slotarr[zi] = 0 - 1
+        zi = zi + 1
+    }
+    # process each unique spec: build the sort + partition/peer structure once,
+    # then evaluate every window node that uses it
+    let mut si2: i32 = 0
+    while si2 < nslots {
+        let ws2: WinSpec = p[0].wins[spec_of_slot[si2]]
+        let mut partv: ptr<Value> = null
+        let mut partv_cap: i32 = 0
+        let mut ordv: ptr<Value> = null
+        let mut ordv_cap: i32 = 0
+        if ws2.part_count > 0 {
+            valarr_grow(&partv, &partv_cap, ws2.part_count * nrows)
+        }
+        if ws2.order_count > 0 {
+            valarr_grow(&ordv, &ordv_cap, ws2.order_count * nrows)
+        }
+        let mut r: i32 = 0
+        while r < nrows {
+            let mut t: i32 = 0
+            while t < ws2.part_count {
+                partv[r * ws2.part_count + t] = win_eval(p, ctx, r, ws2.part_exprs[t])
+                t = t + 1
+            }
+            t = 0
+            while t < ws2.order_count {
+                ordv[r * ws2.order_count + t] = win_eval(p, ctx, r, ws2.order_exprs[t])
+                t = t + 1
+            }
+            r = r + 1
+        }
+        let mut sc: WinSpecCache = WinSpecCache { spos: null, spos_cap: 0, pstart: null, pstart_cap: 0, pend: null, pend_cap: 0, psz: null, psz_cap: 0, rstart: null, rstart_cap: 0, rend: null, rend_cap: 0, rdense: null, rdense_cap: 0 }
+        i32arr_grow(&sc.spos, &sc.spos_cap, nrows)
+        r = 0
+        while r < nrows {
+            sc.spos[r] = r
+            r = r + 1
+        }
+        win_sort(p, ws2, partv, ordv, nrows, sc.spos)
+        win_build_partitions(p, ws2, partv, ordv, nrows, &sc)
+        if si2 == ctrl_slot and nrows > 0 {
+            let mut oc: ptr<i32> = null
+            let mut oc_cap: i32 = 0
+            i32arr_grow(&oc, &oc_cap, nrows)
+            let mut cr: i32 = 0
+            while cr < nrows {
+                oc[cr] = sc.spos[cr]
+                cr = cr + 1
+            }
+            order_out[0] = oc
+        }
+        if nrows > 0 and si2 >= 0 and si2 < nslots {
+            pos0[si2] = sc.spos[0]
+        }
+        # evaluate every window node sharing this spec
+        let mut nj: i32 = 0
+        while nj < nnodes {
+            if slot_of_node[nj] != si2 {
+                nj = nj + 1
+                continue
+            }
+            let en: Expr = p[0].arena[nodes[nj]]
+            let slot: i32 = si2
+            slotarr[nodes[nj]] = slot
+            let arg: i32 = en.right
+            let is_star: i32 = 0
+            if arg >= 0 and p[0].arena[arg].kind == EX_STAR {
+                is_star = 1
+            }
+            let mut sj: i32 = 0
+            while sj < nrows {
+                let orig: i32 = sc.spos[sj]
+                let mut val: Value = v_null()
+                if en.fnc == FN_ROW_NUMBER {
+                    val = v_int((sj - sc.pstart[sj] + 1) as i64)
+                } elif en.fnc == FN_RANK {
+                    val = v_int((sc.rstart[sj] - sc.pstart[sj] + 1) as i64)
+                } elif en.fnc == FN_DENSE_RANK {
+                    val = v_int((sc.rdense[sj] + 1) as i64)
+                } elif en.fnc == FN_CUME_DIST {
+                    let nsz: f64 = sc.psz[sj] as f64
+                    if nsz <= 0.0 {
+                        val = v_null()
+                    } else {
+                        val = v_real((sc.rend[sj] - sc.pstart[sj] + 1) as f64 / nsz)
+                    }
+                } elif en.fnc == FN_PERCENT_RANK {
+                    let nsz2: i64 = sc.psz[sj] as i64
+                    if nsz2 <= 1 {
+                        val = v_null()
+                    } else {
+                        val = v_real((sc.rstart[sj] - sc.pstart[sj]) as f64 / ((nsz2 - 1) as f64))
+                    }
+                } elif en.fnc == FN_NTILE {
+                    let nv: Value = win_eval(p, ctx, orig, arg)
+                    if nv.t != TYPE_INTEGER or nv.i <= 0 {
+                        db_set_err(db, "argument of ntile must be a positive integer")
+                        mem_free(partv as ptr<void>)
+                        mem_free(ordv as ptr<void>)
+                        win_sc_free(&sc)
+                        mem_free(vals as ptr<void>)
+                        mem_free(slotarr as ptr<void>)
+                        if order_out[0] != null {
+                            mem_free(order_out[0] as ptr<void>)
+                            order_out[0] = null
+                        }
+                        return 1
+                    }
+                    let n: i64 = nv.i
+                    let psz3: i64 = sc.psz[sj] as i64
+                    let base: i64 = psz3 / n
+                    let rem: i64 = psz3 % n
+                    let ioff: i64 = (sj - sc.pstart[sj]) as i64
+                    let mut bucket: i64 = 0
+                    if base == 0 {
+                        bucket = ioff + 1
+                    } elif ioff < rem * (base + 1) {
+                        bucket = ioff / (base + 1) + 1
+                    } else {
+                        bucket = rem + (ioff - rem * (base + 1)) / base + 1
+                    }
+                    val = v_int(bucket)
+                } elif en.fnc == FN_LAG or en.fnc == FN_LEAD {
+                    let mut offs: i64 = 1
+                    if en.col >= 0 {
+                        let ov: Value = win_eval(p, ctx, orig, en.col)
+                        if ov.t != TYPE_INTEGER and ov.t != TYPE_REAL {
+                            db_set_err(db, "non-integer offset")
+                            mem_free(partv as ptr<void>)
+                            mem_free(ordv as ptr<void>)
+                            win_sc_free(&sc)
+                            mem_free(vals as ptr<void>)
+                            mem_free(slotarr as ptr<void>)
+                            if order_out[0] != null {
+                                mem_free(order_out[0] as ptr<void>)
+                                order_out[0] = null
+                            }
+                            return 1
+                        }
+                        if ov.t == TYPE_INTEGER {
+                            offs = ov.i
+                        } else {
+                            offs = ov.r as i64
+                        }
+                    }
+                    let mut target: i64 = 0
+                    if en.fnc == FN_LAG {
+                        target = (sj as i64) - offs
+                    } else {
+                        target = (sj as i64) + offs
+                    }
+                    if target < (sc.pstart[sj] as i64) or target > (sc.pend[sj] as i64) {
+                        if en.left >= 0 {
+                            val = win_eval(p, ctx, orig, en.left)
+                        } else {
+                            val = v_null()
+                        }
+                    } else {
+                        val = win_eval(p, ctx, sc.spos[target as i32], arg)
+                    }
+                } else {
+                    # frame-based: aggregates, FIRST_VALUE, LAST_VALUE, NTH_VALUE
+                    let mut fs: i32 = 0
+                    let mut fe: i32 = 0
+                    if win_frame(p, db, ctx, ws2, &sc, ordv, sj, nrows, &fs, &fe) != 0 {
+                        mem_free(partv as ptr<void>)
+                        mem_free(ordv as ptr<void>)
+                        win_sc_free(&sc)
+                        mem_free(vals as ptr<void>)
+                        mem_free(slotarr as ptr<void>)
+                        if order_out[0] != null {
+                            mem_free(order_out[0] as ptr<void>)
+                            order_out[0] = null
+                        }
+                        return 1
+                    }
+                    if en.fnc == FN_FIRST_VALUE {
+                        if fs <= fe {
+                            val = win_eval(p, ctx, sc.spos[fs], arg)
+                        }
+                    } elif en.fnc == FN_LAST_VALUE {
+                        if fs <= fe {
+                            val = win_eval(p, ctx, sc.spos[fe], arg)
+                        }
+                    } elif en.fnc == FN_NTH_VALUE {
+                        let nv2: Value = win_eval(p, ctx, orig, en.col)
+                        if nv2.t == TYPE_INTEGER and nv2.i > 0 {
+                            let tgt: i64 = (fs as i64) + nv2.i - 1
+                            if tgt >= (fs as i64) and tgt <= (fe as i64) {
+                                val = win_eval(p, ctx, sc.spos[tgt as i32], arg)
+                            }
+                        }
+                    } else {
+                        val = win_agg_frame(p, ctx, &sc, arg, en.fnc, is_star, fs, fe)
+                    }
+                }
+                vals[slot * nrows + orig] = val
+                sj = sj + 1
+            }
+            nj = nj + 1
+        }
+        mem_free(partv as ptr<void>)
+        mem_free(ordv as ptr<void>)
+        win_sc_free(&sc)
+        si2 = si2 + 1
+    }
+    # publish the window state for eval_expr's EX_WIN branch
+    p[0].win_vals = vals
+    p[0].win_slot = slotarr
+    p[0].win_alloc = p[0].nexpr
+    p[0].win_n = nrows
+    p[0].win_m = nslots
+    p[0].win_row = 0
+    return 0
+}
+
+# slot of the first EX_WIN node in an expression tree (-1 if none); reads
+# the published win_slot map (valid only while the window pass is live)
+function expr_first_win_slot(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_WIN {
+        if eidx >= 0 and eidx < p[0].win_alloc and p[0].win_slot != null {
+            return p[0].win_slot[eidx]
+        }
+        return 0 - 1
+    }
+    if e.kind == EX_FUNC or e.kind == EX_BINARY {
+        let mut s: i32 = 0 - 1
+        if e.left >= 0 {
+            s = expr_first_win_slot(p, e.left)
+        }
+        if s < 0 and e.right >= 0 {
+            s = expr_first_win_slot(p, e.right)
+        }
+        if s < 0 and e.col >= 0 {
+            s = expr_first_win_slot(p, e.col)
+        }
+        return s
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        if e.right >= 0 {
+            return expr_first_win_slot(p, e.right)
+        }
+        return 0 - 1
+    }
+    if e.kind == EX_CASE or e.kind == EX_WHEN {
+        let mut s2: i32 = 0 - 1
+        if e.left >= 0 {
+            s2 = expr_first_win_slot(p, e.left)
+        }
+        if s2 < 0 and e.right >= 0 {
+            s2 = expr_first_win_slot(p, e.right)
+        }
+        if s2 < 0 and e.col >= 0 {
+            s2 = expr_first_win_slot(p, e.col)
+        }
+        return s2
+    }
+    return 0 - 1
+}
+
+# free one spec cache's arrays
+function win_sc_free(sc: ptr<WinSpecCache>) {
+    mem_free(sc[0].spos as ptr<void>)
+    mem_free(sc[0].pstart as ptr<void>)
+    mem_free(sc[0].pend as ptr<void>)
+    mem_free(sc[0].psz as ptr<void>)
+    mem_free(sc[0].rstart as ptr<void>)
+    mem_free(sc[0].rend as ptr<void>)
+    mem_free(sc[0].rdense as ptr<void>)
+    sc[0].spos = null
+    sc[0].pstart = null
+    sc[0].pend = null
+    sc[0].psz = null
+    sc[0].rstart = null
+    sc[0].rend = null
+    sc[0].rdense = null
+}
+
+# free the parser's published window state (call after projection is done)
+function win_teardown(p: ptr<Parser>) {
+    if p[0].win_vals != null {
+        mem_free(p[0].win_vals as ptr<void>)
+        p[0].win_vals = null
+    }
+    if p[0].win_slot != null {
+        mem_free(p[0].win_slot as ptr<void>)
+        p[0].win_slot = null
+    }
+    p[0].win_alloc = 0
+    p[0].win_n = 0
+    p[0].win_m = 0
+}
+
+# save the parser's window state (projection loops restore it after each row
+# so subqueries inside the projection cannot clobber the outer window values)
+struct WinSave {
+    vals: ptr<Value>,
+    slot: ptr<i32>,
+    alloc: i32,
+    n: i32,
+    m: i32,
+    row: i32
+}
+
+function win_save(p: ptr<Parser>, sv: ptr<WinSave>) {
+    sv[0].vals = p[0].win_vals
+    sv[0].slot = p[0].win_slot
+    sv[0].alloc = p[0].win_alloc
+    sv[0].n = p[0].win_n
+    sv[0].m = p[0].win_m
+    sv[0].row = p[0].win_row
+}
+
+function win_restore(p: ptr<Parser>, sv: WinSave) {
+    p[0].win_vals = sv.vals
+    p[0].win_slot = sv.slot
+    p[0].win_alloc = sv.alloc
+    p[0].win_n = sv.n
+    p[0].win_m = sv.m
+    p[0].win_row = sv.row
+}
+
 # joined-row indices for a join); tis/ntis/bases describe the FROM tables
 # (star expansion reads src row cells at bases[t] + k).
 # number of cells a result row for this select holds (star expands to every
@@ -4119,10 +5059,28 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
         return 1
     }
     let width: i32 = select_width(db, sel, tis, ntis)
+    # window functions: compute every EX_WIN node's value over the selected
+    # rows before ORDER BY / DISTINCT / projection (ORDER BY may reference the
+    # window values). worder is the controlling window's sorted position order
+    # — the output order SQLite uses when the query has no outer ORDER BY.
+    let mut has_win: i32 = 0
+    if sel_has_window_deep(p, sel) == 1 {
+        has_win = 1
+    }
+    let mut worder: ptr<i32> = null
+    let mut pos0: array<i32, 16> = []
+    if has_win == 1 {
+        let mut wctx: WinRowCtx = WinRowCtx { src_rows: src_rows, sel_idx: sel_idx, g_members: null, g_start: null, g_count: null, g_grep: null, db: db }
+        if win_compute(p, db, sel, wctx, nsel, &worder, pos0) != 0 {
+            return 1
+        }
+    }
     # aggregate queries (no GROUP BY) produce exactly one row. Each column
     # evaluates over the single implicit group: aggregates compute over all
     # selected rows, bare columns read the representative (first) row — the
-    # same semantics SQLite gives `SELECT a + SUM(a) FROM t`.
+    # same semantics SQLite gives `SELECT a + SUM(a) FROM t`. Window values
+    # read the first row of each window's sorted order (sqlite emits the
+    # aggregated row after the window sorts complete).
     if sel.is_agg == 1 {
         let mut out: Row = row_alloc(width)
         let mut oi: i32 = 0
@@ -4143,13 +5101,32 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
                     }
                 }
             } else {
+                let mut save_ia: WinSave = WinSave { vals: null, slot: null, alloc: 0, n: 0, m: 0, row: 0 }
+                if has_win == 1 {
+                    win_save(p, &save_ia)
+                    if expr_has_window(p, sel.cols[c].expr) == 1 {
+                        let fs2: i32 = expr_first_win_slot(p, sel.cols[c].expr)
+                        if fs2 >= 0 and fs2 < 16 {
+                            p[0].win_row = pos0[fs2]
+                        }
+                    }
+                }
                 out.cells[oi] = eval_expr_group(p, db, src_rows, sel_idx, 0, nsel, sel.cols[c].expr)
+                if has_win == 1 {
+                    win_restore(p, save_ia)
+                }
                 oi = oi + 1
             }
             c = c + 1
         }
         rbuf_put(res, 0, out, width)
         row_free(&out)
+        if has_win == 1 {
+            win_teardown(p)
+        }
+        if worder != null {
+            mem_free(worder as ptr<void>)
+        }
         nres[0] = 1
         return 0
     }
@@ -4157,12 +5134,23 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
     let mut order: ptr<i32> = null
     let mut order_cap: i32 = 0
     let mut i: i32 = 0
-    while i < nsel {
-        i32arr_grow(&order, &order_cap, i + 1)
-        order[i] = i
-        i = i + 1
+    if has_win == 1 and sel.has_order == 0 and worder != null {
+        # window queries without an outer ORDER BY emit rows in the
+        # controlling window's sorted order (a SQLite behavior)
+        order = worder
+        worder = null
+    } else {
+        while i < nsel {
+            i32arr_grow(&order, &order_cap, i + 1)
+            order[i] = i
+            i = i + 1
+        }
     }
     if sel.has_order == 1 and sel.order_count > 0 and ntis > 0 {
+        let mut save_ob: WinSave = WinSave { vals: null, slot: null, alloc: 0, n: 0, m: 0, row: 0 }
+        if has_win == 1 {
+            win_save(p, &save_ob)
+        }
         let mut a: i32 = 0
         while a < nsel {
             let mut b: i32 = 0
@@ -4170,7 +5158,13 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
                 let mut cmp: i32 = 0
                 let mut t: i32 = 0
                 while t < sel.order_count and cmp == 0 {
+                    if has_win == 1 {
+                        p[0].win_row = order[b + 1]
+                    }
                     let ka: Value = eval_order(p, db, sel, tis, ntis, bases, src_rows[sel_idx[order[b + 1]]], sel.order_exprs[t])
+                    if has_win == 1 {
+                        p[0].win_row = order[b]
+                    }
                     let kb: Value = eval_order(p, db, sel, tis, ntis, bases, src_rows[sel_idx[order[b]]], sel.order_exprs[t])
                     cmp = v_compare(ka, kb)
                     if sel.order_descs[t] == 1 {
@@ -4187,6 +5181,9 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
             }
             a = a + 1
         }
+        if has_win == 1 {
+            win_restore(p, save_ob)
+        }
     }
     # DISTINCT: project every row first, dedup by full width (after the sort,
     # like sqlite), then LIMIT.
@@ -4197,6 +5194,11 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
         let mut ob: i32 = 0
         while ob < nsel {
             let ridx: i32 = sel_idx[order[ob]]
+            let mut save_db: WinSave = WinSave { vals: null, slot: null, alloc: 0, n: 0, m: 0, row: 0 }
+            if has_win == 1 {
+                win_save(p, &save_db)
+                p[0].win_row = order[ob]
+            }
             let mut out: Row = row_alloc(width)
             let mut ci: i32 = 0
             let mut c: i32 = 0
@@ -4221,6 +5223,9 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
                     ci = ci + 1
                 }
                 c = c + 1
+            }
+            if has_win == 1 {
+                win_restore(p, save_db)
             }
             rowarr_grow(&built, &built_cap, nb + 1)
             built[nb] = out
@@ -4253,6 +5258,12 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
         mem_free(kept as ptr<void>)
         rowarr_free(built, nb)
         mem_free(order as ptr<void>)
+        if has_win == 1 {
+            win_teardown(p)
+        }
+        if worder != null {
+            mem_free(worder as ptr<void>)
+        }
         nres[0] = outn2
         return 0
     }
@@ -4263,6 +5274,11 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
     let mut o: i32 = 0
     while o < outn {
         let ridx: i32 = sel_idx[order[skip + o]]
+        let mut save_pj: WinSave = WinSave { vals: null, slot: null, alloc: 0, n: 0, m: 0, row: 0 }
+        if has_win == 1 {
+            win_save(p, &save_pj)
+            p[0].win_row = order[skip + o]
+        }
         let mut out: Row = row_alloc(width)
         let mut ci: i32 = 0
         let mut c: i32 = 0
@@ -4291,11 +5307,20 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
             }
             c = c + 1
         }
+        if has_win == 1 {
+            win_restore(p, save_pj)
+        }
         rbuf_put(res, o, out, width)
         row_free(&out)
         o = o + 1
     }
     mem_free(order as ptr<void>)
+    if has_win == 1 {
+        win_teardown(p)
+    }
+    if worder != null {
+        mem_free(worder as ptr<void>)
+    }
     nres[0] = outn
     return 0
 }
@@ -4477,6 +5502,13 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
         gperm[pb] = pkey
         pa = pa + 1
     }
+    # window functions: a grouped query's windows run over the post-HAVING
+    # group output rows, so window columns are deferred here and filled after
+    # the pass below
+    let mut has_win2: i32 = 0
+    if sel_has_window_deep(p, sel) == 1 {
+        has_win2 = 1
+    }
     # build one result row per group (HAVING filters first)
     let width: i32 = select_width(db, sel, tis, ntis)
     let mut out: ptr<Row> = null
@@ -4484,6 +5516,9 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
     let mut og: ptr<i32> = null
     let mut og_cap: i32 = 0
     let mut nout: i32 = 0
+    let mut wcol: array<i32, 16> = []
+    let mut wpos: array<i32, 16> = []
+    let mut nwcol: i32 = 0
     let mut g4: i32 = 0
     while g4 < ngroups {
         let gg: i32 = gperm[g4]
@@ -4513,6 +5548,15 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
                     }
                     t = t + 1
                 }
+            } elif has_win2 == 1 and expr_has_window(p, sel.cols[c].expr) == 1 {
+                # deferred window column: value filled after the window pass
+                outrow.cells[ci] = v_null()
+                if nwcol < 16 {
+                    wcol[nwcol] = c
+                    wpos[nwcol] = nout
+                    nwcol = nwcol + 1
+                }
+                ci = ci + 1
             } else {
                 if sel.cols[c].is_agg == 1 {
                     outrow.cells[ci] = eval_expr_group(p, db, src_rows, gmembers, gbase, gcnt, sel.cols[c].expr)
@@ -4530,11 +5574,78 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
         nout = nout + 1
         g4 = g4 + 1
     }
+    if has_win2 == 1 and nwcol > 0 {
+        # window pass over the group output rows (post-HAVING); the row
+        # context maps each output position to its group's member range
+        let mut gst_pos: ptr<i32> = null
+        let mut gst_cap: i32 = 0
+        let mut gct_pos: ptr<i32> = null
+        let mut gct_cap: i32 = 0
+        let mut pi3: i32 = 0
+        while pi3 < nout {
+            i32arr_grow(&gst_pos, &gst_cap, pi3 + 1)
+            i32arr_grow(&gct_pos, &gct_cap, pi3 + 1)
+            gst_pos[pi3] = gstart[og[pi3]]
+            gct_pos[pi3] = gcount[og[pi3]]
+            pi3 = pi3 + 1
+        }
+        let mut wctx2: WinRowCtx = WinRowCtx { src_rows: src_rows, sel_idx: null, g_members: gmembers, g_start: gst_pos, g_count: gct_pos, g_grep: grep, db: db }
+        let mut pos0b: array<i32, 16> = []
+        let mut worder2: ptr<i32> = null
+        if win_compute(p, db, sel, wctx2, nout, &worder2, pos0b) != 0 {
+            mem_free(gst_pos as ptr<void>)
+            mem_free(gct_pos as ptr<void>)
+            return 1
+        }
+        mem_free(gst_pos as ptr<void>)
+        mem_free(gct_pos as ptr<void>)
+        # fill the deferred window columns (whole expressions: aggregates in a
+        # window column evaluate over the group, EX_WIN reads the pass values)
+        let mut wi3: i32 = 0
+        while wi3 < nwcol {
+            let mut save_gw: WinSave = WinSave { vals: null, slot: null, alloc: 0, n: 0, m: 0, row: 0 }
+            win_save(p, &save_gw)
+            p[0].win_row = wpos[wi3]
+            out[wpos[wi3]].cells[wcol[wi3]] = eval_expr_group(p, db, src_rows, gmembers, gstart[og[wpos[wi3]]], gcount[og[wpos[wi3]]], sel.cols[wcol[wi3]].expr)
+            win_restore(p, save_gw)
+            wi3 = wi3 + 1
+        }
+        p[0].win_row = 0
+        if worder2 != null and sel.has_order == 0 {
+            # like the non-grouped case, grouped window queries emit their
+            # rows in the controlling window's sorted order (SQLite)
+            let mut out2: ptr<Row> = null
+            let mut out2_cap: i32 = 0
+            let mut og2: ptr<i32> = null
+            let mut og2_cap: i32 = 0
+            let mut ri: i32 = 0
+            while ri < nout {
+                rowarr_grow(&out2, &out2_cap, ri + 1)
+                i32arr_grow(&og2, &og2_cap, ri + 1)
+                out2[ri] = out[worder2[ri]]
+                og2[ri] = og[worder2[ri]]
+                ri = ri + 1
+            }
+            # out2 shallow-copies the rows (shared cells), so free only the
+            # arrays here; the cells are owned via out2 now
+            mem_free(out as ptr<void>)
+            mem_free(og as ptr<void>)
+            out = out2
+            og = og2
+        }
+        if worder2 != null {
+            mem_free(worder2 as ptr<void>)
+        }
+    }
     # ORDER BY on groups: order expressions evaluate over each group
     if check_order_range(p, db, sel, tis, ntis, bases) != 0 {
         return 1
     }
     if sel.has_order == 1 and sel.order_count > 0 {
+        let mut save_gob: WinSave = WinSave { vals: null, slot: null, alloc: 0, n: 0, m: 0, row: 0 }
+        if has_win2 == 1 {
+            win_save(p, &save_gob)
+        }
         let mut a: i32 = 0
         while a < nout {
             let mut b: i32 = 0
@@ -4544,7 +5655,13 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
                 while t < sel.order_count and cmp == 0 {
                     let ga: i32 = og[b + 1]
                     let gb2: i32 = og[b]
+                    if has_win2 == 1 {
+                        p[0].win_row = b + 1
+                    }
                     let va: Value = eval_order_group(p, db, sel, tis, ntis, bases, src_rows, gmembers, gstart[ga], gcount[ga], sel.order_exprs[t])
+                    if has_win2 == 1 {
+                        p[0].win_row = b
+                    }
                     let vb: Value = eval_order_group(p, db, sel, tis, ntis, bases, src_rows, gmembers, gstart[gb2], gcount[gb2], sel.order_exprs[t])
                     cmp = v_compare(va, vb)
                     if sel.order_descs[t] == 1 {
@@ -4563,6 +5680,9 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
                 b = b + 1
             }
             a = a + 1
+        }
+        if has_win2 == 1 {
+            win_restore(p, save_gob)
         }
     }
     # DISTINCT dedups the sorted groups by full width, then LIMIT, then
@@ -4604,6 +5724,9 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
     }
     nres[0] = outn
     # free the scratch (the result buffer owns its copies)
+    if has_win2 == 1 {
+        win_teardown(p)
+    }
     rowarr_free(out, nout)
     mem_free(og as ptr<void>)
     mem_free(grep as ptr<void>)
@@ -5540,11 +6663,31 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
         return 1
     }
     let mut rc: i32 = 0
+    let mut has_win: i32 = 0
+    if sel_has_window_deep(p, sel) == 1 {
+        has_win = 1
+    }
     if ntis >= 2 or sel_tree_has_join(p, sel) == 1 {
         if mode == 1 {
             rc = exec_select_join(db, p, sel, tis, ntis, bases, res, nres)
         } else {
             rc = exec_select_join(db, p, sel, tis, ntis, bases, &scratch, &nr)
+            if rc == 0 {
+                print_result(db, sel, tis, ntis, bases, &scratch, nr)
+            }
+            rbuf_free(&scratch)
+        }
+        mem_free(tis as ptr<void>)
+        mem_free(bases as ptr<void>)
+        return rc
+    }
+    if has_win == 1 {
+        # window queries run in the tree-walking executor (the VDBE never
+        # compiles EX_WIN); finish_select performs the window pass
+        if mode == 1 {
+            rc = exec_select_tree(db, p, sel, res, nres)
+        } else {
+            rc = exec_select_tree(db, p, sel, &scratch, &nr)
             if rc == 0 {
                 print_result(db, sel, tis, ntis, bases, &scratch, nr)
             }

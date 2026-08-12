@@ -13,9 +13,12 @@ import sqlite.value {
 }
 import sqlite.pager { DbFile, pager_init }
 import sqlite.ast {
-    NameBuf, ColDef, Expr, CorrFrame, SelectStmt,
+    NameBuf, ColDef, Expr, CorrFrame, SelectStmt, WinSpec,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR, EX_CASE,
-    EX_WHEN, EX_CAST, EX_SUBQ, SUBQ_IN
+    EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN, SUBQ_IN,
+    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
+    FN_ROW_NUMBER, FN_RANK, FN_DENSE_RANK, FN_NTILE, FN_LAG, FN_LEAD,
+    FN_FIRST_VALUE, FN_LAST_VALUE, FN_NTH_VALUE, FN_CUME_DIST, FN_PERCENT_RANK
 }
 import sqlite.parser { Parser }
 import sqlite.dynarr {
@@ -1021,6 +1024,372 @@ export function expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
     return 0
 }
 
+# does this expression tree contain a window-function node (EX_WIN)? The walk
+# is the same shape as expr_has_func: window nodes may hide anywhere in a
+# projection expression (1 + row_number() OVER ()), so all positions recurse.
+export function expr_has_window(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_WIN {
+        return 1
+    }
+    if e.kind == EX_FUNC or e.kind == EX_BINARY {
+        if e.left >= 0 and expr_has_window(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_has_window(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_has_window(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        if e.right >= 0 {
+            return expr_has_window(p, e.right)
+        }
+        return 0
+    }
+    if e.kind == EX_CASE or e.kind == EX_WHEN {
+        if e.left >= 0 and expr_has_window(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_has_window(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_has_window(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_SUBQ {
+        # only the probe is in this scope (a window inside the subquery is the
+        # subquery's own business); never walk e.col (a Parser.subs index)
+        if e.left >= 0 and expr_has_window(p, e.left) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_ROW {
+        let mut cn6: i32 = eidx
+        while cn6 >= 0 {
+            if expr_has_window(p, p[0].arena[cn6].left) == 1 {
+                return 1
+            }
+            cn6 = p[0].arena[cn6].right
+        }
+        return 0
+    }
+    return 0
+}
+
+# name of the first window function found in the tree (for the "misuse of
+# window function <name>()" error), or "" if there is none
+export function expr_first_window_name(p: ptr<Parser>, eidx: i32) -> string {
+    let node: i32 = expr_first_window_node(p, eidx)
+    if node < 0 {
+        return ""
+    }
+    return win_fnc_name(p[0].arena[node].fnc)
+}
+
+# arena index of the first EX_WIN node in the tree (-1 if none)
+function expr_first_window_node(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_WIN {
+        return eidx
+    }
+    if e.kind == EX_FUNC or e.kind == EX_BINARY {
+        let mut n: i32 = 0 - 1
+        if e.left >= 0 {
+            n = expr_first_window_node(p, e.left)
+        }
+        if n < 0 and e.right >= 0 {
+            n = expr_first_window_node(p, e.right)
+        }
+        if n < 0 and e.col >= 0 {
+            n = expr_first_window_node(p, e.col)
+        }
+        return n
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        if e.right >= 0 {
+            return expr_first_window_node(p, e.right)
+        }
+        return 0 - 1
+    }
+    if e.kind == EX_CASE or e.kind == EX_WHEN {
+        let mut n2: i32 = 0 - 1
+        if e.left >= 0 {
+            n2 = expr_first_window_node(p, e.left)
+        }
+        if n2 < 0 and e.right >= 0 {
+            n2 = expr_first_window_node(p, e.right)
+        }
+        if n2 < 0 and e.col >= 0 {
+            n2 = expr_first_window_node(p, e.col)
+        }
+        return n2
+    }
+    if e.kind == EX_ROW {
+        let mut cn7: i32 = eidx
+        while cn7 >= 0 {
+            let n3: i32 = expr_first_window_node(p, p[0].arena[cn7].left)
+            if n3 >= 0 {
+                return n3
+            }
+            cn7 = p[0].arena[cn7].right
+        }
+    }
+    return 0 - 1
+}
+
+# collect the distinct window-spec indices (Expr.op of EX_WIN nodes) used by
+# one expression tree (does not descend into EX_SUBQ — nested selects resolve
+# their own windows when they execute). seen must hold up to 16 entries.
+function expr_collect_win_ops(p: ptr<Parser>, eidx: i32, seen: ptr<i32>, nseen: ptr<i32>) {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_WIN {
+        let mut dup: i32 = 0
+        let mut i: i32 = 0
+        while i < nseen[0] {
+            if seen[i] == e.op {
+                dup = 1
+            }
+            i = i + 1
+        }
+        if dup == 0 and nseen[0] < 16 {
+            seen[nseen[0]] = e.op
+            nseen[0] = nseen[0] + 1
+        }
+        return
+    }
+    if e.kind == EX_FUNC or e.kind == EX_BINARY {
+        if e.left >= 0 {
+            expr_collect_win_ops(p, e.left, seen, nseen)
+        }
+        if e.right >= 0 {
+            expr_collect_win_ops(p, e.right, seen, nseen)
+        }
+        if e.col >= 0 {
+            expr_collect_win_ops(p, e.col, seen, nseen)
+        }
+        return
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        if e.right >= 0 {
+            expr_collect_win_ops(p, e.right, seen, nseen)
+        }
+        return
+    }
+    if e.kind == EX_CASE or e.kind == EX_WHEN {
+        if e.left >= 0 {
+            expr_collect_win_ops(p, e.left, seen, nseen)
+        }
+        if e.right >= 0 {
+            expr_collect_win_ops(p, e.right, seen, nseen)
+        }
+        if e.col >= 0 {
+            expr_collect_win_ops(p, e.col, seen, nseen)
+        }
+        return
+    }
+    if e.kind == EX_ROW {
+        let mut cn8: i32 = eidx
+        while cn8 >= 0 {
+            expr_collect_win_ops(p, p[0].arena[cn8].left, seen, nseen)
+            cn8 = p[0].arena[cn8].right
+        }
+        return
+    }
+}
+
+# like expr_has_window, but EX_SUBQ nodes also count when the subquery
+# (transitively) contains a window — such statements must run in the
+# tree-walking executor. The misuse checks keep using expr_has_window (no
+# descent), since a subquery's own windows are not in the enclosing scope.
+function expr_has_window_deep(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_WIN {
+        return 1
+    }
+    if e.kind == EX_FUNC or e.kind == EX_BINARY {
+        if e.left >= 0 and expr_has_window_deep(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_has_window_deep(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_has_window_deep(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        if e.right >= 0 {
+            return expr_has_window_deep(p, e.right)
+        }
+        return 0
+    }
+    if e.kind == EX_CASE or e.kind == EX_WHEN {
+        if e.left >= 0 and expr_has_window_deep(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_has_window_deep(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_has_window_deep(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_SUBQ {
+        if e.left >= 0 and expr_has_window_deep(p, e.left) == 1 {
+            return 1
+        }
+        if e.col >= 0 and e.col < p[0].nsubs and sel_has_window_deep(p, p[0].subs[e.col]) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_ROW {
+        let mut cn10: i32 = eidx
+        while cn10 >= 0 {
+            if expr_has_window_deep(p, p[0].arena[cn10].left) == 1 {
+                return 1
+            }
+            cn10 = p[0].arena[cn10].right
+        }
+        return 0
+    }
+    return 0
+}
+
+# 1 if any expression in this select (projection, WHERE, GROUP BY, HAVING,
+# ORDER BY, or inside any nested subquery / FROM subquery / CTE body)
+# contains a window-function node. Used by exec_stmt to route window queries
+# through the tree-walking executor (the VDBE never compiles EX_WIN).
+export function sel_has_window_deep(p: ptr<Parser>, sel: SelectStmt) -> i32 {
+    if sel.has_window == 1 {
+        return 1
+    }
+    let mut c: i32 = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 0 and expr_has_window_deep(p, sel.cols[c].expr) == 1 {
+            return 1
+        }
+        c = c + 1
+    }
+    if sel.has_where == 1 and expr_has_window_deep(p, sel.where_expr) == 1 {
+        return 1
+    }
+    if sel.has_having == 1 and expr_has_window_deep(p, sel.having_expr) == 1 {
+        return 1
+    }
+    let mut g: i32 = 0
+    while g < sel.group_count {
+        if expr_has_window_deep(p, sel.group_exprs[g]) == 1 {
+            return 1
+        }
+        g = g + 1
+    }
+    let mut o: i32 = 0
+    while o < sel.order_count {
+        if expr_has_window_deep(p, sel.order_exprs[o]) == 1 {
+            return 1
+        }
+        o = o + 1
+    }
+    # FROM subqueries and CTE bodies are separate SelectStmts whose trees are
+    # not reachable through this select's expressions
+    let mut f: i32 = 0
+    while f < sel.from_count {
+        if sel.from_subq != null and sel.from_subq[f] >= 0 and
+           sel_has_window_deep(p, p[0].subs[sel.from_subq[f]]) == 1 {
+            return 1
+        }
+        f = f + 1
+    }
+    let mut ct: i32 = 0
+    while ct < sel.cte_count {
+        if sel_has_window_deep(p, p[0].subs[sel.cte_subs[ct]]) == 1 {
+            return 1
+        }
+        ct = ct + 1
+    }
+    # compound (UNION/INTERSECT/EXCEPT) arms
+    let mut sa: i32 = 0
+    while sa < sel.set_count {
+        if sel_has_window_deep(p, p[0].subs[sel.set_subs[sa]]) == 1 {
+            return 1
+        }
+        sa = sa + 1
+    }
+    return 0
+}
+
+# "misuse of window function <name>()" — the resolve-time rejection message
+# for window functions in banned positions (WHERE / GROUP BY / HAVING / ON /
+# another window's OVER clause).
+function win_misuse_msg(p: ptr<Parser>, name: string) -> string {
+    let pre: string = "misuse of window function " + name
+    let msg: string = pre + "()"
+    return msg
+}
+
+# display name of a window function code (lowercase, like sqlite)
+export function win_fnc_name(fnc: i32) -> string {
+    if fnc == FN_ROW_NUMBER {
+        return "row_number"
+    }
+    if fnc == FN_RANK {
+        return "rank"
+    }
+    if fnc == FN_DENSE_RANK {
+        return "dense_rank"
+    }
+    if fnc == FN_NTILE {
+        return "ntile"
+    }
+    if fnc == FN_LAG {
+        return "lag"
+    }
+    if fnc == FN_LEAD {
+        return "lead"
+    }
+    if fnc == FN_FIRST_VALUE {
+        return "first_value"
+    }
+    if fnc == FN_LAST_VALUE {
+        return "last_value"
+    }
+    if fnc == FN_NTH_VALUE {
+        return "nth_value"
+    }
+    if fnc == FN_CUME_DIST {
+        return "cume_dist"
+    }
+    if fnc == FN_PERCENT_RANK {
+        return "percent_rank"
+    }
+    if fnc == FN_COUNT {
+        return "count"
+    }
+    if fnc == FN_SUM {
+        return "sum"
+    }
+    if fnc == FN_AVG {
+        return "avg"
+    }
+    if fnc == FN_MIN {
+        return "min"
+    }
+    if fnc == FN_MAX {
+        return "max"
+    }
+    return "window"
+}
+
 # Resolve every column reference in one expression tree to its offset within
 # a joined row (recursive). tis[] maps FROM position -> table index; bases[t]
 # is the cell offset of table t's columns in the joined row (bases[t] == 0 and
@@ -1265,6 +1634,20 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
         }
         return resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, e.col)
     }
+    if e.kind == EX_WIN {
+        # window function: resolve the argument expressions (e.op is a
+        # Parser.wins index, never walked here)
+        if e.right >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, e.right) != 0 {
+            return 1
+        }
+        if e.col >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, e.col) != 0 {
+            return 1
+        }
+        if e.left >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, e.left) != 0 {
+            return 1
+        }
+        return 0
+    }
     if e.kind == EX_SUBQ {
         # the subquery resolves its own columns when it runs; only the IN-probe
         # expression (e.left) belongs to this scope. e.col is a Parser.subs
@@ -1407,13 +1790,19 @@ function expr_refs_unknown(p: ptr<Parser>, dbp: ptr<Database>, sub: SelectStmt, 
         if e.left >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.left) == 1 {
             return 1
         }
-        if expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.right) == 1 {
+        if e.right >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.right) == 1 {
             return 1
         }
-        return expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.col)
+        if e.col >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.col) == 1 {
+            return 1
+        }
+        return 0
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
-        return expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.right)
+        if e.right >= 0 {
+            return expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.right)
+        }
+        return 0
     }
     if e.kind == EX_FUNC or e.kind == EX_CASE {
         if e.right >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.right) == 1 {
@@ -1469,13 +1858,19 @@ function expr_tree_has_join(p: ptr<Parser>, eidx: i32) -> i32 {
         return sel_tree_has_join(p, sub)
     }
     if e.kind == EX_BINARY {
-        if expr_tree_has_join(p, e.left) == 1 {
+        if e.left >= 0 and expr_tree_has_join(p, e.left) == 1 {
             return 1
         }
-        return expr_tree_has_join(p, e.right)
+        if e.right >= 0 and expr_tree_has_join(p, e.right) == 1 {
+            return 1
+        }
+        return 0
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
-        return expr_tree_has_join(p, e.right)
+        if e.right >= 0 {
+            return expr_tree_has_join(p, e.right)
+        }
+        return 0
     }
     if e.kind == EX_FUNC {
         if e.right >= 0 and expr_tree_has_join(p, e.right) == 1 {
@@ -1505,10 +1900,13 @@ function expr_tree_has_join(p: ptr<Parser>, eidx: i32) -> i32 {
         if e.left >= 0 and expr_tree_has_join(p, e.left) == 1 {
             return 1
         }
-        if expr_tree_has_join(p, e.right) == 1 {
+        if e.right >= 0 and expr_tree_has_join(p, e.right) == 1 {
             return 1
         }
-        return expr_tree_has_join(p, e.col)
+        if e.col >= 0 and expr_tree_has_join(p, e.col) == 1 {
+            return 1
+        }
+        return 0
     }
     if e.kind == EX_ROW {
         let mut cn8: i32 = eidx
@@ -1798,6 +2196,84 @@ export function resolve_select_full(db: ptr<Database>, p: ptr<Parser>, sel: Sele
             }
         }
         oe = oe + 1
+    }
+    # window functions are banned from WHERE, GROUP BY, HAVING and JOIN ON
+    # clauses (SQLite: "misuse of window function <name>()"), and from the
+    # partition/order/offset expressions of another window's OVER clause.
+    if sel.has_where == 1 and expr_has_window(p, sel.where_expr) == 1 {
+        db_set_err(db, win_misuse_msg(p, expr_first_window_name(p, sel.where_expr)))
+        return 1
+    }
+    let mut gw: i32 = 0
+    while gw < sel.group_count {
+        if expr_has_window(p, sel.group_exprs[gw]) == 1 {
+            db_set_err(db, win_misuse_msg(p, expr_first_window_name(p, sel.group_exprs[gw])))
+            return 1
+        }
+        gw = gw + 1
+    }
+    if sel.has_having == 1 and expr_has_window(p, sel.having_expr) == 1 {
+        db_set_err(db, win_misuse_msg(p, expr_first_window_name(p, sel.having_expr)))
+        return 1
+    }
+    let mut wf: i32 = 0
+    while wf < sel.from_count {
+        if sel.from_on != null and sel.from_on[wf] >= 0 and
+           expr_has_window(p, sel.from_on[wf]) == 1 {
+            db_set_err(db, win_misuse_msg(p, expr_first_window_name(p, sel.from_on[wf])))
+            return 1
+        }
+        wf = wf + 1
+    }
+    # resolve each window spec used by this select: its PARTITION BY / ORDER BY
+    # / frame-offset expressions are ordinary expressions in this scope, and
+    # nesting a window function inside them is a misuse
+    let mut seenw: array<i32, 16> = []
+    let mut nseenw: i32 = 0
+    let mut cw: i32 = 0
+    while cw < sel.col_count {
+        if sel.cols[cw].is_star == 0 {
+            expr_collect_win_ops(p, sel.cols[cw].expr, seenw, &nseenw)
+        }
+        cw = cw + 1
+    }
+    let mut ow2: i32 = 0
+    while ow2 < sel.order_count {
+        expr_collect_win_ops(p, sel.order_exprs[ow2], seenw, &nseenw)
+        ow2 = ow2 + 1
+    }
+    let mut wi2: i32 = 0
+    while wi2 < nseenw {
+        let ws: WinSpec = p[0].wins[seenw[wi2]]
+        let mut pi2: i32 = 0
+        while pi2 < ws.part_count {
+            if expr_has_window(p, ws.part_exprs[pi2]) == 1 {
+                db_set_err(db, win_misuse_msg(p, expr_first_window_name(p, ws.part_exprs[pi2])))
+                return 1
+            }
+            if resolve_expr_cols_multi(p, db, tis, ntis[0], bases, sel.from_alias, ws.part_exprs[pi2]) != 0 {
+                return 1
+            }
+            pi2 = pi2 + 1
+        }
+        let mut oi2: i32 = 0
+        while oi2 < ws.order_count {
+            if expr_has_window(p, ws.order_exprs[oi2]) == 1 {
+                db_set_err(db, win_misuse_msg(p, expr_first_window_name(p, ws.order_exprs[oi2])))
+                return 1
+            }
+            if resolve_expr_cols_multi(p, db, tis, ntis[0], bases, sel.from_alias, ws.order_exprs[oi2]) != 0 {
+                return 1
+            }
+            oi2 = oi2 + 1
+        }
+        if ws.start_expr >= 0 and resolve_expr_cols_multi(p, db, tis, ntis[0], bases, sel.from_alias, ws.start_expr) != 0 {
+            return 1
+        }
+        if ws.end_expr >= 0 and resolve_expr_cols_multi(p, db, tis, ntis[0], bases, sel.from_alias, ws.end_expr) != 0 {
+            return 1
+        }
+        wi2 = wi2 + 1
     }
     # aggregate functions may only appear as the root of an aggregate
     # projection column (SQLite: "misuse of aggregate function"). Without

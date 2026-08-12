@@ -29,13 +29,18 @@ import sqlite.ast {
     SET_UNION_ALL, SET_UNION, SET_INTERSECT_ALL, SET_INTERSECT,
     SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ,
+    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN,
+    WinSpec,
+    WF_UNBOUNDED_PRECEDING, WF_OFFSET_PRECEDING, WF_CURRENT_ROW,
+    WF_OFFSET_FOLLOWING, WF_UNBOUNDED_FOLLOWING,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
     OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT, OP_CONCAT,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
     FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    FN_ROW_NUMBER, FN_RANK, FN_DENSE_RANK, FN_NTILE, FN_LAG, FN_LEAD,
+    FN_FIRST_VALUE, FN_LAST_VALUE, FN_NTH_VALUE, FN_CUME_DIST, FN_PERCENT_RANK,
     TRG_BEFORE, TRG_AFTER, TRG_INSTEAD, TRG_EV_INSERT, TRG_EV_UPDATE, TRG_EV_DELETE,
     RAISE_IGNORE, RAISE_ABORT, RAISE_FAIL, RAISE_ROLLBACK
 }
@@ -54,6 +59,22 @@ export struct Parser {
     subs: ptr<SelectStmt>,   # nested SELECTs (subqueries, CTE bodies, FROM subqueries)
     subs_cap: i32,
     nsubs: i32,
+    wins: ptr<WinSpec>,   # window specifications (one per OVER clause)
+    wins_cap: i32,
+    nwins: i32,
+    # window execution state (set by the window pass, read by eval_expr's
+    # EX_WIN branch): win_vals is flattened [slot * win_n + position], where
+    # slot is each EX_WIN node's position in the current select's window list
+    # and position is the row's index in the windowed set. win_row holds the
+    # position of the row being projected / ordered, so EX_WIN evaluation
+    # works from the shared per-row context without threading extra arguments
+    # through eval_expr. Subquery execution saves/restores this state.
+    win_vals: ptr<Value>,
+    win_slot: ptr<i32>,   # arena index -> slot (-1 = not a window node)
+    win_alloc: i32,       # arena capacity win_slot was sized for
+    win_n: i32,           # number of windowed rows
+    win_m: i32,           # number of window slots in win_vals
+    win_row: i32,         # current row position (0-based)
     db: ptr<void>,  # current Database (set by db_run / exec entries; lets the
                     # executors run subqueries from expression evaluation)
     compound_arm: i32,  # 1 while parsing the right side of a set operator:
@@ -83,10 +104,42 @@ extern {
 # ============================================================================
 
 export function new_parser() -> Parser {
-    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, db: null, compound_arm: 0, allow_raise: 0, raise_kind: 0, raise_msg: [], corr: null, corr_depth: 0, corr_cap: 0 }
+    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, wins: null, wins_cap: 0, nwins: 0, win_vals: null, win_slot: null, win_alloc: 0, win_n: 0, win_m: 0, win_row: 0, db: null, compound_arm: 0, allow_raise: 0, raise_kind: 0, raise_msg: [], corr: null, corr_depth: 0, corr_cap: 0 }
     tokarr_grow(&p.toks, &p.tok_cap, 64)
     exparr_grow(&p.arena, &p.arena_cap, 64)
     return p
+}
+
+# grow the window-spec pool (WinSpec elements)
+function winarr_grow(p: ptr<Parser>, need: i32) {
+    if need <= p[0].wins_cap {
+        return
+    }
+    let mut nc: i32 = p[0].wins_cap * 2
+    if nc < 4 {
+        nc = 4
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    p[0].wins = realloc(p[0].wins as ptr<void>, (nc as i64) * SZ_WINSPEC) as ptr<WinSpec>
+    # zero the fresh slots so an error mid-parse leaves a safe (null-array)
+    # spec for parser_reset to free
+    let mut z: i32 = p[0].wins_cap
+    while z < nc {
+        let mut zs: WinSpec = WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1 }
+        p[0].wins[z] = zs
+        z = z + 1
+    }
+    p[0].wins_cap = nc
+}
+
+# free one window spec's heap arrays
+function win_free(w: WinSpec) {
+    mem_free(w.part_exprs as ptr<void>)
+    mem_free(w.order_exprs as ptr<void>)
+    mem_free(w.order_descs as ptr<void>)
+    mem_free(w.order_nulls as ptr<void>)
 }
 
 # grow the nested-select pool (SelectStmt elements)
@@ -103,6 +156,29 @@ function subarr_grow(p: ptr<Parser>, need: i32) {
     }
     p[0].subs = realloc(p[0].subs as ptr<void>, (nc as i64) * SZ_SELECT) as ptr<SelectStmt>
     p[0].subs_cap = nc
+}
+
+# a zeroed WinSpec / SelectStmt (all pointers null, all counts 0). Used to
+# re-zero pool slots after a reset so a later parse error can never leave a
+# stale already-freed spec in a slot the next reset will free again.
+function zero_winspec() -> WinSpec {
+    return WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1 }
+}
+
+function zero_sub() -> SelectStmt {
+    return SelectStmt {
+        col_count: 0, cols: null, col_cap: 0, from_count: 0, from_tables: null,
+        from_cap: 0, from_jtype: null, from_jtype_cap: 0, from_on: null,
+        from_on_cap: 0, has_from: 0, from_subq: null, from_subq_cap: 0,
+        from_alias: null, from_alias_cap: 0, has_where: 0, where_expr: 0,
+        has_group: 0, group_count: 0, group_exprs: null, group_cap: 0,
+        has_having: 0, having_expr: 0, has_order: 0, order_count: 0,
+        order_exprs: null, order_descs: null, order_cap: 0, has_window: 0,
+        has_limit: 0, limit: 0, has_offset: 0, offset: 0, is_agg: 0,
+        is_distinct: 0, cte_count: 0, cte_names: null, cte_subs: null,
+        cte_cap: 0, cte_subs_cap: 0, set_count: 0, set_ops: null,
+        set_ops_cap: 0, set_subs: null, set_subs_cap: 0
+    }
 }
 
 # free the nested selects' heap arrays (each SelectStmt owns cols/from/order/...
@@ -157,9 +233,23 @@ export function parser_reset(p: ptr<Parser>) {
     let mut i: i32 = 0
     while i < p[0].nsubs {
         sub_free(p[0].subs[i])
+        # re-zero the slot so a later parse error that bumps nsubs without
+        # reassigning the slot can never leave a stale (already-freed) sub
+        # for the next reset to double-free
+        p[0].subs[i] = zero_sub()
         i = i + 1
     }
     p[0].nsubs = 0
+    let mut wi: i32 = 0
+    while wi < p[0].nwins {
+        win_free(p[0].wins[wi])
+        # re-zero the slot so a later parse error that bumps nwins without
+        # reassigning the slot can never leave a stale (already-freed) spec
+        # for the next reset to double-free
+        p[0].wins[wi] = zero_winspec()
+        wi = wi + 1
+    }
+    p[0].nwins = 0
     p[0].ntok = 0
     p[0].pos = 0
     p[0].nexpr = 0
@@ -190,6 +280,20 @@ export function parser_free(p: ptr<Parser>) {
     p[0].subs = null
     p[0].subs_cap = 0
     p[0].nsubs = 0
+    let mut wi: i32 = 0
+    while wi < p[0].nwins {
+        win_free(p[0].wins[wi])
+        wi = wi + 1
+    }
+    mem_free(p[0].wins as ptr<void>)
+    p[0].wins = null
+    p[0].wins_cap = 0
+    p[0].nwins = 0
+    if p[0].win_slot != null {
+        mem_free(p[0].win_slot as ptr<void>)
+        p[0].win_slot = null
+        p[0].win_alloc = 0
+    }
     mem_free(p[0].corr as ptr<void>)
     p[0].corr = null
     p[0].corr_cap = 0
@@ -258,6 +362,12 @@ export function p_err_one(pre: string, n: i64) -> string {
     return msg
 }
 
+# "pre + s" for a two-string error message (same safety rationale)
+export function p_err_two(pre: string, s: string) -> string {
+    let mut msg: string = pre + s
+    return msg
+}
+
 function p_accept_kw(p: ptr<Parser>, kw: string) -> i32 {
     if p_kw(p, kw) == 1 {
         p_advance(p)
@@ -294,9 +404,9 @@ function p_new_expr(p: ptr<Parser>) -> i32 {
     let idx: i32 = p[0].nexpr
     p[0].nexpr = p[0].nexpr + 1
     p[0].arena[idx] = Expr {
-        kind: EX_LITERAL, op: 0, fnc: 0, col: 0,
+        kind: EX_LITERAL, op: 0, fnc: 0, col: 0 - 1,
         colname: NameBuf { b: [] }, tabname: NameBuf { b: [] }, lit: v_null(),
-        left: 0, right: 0, ti: 0
+        left: 0 - 1, right: 0 - 1, ti: 0
     }
     return idx
 }
@@ -487,6 +597,7 @@ function p_peek_is_alias(p: ptr<Parser>) -> i32 {
        tok_is_kw(p[0].toks, p[0].pos, "ORDER") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "HAVING") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "LIMIT") == 1 or
+       tok_is_kw(p[0].toks, p[0].pos, "FROM") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "JOIN") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "INNER") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "CROSS") == 1 or
@@ -1459,6 +1570,39 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     if str_eq(fname, "NONE") == 1 and p_kw(p, "RAISE") {
         fname = "RAISE"
     }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ROW_NUMBER") {
+        fname = "ROW_NUMBER"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "RANK") {
+        fname = "RANK"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "DENSE_RANK") {
+        fname = "DENSE_RANK"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "NTILE") {
+        fname = "NTILE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LAG") {
+        fname = "LAG"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LEAD") {
+        fname = "LEAD"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "FIRST_VALUE") {
+        fname = "FIRST_VALUE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LAST_VALUE") {
+        fname = "LAST_VALUE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "NTH_VALUE") {
+        fname = "NTH_VALUE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "CUME_DIST") {
+        fname = "CUME_DIST"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "PERCENT_RANK") {
+        fname = "PERCENT_RANK"
+    }
     if str_eq(fname, "NONE") == 1 {
         p_set_err(p, "unsupported function")
         return 0
@@ -1536,9 +1680,47 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     if str_eq(fname, "RAISE") {
         fnc = FN_RAISE
     }
+    if str_eq(fname, "ROW_NUMBER") {
+        fnc = FN_ROW_NUMBER
+    }
+    if str_eq(fname, "RANK") {
+        fnc = FN_RANK
+    }
+    if str_eq(fname, "DENSE_RANK") {
+        fnc = FN_DENSE_RANK
+    }
+    if str_eq(fname, "NTILE") {
+        fnc = FN_NTILE
+    }
+    if str_eq(fname, "LAG") {
+        fnc = FN_LAG
+    }
+    if str_eq(fname, "LEAD") {
+        fnc = FN_LEAD
+    }
+    if str_eq(fname, "FIRST_VALUE") {
+        fnc = FN_FIRST_VALUE
+    }
+    if str_eq(fname, "LAST_VALUE") {
+        fnc = FN_LAST_VALUE
+    }
+    if str_eq(fname, "NTH_VALUE") {
+        fnc = FN_NTH_VALUE
+    }
+    if str_eq(fname, "CUME_DIST") {
+        fnc = FN_CUME_DIST
+    }
+    if str_eq(fname, "PERCENT_RANK") {
+        fnc = FN_PERCENT_RANK
+    }
     if fnc == 0 {
         p_set_err(p, "unsupported function")
         return 0
+    }
+    # window-only functions (fnc >= 200) may only be used with an OVER clause
+    let is_winfn: i32 = 0
+    if fnc >= 200 {
+        is_winfn = 1
     }
     p[0].arena[node].fnc = fnc
     p[0].arena[node].right = 0 - 1
@@ -1609,7 +1791,7 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
             p_set_err(p, "DISTINCT aggregates must have exactly one argument")
             return 0
         }
-    } elif p_accept_op(p, ")") == 0 {
+    } elif p_op(p, ")") == 0 {
         let a1: i32 = p_parse_expr(p, 0)
         if p[0].ok == 0 {
             return 0
@@ -1633,6 +1815,7 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
             }
         }
     }
+    # (zero-argument calls: the closing paren is consumed below)
     # MIN/MAX with 2+ args are the scalar min()/max() functions
     if (fnc == FN_MIN or fnc == FN_MAX) and nargs >= 2 {
         if fnc == FN_MIN {
@@ -1645,7 +1828,388 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
         p_set_err(p, "expected )")
         return 0
     }
+    if is_winfn == 1 {
+        # window-only functions take a fixed argument count; validate before
+        # the OVER check so bare misuse reports the arity error first
+        if fnc == FN_ROW_NUMBER or fnc == FN_RANK or fnc == FN_DENSE_RANK or
+           fnc == FN_CUME_DIST or fnc == FN_PERCENT_RANK {
+            if nargs != 0 {
+                p_set_err(p, p_err_two(p_err_two("wrong number of arguments to function ", p_winfn_lname(fnc)), "()"))
+                return 0
+            }
+        }
+        if fnc == FN_NTILE or fnc == FN_FIRST_VALUE or fnc == FN_LAST_VALUE {
+            if nargs != 1 {
+                p_set_err(p, p_err_two(p_err_two("wrong number of arguments to function ", p_winfn_lname(fnc)), "()"))
+                return 0
+            }
+        }
+        if fnc == FN_NTH_VALUE {
+            if nargs != 2 {
+                p_set_err(p, p_err_two(p_err_two("wrong number of arguments to function ", p_winfn_lname(fnc)), "()"))
+                return 0
+            }
+        }
+        if fnc == FN_LAG or fnc == FN_LEAD {
+            if nargs < 1 or nargs > 3 {
+                p_set_err(p, p_err_two(p_err_two("wrong number of arguments to function ", p_winfn_lname(fnc)), "()"))
+                return 0
+            }
+        }
+    }
+    # OVER (...) — window function invocation. Aggregate functions with an
+    # OVER clause become window functions (EX_WIN); window-only functions
+    # REQUIRE it ("misuse of window function ...").
+    let win_idx: i32 = 0 - 1
+    if p_kw(p, "OVER") == 1 {
+        if fnc >= 100 and fnc < 200 {
+            p_set_err(p, p_err_two(p_winfn_lname(fnc), "() may not be used as a window function"))
+            return 0
+        }
+        if p[0].arena[node].op == 1 {
+            p_set_err(p, "DISTINCT is not supported for window functions")
+            return 0
+        }
+        win_idx = p_parse_window(p)
+        if p[0].ok == 0 {
+            return 0
+        }
+        p[0].arena[node].kind = EX_WIN
+        p[0].arena[node].op = win_idx
+        return node
+    }
+    if is_winfn == 1 {
+        # sqlite: "misuse of window function <name>()"
+        p_set_err(p, p_err_two(p_err_two("misuse of window function ", p_winfn_lname(fnc)), "()"))
+        return 0
+    }
     return node
+}
+
+# lowercase display name of a window/aggregate function code (sqlite's error
+# messages use the lowercase spelling)
+function p_winfn_lname(fnc: i32) -> string {
+    if fnc == FN_ROW_NUMBER {
+        return "row_number"
+    }
+    if fnc == FN_RANK {
+        return "rank"
+    }
+    if fnc == FN_DENSE_RANK {
+        return "dense_rank"
+    }
+    if fnc == FN_NTILE {
+        return "ntile"
+    }
+    if fnc == FN_LAG {
+        return "lag"
+    }
+    if fnc == FN_LEAD {
+        return "lead"
+    }
+    if fnc == FN_FIRST_VALUE {
+        return "first_value"
+    }
+    if fnc == FN_LAST_VALUE {
+        return "last_value"
+    }
+    if fnc == FN_NTH_VALUE {
+        return "nth_value"
+    }
+    if fnc == FN_CUME_DIST {
+        return "cume_dist"
+    }
+    if fnc == FN_PERCENT_RANK {
+        return "percent_rank"
+    }
+    return fname_lower(fnc)
+}
+
+# last-resort lowercase mapping (scalar functions like ABS / LENGTH)
+function fname_lower(fnc: i32) -> string {
+    if fnc == FN_ABS {
+        return "abs"
+    }
+    if fnc == FN_LENGTH {
+        return "length"
+    }
+    if fnc == FN_UPPER {
+        return "upper"
+    }
+    if fnc == FN_LOWER {
+        return "lower"
+    }
+    if fnc == FN_ROUND {
+        return "round"
+    }
+    if fnc == FN_COALESCE {
+        return "coalesce"
+    }
+    if fnc == FN_IFNULL {
+        return "ifnull"
+    }
+    if fnc == FN_NULLIF {
+        return "nullif"
+    }
+    if fnc == FN_TYPEOF {
+        return "typeof"
+    }
+    if fnc == FN_SUBSTR {
+        return "substr"
+    }
+    if fnc == FN_INSTR {
+        return "instr"
+    }
+    if fnc == FN_REPLACE {
+        return "replace"
+    }
+    if fnc == FN_TRIM {
+        return "trim"
+    }
+    if fnc == FN_LTRIM {
+        return "ltrim"
+    }
+    if fnc == FN_RTRIM {
+        return "rtrim"
+    }
+    if fnc == FN_HEX {
+        return "hex"
+    }
+    return "function"
+}
+
+# parse an OVER clause: OVER ( [PARTITION BY e,...] [ORDER BY e [ASC|DESC],...]
+# [ROWS|RANGE frame] )  or  OVER <name> (named windows are not supported).
+# Returns the WinSpec index, or -1 with p.ok = 0 on error.
+function p_parse_window(p: ptr<Parser>) -> i32 {
+    p_advance(p)   # OVER
+    # OVER <identifier>: named window reference — no WINDOW clause support
+    if p_peek(p).kind == TK_WORD and p_op(p, "(") == 0 {
+        let mut wn: array<u8, 128> = []
+        tok_raw_copy(p[0].toks, p[0].pos, wn, 127)
+        let wns: string = wn
+        p_advance(p)
+        p_set_err(p, p_err_two("no such window: ", wns))
+        return 0 - 1
+    }
+    if p_accept_op(p, "(") == 0 {
+        p_set_err(p, "expected ( after OVER")
+        return 0 - 1
+    }
+    # OVER (<name>) — a parenthesized named window reference
+    if p_peek(p).kind == TK_WORD and p_kw(p, "PARTITION") == 0 and p_kw(p, "ORDER") == 0 and
+       p_kw(p, "ROWS") == 0 and p_kw(p, "RANGE") == 0 {
+        let mut wn2: array<u8, 128> = []
+        tok_raw_copy(p[0].toks, p[0].pos, wn2, 127)
+        let wns2: string = wn2
+        p_advance(p)
+        p_advance(p)   # closing )
+        p_set_err(p, p_err_two("no such window: ", wns2))
+        return 0 - 1
+    }
+    winarr_grow(p, p[0].nwins + 1)
+    let w: i32 = p[0].nwins
+    p[0].nwins = p[0].nwins + 1
+    let mut ws: WinSpec = WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1 }
+    if p_kw(p, "PARTITION") == 1 {
+        p_advance(p)   # PARTITION
+        if p_kw(p, "BY") == 0 {
+            win_free(ws)
+            p_set_err(p, "expected BY after PARTITION")
+            return 0 - 1
+        }
+        p_advance(p)   # BY
+        while true {
+            let pe: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                win_free(ws)
+                return 0 - 1
+            }
+            i32arr_grow(&ws.part_exprs, &ws.part_cap, ws.part_count + 1)
+            ws.part_exprs[ws.part_count] = pe
+            ws.part_count = ws.part_count + 1
+            if p_accept_op(p, ",") == 0 {
+                break
+            }
+        }
+    }
+    if p_kw(p, "ORDER") == 1 {
+        p_advance(p)   # ORDER
+        if p_kw(p, "BY") == 0 {
+            win_free(ws)
+            p_set_err(p, "expected BY after ORDER")
+            return 0 - 1
+        }
+        p_advance(p)   # BY
+        while true {
+            let oe2: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                win_free(ws)
+                return 0 - 1
+            }
+            let mut desc: i32 = 0
+            if p_kw(p, "DESC") == 1 {
+                desc = 1
+                p_advance(p)
+            } elif p_kw(p, "ASC") == 1 {
+                p_advance(p)
+            }
+            # NULLS FIRST / NULLS LAST overrides the sqlite default (NULLs
+            # first on ASC, last on DESC)
+            let mut nulls: i32 = 0
+            if p_kw(p, "NULLS") == 1 {
+                p_advance(p)
+                if p_kw(p, "FIRST") == 1 {
+                    nulls = 1
+                    p_advance(p)
+                } elif p_kw(p, "LAST") == 1 {
+                    nulls = 2
+                    p_advance(p)
+                } else {
+                    win_free(ws)
+                    p_set_err(p, "expected FIRST or LAST after NULLS")
+                    return 0 - 1
+                }
+            }
+            pair_i32_grow(&ws.order_exprs, &ws.order_descs, &ws.order_cap, ws.order_count + 1)
+            i32arr_grow(&ws.order_nulls, &ws.order_nulls_cap, ws.order_count + 1)
+            ws.order_exprs[ws.order_count] = oe2
+            ws.order_descs[ws.order_count] = desc
+            ws.order_nulls[ws.order_count] = nulls
+            ws.order_count = ws.order_count + 1
+            if p_accept_op(p, ",") == 0 {
+                break
+            }
+        }
+    }
+    # explicit frame: ROWS|RANGE [BETWEEN bound AND bound | bound]
+    let mut fmode: i32 = 0 - 1
+    if p_kw(p, "ROWS") == 1 {
+        fmode = 1
+        p_advance(p)
+    } elif p_kw(p, "RANGE") == 1 {
+        fmode = 0
+        p_advance(p)
+    }
+    if fmode >= 0 {
+        ws.frame_set = 1
+        ws.frame_rows = fmode
+        let mut has_between: i32 = 0
+        if p_kw(p, "BETWEEN") == 1 {
+            has_between = 1
+            p_advance(p)
+        }
+        if p_parse_frame_bound(p, &ws.start_kind, &ws.start_expr) == 0 {
+            return 0 - 1
+        }
+        if has_between == 1 {
+            if p_kw(p, "AND") == 0 {
+                p_set_err(p, "expected AND")
+                return 0 - 1
+            }
+            p_advance(p)   # AND
+            if p_parse_frame_bound(p, &ws.end_kind, &ws.end_expr) == 0 {
+                return 0 - 1
+            }
+        } else {
+            # single-boundary shorthand: a PRECEDING start extends to CURRENT
+            # ROW; a CURRENT ROW or FOLLOWING start extends to UNBOUNDED
+            # FOLLOWING
+            if ws.start_kind == WF_OFFSET_PRECEDING or ws.start_kind == WF_UNBOUNDED_PRECEDING {
+                ws.end_kind = WF_CURRENT_ROW
+            } else {
+                ws.end_kind = WF_UNBOUNDED_FOLLOWING
+            }
+        }
+    }
+    if p_accept_op(p, ")") == 0 {
+        win_free(ws)
+        p_set_err(p, "expected ) to close window definition")
+        return 0 - 1
+    }
+    # default frame: RANGE UNBOUNDED PRECEDING..CURRENT ROW when the window
+    # has an ORDER BY, else RANGE UNBOUNDED PRECEDING..UNBOUNDED FOLLOWING
+    if ws.frame_set == 0 {
+        if ws.order_count > 0 {
+            ws.start_kind = WF_UNBOUNDED_PRECEDING
+            ws.end_kind = WF_CURRENT_ROW
+        } else {
+            ws.start_kind = WF_UNBOUNDED_PRECEDING
+            ws.end_kind = WF_UNBOUNDED_FOLLOWING
+        }
+    }
+    # static frame validation (sqlite: "unsupported frame specification")
+    if ws.start_kind == WF_UNBOUNDED_FOLLOWING or
+       ws.end_kind == WF_UNBOUNDED_PRECEDING {
+        win_free(ws)
+        p_set_err(p, "unsupported frame specification")
+        return 0 - 1
+    }
+    if (ws.start_kind == WF_OFFSET_FOLLOWING or ws.start_kind == WF_UNBOUNDED_FOLLOWING) and
+       (ws.end_kind == WF_OFFSET_PRECEDING or ws.end_kind == WF_UNBOUNDED_PRECEDING) {
+        win_free(ws)
+        p_set_err(p, "unsupported frame specification")
+        return 0 - 1
+    }
+    # RANGE mode with offset boundaries requires exactly one ORDER BY term
+    if ws.frame_rows == 0 and (ws.start_kind == WF_OFFSET_PRECEDING or ws.start_kind == WF_OFFSET_FOLLOWING or
+                               ws.end_kind == WF_OFFSET_PRECEDING or ws.end_kind == WF_OFFSET_FOLLOWING) {
+        if ws.order_count != 1 {
+            win_free(ws)
+            p_set_err(p, "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression")
+            return 0 - 1
+        }
+    }
+    p[0].wins[w] = ws
+    return w
+}
+
+# parse one frame boundary: UNBOUNDED PRECEDING / UNBOUNDED FOLLOWING /
+# CURRENT ROW / <expr> PRECEDING / <expr> FOLLOWING
+function p_parse_frame_bound(p: ptr<Parser>, kind: ptr<i32>, off: ptr<i32>) -> i32 {
+    if p_kw(p, "UNBOUNDED") == 1 {
+        p_advance(p)
+        if p_kw(p, "PRECEDING") == 1 {
+            kind[0] = WF_UNBOUNDED_PRECEDING
+            p_advance(p)
+            return 1
+        }
+        if p_kw(p, "FOLLOWING") == 1 {
+            kind[0] = WF_UNBOUNDED_FOLLOWING
+            p_advance(p)
+            return 1
+        }
+        p_set_err(p, "expected PRECEDING or FOLLOWING")
+        return 0
+    }
+    if p_kw(p, "CURRENT") == 1 {
+        p_advance(p)
+        if p_kw(p, "ROW") == 0 {
+            p_set_err(p, "expected ROW after CURRENT")
+            return 0
+        }
+        p_advance(p)
+        kind[0] = WF_CURRENT_ROW
+        return 1
+    }
+    let e: i32 = p_parse_expr(p, 0)
+    if p[0].ok == 0 {
+        return 0
+    }
+    if p_kw(p, "PRECEDING") == 1 {
+        kind[0] = WF_OFFSET_PRECEDING
+        off[0] = e
+        p_advance(p)
+        return 1
+    }
+    if p_kw(p, "FOLLOWING") == 1 {
+        kind[0] = WF_OFFSET_FOLLOWING
+        off[0] = e
+        p_advance(p)
+        return 1
+    }
+    p_set_err(p, "expected PRECEDING or FOLLOWING")
+    return 0
 }
 
 # does this expression tree contain an aggregate function node? Scalar
@@ -1698,6 +2262,49 @@ function p_expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
             return 1
         }
         return p_expr_has_func(p, e.col)
+    }
+    return 0
+}
+
+# does this expression tree contain a window-function node? (local copy of
+# dbtypes.expr_has_window; the EX_WIN walk is the same shape as the aggregate
+# walk but only recurses into argument positions — the OVER spec's partition /
+# order terms are validated separately, so a window nested there is rejected
+# with the dedicated "misuse" error at resolve time)
+function p_expr_has_window(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_WIN {
+        return 1
+    }
+    if e.kind == EX_FUNC or e.kind == EX_BINARY {
+        if e.left >= 0 and p_expr_has_window(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and p_expr_has_window(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and p_expr_has_window(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        if e.right >= 0 {
+            return p_expr_has_window(p, e.right)
+        }
+        return 0
+    }
+    if e.kind == EX_CASE or e.kind == EX_WHEN {
+        if e.left >= 0 and p_expr_has_window(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and p_expr_has_window(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and p_expr_has_window(p, e.col) == 1 {
+            return 1
+        }
+        return 0
     }
     return 0
 }
@@ -1855,6 +2462,12 @@ function p_parse_returning(p: ptr<Parser>, ret: ptr<RetClause>, dml: i32) -> i32
                 }
             } else {
                 p_capture_expr(p, &ret[0].alias[ret[0].count], tstart, tend)
+            }
+            # SQLite's implicit alias form `expr name` (no AS)
+            if p_peek_is_alias(p) == 1 {
+                if p_read_name(p, ret[0].alias[ret[0].count].b, 127) == 0 {
+                    return 0
+                }
             }
             ret[0].count = ret[0].count + 1
             if p_accept_op(p, ",") == 1 {
@@ -3321,6 +3934,9 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                 s[0].select.cols[ncols].is_agg = 1
                 s[0].select.is_agg = 1
             }
+            if p_expr_has_window(p, e) == 1 {
+                s[0].select.has_window = 1
+            }
             # output name: an AS alias, else the column name for a bare column
             # reference (qualifier stripped, like the sqlite3 CLI), else the
             # raw SQL text of the expression
@@ -3344,6 +3960,13 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                 # everything else (unary ops, parens around operators, binary
                 # expressions): the header is the raw SQL text, like sqlite3
                 p_capture_expr(p, &s[0].select.cols[ncols].out, tstart, tend)
+            }
+            # SQLite's implicit alias form `expr name` (no AS) — applies to any
+            # expression, overriding the header
+            if p_peek_is_alias(p) == 1 {
+                if p_read_name(p, s[0].select.cols[ncols].out.b, 127) == 0 {
+                    return 0
+                }
             }
         }
         ncols = ncols + 1
@@ -3510,6 +4133,9 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             }
             s[0].select.order_exprs[s[0].select.order_count] = o
             s[0].select.order_descs[s[0].select.order_count] = 0
+            if p_expr_has_window(p, o) == 1 {
+                s[0].select.has_window = 1
+            }
             if p_accept_kw(p, "DESC") == 1 {
                 s[0].select.order_descs[s[0].select.order_count] = 1
             } else {

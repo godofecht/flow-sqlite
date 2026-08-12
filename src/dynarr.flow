@@ -31,9 +31,10 @@ export const SZ_INSTR: i64 = 16
 export const SZ_AGGACC: i64 = 576
 export const SZ_TABLE: i64 = 216
 export const SZ_INDEX: i64 = 296
-export const SZ_SELECT: i64 = 248
+export const SZ_SELECT: i64 = 288
+export const SZ_WINSPEC: i64 = 80
 export const SZ_VIEW: i64 = 152
-export const SZ_TRIGGER: i64 = 304
+export const SZ_TRIGGER: i64 = 288
 export const SZ_RBUF: i64 = 16
 
 # free a heap block (null-safe)
