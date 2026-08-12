@@ -827,6 +827,16 @@ export function expr_has_col(p: ptr<Parser>, eidx: i32) -> i32 {
         }
         return 0
     }
+    if e.kind == EX_ROW {
+        let mut cn6: i32 = eidx
+        while cn6 >= 0 {
+            if expr_has_col(p, p[0].arena[cn6].left) == 1 {
+                return 1
+            }
+            cn6 = p[0].arena[cn6].right
+        }
+        return 0
+    }
     return 0
 }
 
@@ -995,6 +1005,16 @@ export function expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
         # the subquery's own business); never walk e.col (a Parser.subs index)
         if e.left >= 0 and expr_has_func(p, e.left) == 1 {
             return 1
+        }
+        return 0
+    }
+    if e.kind == EX_ROW {
+        let mut cn5: i32 = eidx
+        while cn5 >= 0 {
+            if expr_has_func(p, p[0].arena[cn5].left) == 1 {
+                return 1
+            }
+            cn5 = p[0].arena[cn5].right
         }
         return 0
     }
@@ -1254,6 +1274,18 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
         }
         return 0
     }
+    if e.kind == EX_ROW {
+        # row-value chain: this node holds left = element, right = next node;
+        # every element belongs to this scope
+        let mut cn4: i32 = eidx
+        while cn4 >= 0 {
+            if resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, p[0].arena[cn4].left) != 0 {
+                return 1
+            }
+            cn4 = p[0].arena[cn4].right
+        }
+        return 0
+    }
     return 0
 }
 
@@ -1403,6 +1435,16 @@ function expr_refs_unknown(p: ptr<Parser>, dbp: ptr<Database>, sub: SelectStmt, 
         }
         return 0
     }
+    if e.kind == EX_ROW {
+        let mut cn7: i32 = eidx
+        while cn7 >= 0 {
+            if expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, p[0].arena[cn7].left) == 1 {
+                return 1
+            }
+            cn7 = p[0].arena[cn7].right
+        }
+        return 0
+    }
     return 0
 }
 
@@ -1467,6 +1509,16 @@ function expr_tree_has_join(p: ptr<Parser>, eidx: i32) -> i32 {
             return 1
         }
         return expr_tree_has_join(p, e.col)
+    }
+    if e.kind == EX_ROW {
+        let mut cn8: i32 = eidx
+        while cn8 >= 0 {
+            if expr_tree_has_join(p, p[0].arena[cn8].left) == 1 {
+                return 1
+            }
+            cn8 = p[0].arena[cn8].right
+        }
+        return 0
     }
     return 0
 }

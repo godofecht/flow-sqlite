@@ -32,7 +32,7 @@ import sqlite.dbtypes {
 import sqlite.ast {
     Expr, SelectStmt,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ,
+    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW,
     SUBQ_VALUE, SUBQ_EXISTS, SUBQ_IN, SUBQ_NOTIN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
     OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
@@ -45,7 +45,7 @@ import sqlite.dynarr {
     valarr_alloc, valarr_grow, i32arr_grow, i32arr_alloc, mem_free,
     SZ_INSTR, SZ_AGGACC
 }
-import sqlite.parser { Parser, p_lit_node, p_build_in_values }
+import sqlite.parser { Parser, p_lit_node, p_build_in_values, p_build_in_rows, p_row_width, p_err_num }
 
 extern {
     function malloc(size: i64) -> ptr<void>
@@ -413,6 +413,15 @@ function collect_aggs(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx
         if e.left >= 0 {
             collect_aggs(p, prog, aggmap, e.left)
         }
+        return
+    }
+    if e.kind == EX_ROW {
+        # row probe chain: every element belongs to this scope
+        let mut cn3: i32 = eidx
+        while cn3 >= 0 {
+            collect_aggs(p, prog, aggmap, p[0].arena[cn3].left)
+            cn3 = p[0].arena[cn3].right
+        }
     }
 }
 
@@ -541,6 +550,12 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
     if e.kind == EX_SUBQ {
         return emit_subq(p, prog, aggmap, eidx, ctx)
     }
+    if e.kind == EX_ROW {
+        # a bare row value can only appear as an IN probe / comparison operand,
+        # both of which are desugared before compilation
+        db_set_err(p[0].db as ptr<Database>, "row value misused")
+        return 1
+    }
     return 0
 }
 
@@ -552,9 +567,18 @@ function emit_subq(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
     let e: Expr = p[0].arena[eidx]
     let dbp: ptr<Database> = p[0].db as ptr<Database>
     let sub: SelectStmt = p[0].subs[e.col]
-    if sub.col_count != 1 and e.op != SUBQ_EXISTS {
-        db_set_err(dbp, "sub-select returns more than 1 column")
-        return 1
+    let mut rw: i32 = p_row_width(p, e.left)
+    if e.op != SUBQ_EXISTS {
+        if rw > 0 {
+            # row IN probe: the subquery must return exactly the row width
+            if sub.col_count != rw {
+                db_set_err(dbp, p_err_num("sub-select returns ", sub.col_count as i64, " columns - expected ", rw as i64))
+                return 1
+            }
+        } elif sub.col_count != 1 {
+            db_set_err(dbp, "sub-select returns more than 1 column")
+            return 1
+        }
     }
     let mut sb: ResultBuf = rbuf_new()
     let mut nsb: i32 = 0
@@ -580,18 +604,42 @@ function emit_subq(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
         }
         rc = emit(prog, OP_LITERAL, add_lit(prog, ev), 0, 0)
     } elif e.op == SUBQ_IN or e.op == SUBQ_NOTIN {
-        let mut vals: ptr<Value> = null
-        if nsb > 0 {
-            vals = valarr_alloc(nsb)
-            let mut r: i32 = 0
-            while r < nsb {
-                vals[r] = sb.rows[r].cells[0]
-                r = r + 1
+        if rw > 0 {
+            # row-value IN (a,b) IN (SELECT x,y ...): flatten the materialized
+            # rows into a w x nrows value array and emit the per-row AND/OR
+            # chain (same 3VL as the desugared list form)
+            let mut flat: ptr<Value> = null
+            if nsb > 0 {
+                flat = valarr_alloc(nsb * rw)
+                let mut r: i32 = 0
+                while r < nsb {
+                    let mut c: i32 = 0
+                    while c < rw {
+                        flat[r * rw + c] = sb.rows[r].cells[c]
+                        c = c + 1
+                    }
+                    r = r + 1
+                }
             }
+            let chain: i32 = p_build_in_rows(p, e.left, flat, nsb, rw)
+            if flat != null {
+                mem_free(flat as ptr<void>)
+            }
+            rc = emit_expr(p, prog, aggmap, chain, ctx)
+        } else {
+            let mut vals: ptr<Value> = null
+            if nsb > 0 {
+                vals = valarr_alloc(nsb)
+                let mut r: i32 = 0
+                while r < nsb {
+                    vals[r] = sb.rows[r].cells[0]
+                    r = r + 1
+                }
+            }
+            let chain: i32 = p_build_in_values(p, e.left, vals, nsb)
+            mem_free(vals as ptr<void>)
+            rc = emit_expr(p, prog, aggmap, chain, ctx)
         }
-        let chain: i32 = p_build_in_values(p, e.left, vals, nsb)
-        mem_free(vals as ptr<void>)
-        rc = emit_expr(p, prog, aggmap, chain, ctx)
     }
     rbuf_free(&sb)
     return rc

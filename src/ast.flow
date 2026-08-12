@@ -80,6 +80,13 @@ export const EX_CASE: i32 = 6
 export const EX_WHEN: i32 = 7
 export const EX_CAST: i32 = 8
 export const EX_SUBQ: i32 = 9   # a nested SELECT; col = index into Parser.subs
+export const EX_ROW: i32 = 10   # a parenthesized row value (a, b, ...) used as
+                                # the IN-probe / IN-list element / comparison
+                                # operand; desugared to per-column chains at
+                                # parse time except under EX_SUBQ (row IN
+                                # subquery), where left = first element expr
+                                # and the chain is: left = element, right =
+                                # next EX_ROW node (-1 ends), col = width
 
 # EX_SUBQ modes (stored in Expr.op)
 export const SUBQ_VALUE: i32 = 1   # scalar: first row / first column (NULL if empty)
@@ -266,7 +273,8 @@ export struct InsertStmt {
     upd_exprs: ptr<i32>,    # SET expression arena indices
     upd_cap: i32,
     has_upd_where: i32,
-    upd_where: i32          # DO UPDATE WHERE expression arena index
+    upd_where: i32,         # DO UPDATE WHERE expression arena index
+    ret: RetClause
 }
 
 export struct SelectStmt {
@@ -347,20 +355,50 @@ export struct CreateViewStmt {
     sql: ptr<u8>   # heap-copied CREATE VIEW body text (NUL-terminated)
 }
 
+# RETURNING clause shared by INSERT / UPDATE / DELETE (milestone 17): a
+# projection list evaluated per affected row (new row for INSERT/UPDATE, old
+# row for DELETE), plus optional ORDER BY / LIMIT / OFFSET over the output
+# (UPDATE/DELETE only, exactly like SQLite).
+export struct RetClause {
+    has: i32,            # 1 if a RETURNING clause is present
+    star: i32,           # 1 for RETURNING * (expand to all table columns)
+    count: i32,          # number of projection columns (0 for a star)
+    exprs: ptr<i32>,     # arena indices of the projection expressions
+    alias: ptr<NameBuf>, # per-column output name (empty NameBuf = the header
+    cap: i32,            #   falls back to the bare column name / raw text)
+    has_order: i32,
+    order_count: i32,
+    order_exprs: ptr<i32>,
+    order_descs: ptr<i32>,
+    order_cap: i32,
+    has_limit: i32,
+    limit: i64,
+    has_offset: i32,
+    offset: i64
+}
+
 export struct UpdateStmt {
     table: NameBuf,
     col_count: i32,
     colnames: ptr<NameBuf>,
     exprs: ptr<i32>,      # SET expression arena indices
     col_cap: i32,
+    has_from: i32,        # UPDATE ... FROM <tables> (milestone 17): the
+    from_count: i32,      # FROM list joins against the target table for
+    from_tables: ptr<NameBuf>,   # WHERE / SET / RETURNING evaluation; a
+    from_cap: i32,        # target row matching several joined rows is
+    from_alias: ptr<NameBuf>,    # updated from the LAST match (SQLite)
+    from_alias_cap: i32,
     has_where: i32,
-    where_expr: i32
+    where_expr: i32,
+    ret: RetClause
 }
 
 export struct DeleteStmt {
     table: NameBuf,
     has_where: i32,
-    where_expr: i32
+    where_expr: i32,
+    ret: RetClause
 }
 
 # A statement is a tagged union by value (all variants nested).

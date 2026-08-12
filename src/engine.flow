@@ -38,8 +38,8 @@ import sqlite.ast {
     SET_UNION_ALL, SET_UNION, SET_INTERSECT_ALL, SET_INTERSECT,
     SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, SUBQ_VALUE, SUBQ_EXISTS, SUBQ_IN,
-    SUBQ_NOTIN, JT_INNER, JT_LEFT,
+    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, SUBQ_VALUE, SUBQ_EXISTS,
+    SUBQ_IN, SUBQ_NOTIN, JT_INNER, JT_LEFT,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
     OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
@@ -49,7 +49,7 @@ import sqlite.ast {
     TRG_BEFORE, TRG_AFTER, TRG_INSTEAD, TRG_EV_INSERT, TRG_EV_UPDATE, TRG_EV_DELETE,
     RAISE_IGNORE, RAISE_ABORT, RAISE_FAIL, RAISE_ROLLBACK
 }
-import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free, parser_reset, p_parse_expr_export }
+import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free, parser_reset, p_parse_expr_export, p_row_width, p_err_num }
 import sqlite.dbtypes {
     Database, Row, Table, Index, View, Trigger, ResultBuf,
     db_init, db_set_err, find_table, find_index, find_view, find_trigger,
@@ -70,8 +70,8 @@ import sqlite.idxtree {
     IdxCursor, idx_insert, idx_delete, idx_seek, idx_first, idx_next,
     idx_cur_valid, idx_cur_key, idx_free_pages,
     ikey_put_value, ikey_put_int, ikey_prefix, ikey_rowid_of_entry
-}
-import sqlite.vdbe { exec_select_vdbe, exec_select_vdbe_r }
+}import sqlite.vdbe {
+ exec_select_vdbe, exec_select_vdbe_r }
 
 extern {
     function printf(fmt: string, val: i64) -> i32
@@ -1817,8 +1817,202 @@ function upsert_run_update(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStm
     mem_free(map as ptr<void>)
     return 0
 }
+# ============================================================================
+# RETURNING (milestone 17) — shared collector / finisher for INSERT, UPDATE
+# and DELETE. The collector evaluates the projection (+ ORDER BY keys) per
+# affected row; the finisher sorts, applies LIMIT/OFFSET, then emits.
+# ============================================================================
 
-function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) -> i32 {
+# append one RETURNING row: project `row` (the affected row) through the
+# clause's expressions, plus its ORDER BY keys, for later sort/limit/emit.
+function ret_collect(db: ptr<Database>, p: ptr<Parser>, ti: i32, ret: RetClause, row: Row, rrows: ptr<ptr<Row> >, rrows_cap: ptr<i32>, rkeys: ptr<ptr<Row> >, rkeys_cap: ptr<i32>, nr: ptr<i32>) {
+    let ncols: i32 = db[0].tables[ti].col_count
+    let mut width: i32 = ret.count
+    if ret.star == 1 {
+        width = ncols
+    }
+    let mut proj: Row = row_alloc(width)
+    if ret.star == 1 {
+        let mut k: i32 = 0
+        while k < ncols {
+            proj.cells[k] = row.cells[k]
+            k = k + 1
+        }
+    } else {
+        let mut c: i32 = 0
+        while c < ret.count {
+            proj.cells[c] = eval_expr(p, row, ret.exprs[c])
+            c = c + 1
+        }
+    }
+    rowarr_grow(rrows, rrows_cap, nr[0] + 1)
+    rrows[0][nr[0]] = proj
+    if ret.has_order == 1 {
+        let mut keys: Row = row_alloc(ret.order_count)
+        let mut t: i32 = 0
+        while t < ret.order_count {
+            keys.cells[t] = eval_expr(p, row, ret.order_exprs[t])
+            t = t + 1
+        }
+        rowarr_grow(rkeys, rkeys_cap, nr[0] + 1)
+        rkeys[0][nr[0]] = keys
+    }
+    nr[0] = nr[0] + 1
+}
+
+# Build a RETURNING selection mask: sel[i] = 1 for the rows the clause will
+# report. With ORDER BY the candidates sort first and OFFSET/LIMIT picks; the
+# mask is over the ORIGINAL (scan) positions, and the caller always emits in
+# scan order — a documented SQLite quirk (the ORDER BY/LIMIT only SELECTS
+# which rows pass; the output keeps scan order). Without a LIMIT every
+# candidate is selected. Returns the number of selected rows.
+function ret_select(ret: RetClause, keys: ptr<Row>, n: i32, sel: ptr<ptr<i32> >, sel_cap: ptr<i32>) -> i32 {
+    let mut order: ptr<i32> = null
+    let mut order_cap: i32 = 0
+    let mut i: i32 = 0
+    while i < n {
+        i32arr_grow(&order, &order_cap, i + 1)
+        order[i] = i
+        i = i + 1
+    }
+    if ret.has_order == 1 {
+        let mut a: i32 = 0
+        while a < n {
+            let mut b: i32 = 0
+            while b < n - a - 1 {
+                let mut cmp: i32 = 0
+                let mut t: i32 = 0
+                while t < ret.order_count and cmp == 0 {
+                    cmp = v_compare(keys[b + 1].cells[t], keys[b].cells[t])
+                    if ret.order_descs[t] == 1 {
+                        cmp = 0 - cmp
+                    }
+                    t = t + 1
+                }
+                if cmp < 0 {
+                    let tord: i32 = order[b]
+                    order[b] = order[b + 1]
+                    order[b + 1] = tord
+                }
+                b = b + 1
+            }
+            a = a + 1
+        }
+    }
+    let mut start: i32 = 0
+    let mut count: i32 = n
+    if ret.has_offset == 1 and ret.offset > 0 {
+        start = ret.offset as i32
+        if start > n {
+            start = n
+        }
+    }
+    if ret.has_limit == 1 and ret.limit >= 0 {
+        count = ret.limit as i32
+        if count < 0 {
+            count = 0
+        }
+        if start + count > n {
+            count = n - start
+        }
+    }
+    i32arr_grow(sel, sel_cap, n)
+    let mut s: i32 = 0
+    while s < n {
+        sel[0][s] = 0
+        s = s + 1
+    }
+    if ret.has_limit == 1 {
+        let mut k: i32 = 0
+        while k < count {
+            sel[0][order[start + k]] = 1
+            k = k + 1
+        }
+    } else {
+        let mut k2: i32 = 0
+        while k2 < n {
+            sel[0][k2] = 1
+            k2 = k2 + 1
+        }
+    }
+    mem_free(order as ptr<void>)
+    return count
+}
+
+# finish a RETURNING clause: emit every collected row in scan order. The
+# ORDER BY / LIMIT selection already happened in the DML executor (it
+# restricts the write itself, SQLite-style), so no re-selection here — this
+# prints exactly the rows that were written. mode == 1 collects Value rows
+# into res (db_query_* / embedded use); mode == 0 prints the header + rows +
+# count exactly like a SELECT result.
+function ret_finish(db: ptr<Database>, p: ptr<Parser>, ti: i32, ret: RetClause, rrows: ptr<Row>, rkeys: ptr<Row>, nr: i32, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) {
+    let ncols: i32 = db[0].tables[ti].col_count
+    let mut width: i32 = ret.count
+    if ret.star == 1 {
+        width = ncols
+    }
+    if nr == 0 {
+        nres[0] = 0
+        return
+    }
+    if mode == 1 {
+        let mut o: i32 = 0
+        while o < nr {
+            rbuf_put(res, o, rrows[o], width)
+            o = o + 1
+        }
+        nres[0] = nr
+        return
+    }
+    # mode 0: print header + rows + count (identical shape to a SELECT result)
+    let mut line: string = ""
+    let mut ci: i32 = 0
+    if ret.star == 1 {
+        let mut k: i32 = 0
+        while k < ncols {
+            let nb: NameBuf = db[0].tables[ti].cols[k].name
+            let piece: string = nb.b
+            line = line + piece
+            if ci < width - 1 {
+                line = line + "|"
+            }
+            ci = ci + 1
+            k = k + 1
+        }
+    } else {
+        let mut c: i32 = 0
+        while c < ret.count {
+            let piece: string = ret.alias[c].b
+            line = line + piece
+            if ci < width - 1 {
+                line = line + "|"
+            }
+            ci = ci + 1
+            c = c + 1
+        }
+    }
+    printf("%s\n", line)
+    let mut r: i32 = 0
+    while r < nr {
+        let mut rline: string = ""
+        let mut c2: i32 = 0
+        while c2 < width {
+            let mut buf: array<u8, 96> = []
+            v_format(rrows[r].cells[c2], buf, 96)
+            let piece: string = buf
+            rline = rline + piece
+            if c2 < width - 1 {
+                rline = rline + "|"
+            }
+            c2 = c2 + 1
+        }
+        printf("%s\n", rline)
+        r = r + 1
+    }
+    printf("(%lld rows)\n", nr as i64)
+}
+
+function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let ti: i32 = find_table(db, ins[0].table.b)
     if ti < 0 {
         # a write through a view requires an INSTEAD OF INSERT trigger
@@ -1895,6 +2089,32 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) ->
         mem_free(map as ptr<void>)
         return 1
     }
+    # resolve RETURNING projection / ORDER BY column references once, before
+    # any row is touched (the parser leaves EX_COLUMN indices unresolved)
+    if ins[0].ret.has == 1 {
+        let mut rj: i32 = 0
+        while rj < ins[0].ret.count {
+            if resolve_expr_cols(p, db, ti, ins[0].ret.exprs[rj]) != 0 {
+                mem_free(map as ptr<void>)
+                return 1
+            }
+            rj = rj + 1
+        }
+        let mut oj: i32 = 0
+        while oj < ins[0].ret.order_count {
+            if resolve_expr_cols(p, db, ti, ins[0].ret.order_exprs[oj]) != 0 {
+                mem_free(map as ptr<void>)
+                return 1
+            }
+            oj = oj + 1
+        }
+    }
+    # RETURNING row collector (projection rows + ORDER BY keys)
+    let mut rrows: ptr<Row> = null
+    let mut rrows_cap: i32 = 0
+    let mut rkeys: ptr<Row> = null
+    let mut rkeys_cap: i32 = 0
+    let mut nrret: i32 = 0
     # one candidate row per tuple (DEFAULT VALUES = a single all-default row)
     let mut ntup: i32 = ins[0].tuple_count
     if ntup < 1 {
@@ -2019,6 +2239,10 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) ->
                     mem_free(map as ptr<void>)
                     return 1
                 }
+                # RETURNING on an upsert reflects the UPDATED row
+                if ins[0].ret.has == 1 {
+                    ret_collect(db, p, ti, ins[0].ret, db[0].tables[ti].rows[cridx], &rrows, &rrows_cap, &rkeys, &rkeys_cap, &nrret)
+                }
                 row_free(&row)
                 t = t + 1
                 continue
@@ -2096,14 +2320,184 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) ->
             mem_free(map as ptr<void>)
             return atrc
         }
+        # RETURNING output is computed after AFTER triggers (like SQLite)
+        if ins[0].ret.has == 1 {
+            ret_collect(db, p, ti, ins[0].ret, row, &rrows, &rrows_cap, &rkeys, &rkeys_cap, &nrret)
+        }
         t = t + 1
     }
     mem_free(map as ptr<void>)
+    if ins[0].ret.has == 1 {
+        ret_finish(db, p, ti, ins[0].ret, rrows, rkeys, nrret, res, nres, mode)
+        if rrows != null {
+            rowarr_free(rrows, nrret)
+        }
+        if rkeys != null {
+            rowarr_free(rkeys, nrret)
+        }
+    } else {
+        nres[0] = 0
+    }
+    return 0
+}
+
+# Build the new row for table row index r of table ti, gate it (PK collision,
+# NOT NULL, CHECK, BEFORE UPDATE triggers) and store it, filling the
+# changed[]/oldrids[]/oldrows[] arrays for the shared persist loop. Returns 0
+# on success; 1 when a BEFORE trigger RAISE(IGNORE)s the row (nothing stored);
+# other nonzero values are error codes with db.err set.
+function update_store_row(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, ti: i32, map: ptr<i32>, pk_idx: i32, pk_updated: i32, r: i32, src: Row, changed: ptr<ptr<i32> >, changed_cap: ptr<i32>, oldrids: ptr<ptr<i64> >, oldrids_cap: ptr<i32>, oldrows: ptr<ptr<Row> >, oldrows_cap: ptr<i32>, nchanged: ptr<i32>) -> i32 {
+    let ncols: i32 = db[0].tables[ti].col_count
+    let row: Row = db[0].tables[ti].rows[r]
+    # deep copy: the SET writes below must not touch the table's row
+    let mut newrow: Row = row_clone(row, ncols)
+    # src is the row the SET expressions evaluate against: the target row for
+    # a plain UPDATE, or the joined target + FROM row for UPDATE ... FROM
+    let mut j2: i32 = 0
+    while j2 < u[0].col_count {
+        let ci: i32 = map[j2]
+        let v: Value = eval_expr(p, src, u[0].exprs[j2])
+        newrow.cells[ci] = apply_affinity(v, db[0].tables[ti].cols[ci].aff)
+        j2 = j2 + 1
+    }
+    # primary key updated -> the rowid follows the new pk value; reject
+    # collisions with any other row (original or already-updated)
+    if pk_updated == 1 {
+        if newrow.cells[pk_idx].t != TYPE_INTEGER {
+            db_set_err(db, "PRIMARY KEY must be an integer")
+            row_free(&newrow)
+            return 2
+        }
+        newrow.rowid = newrow.cells[pk_idx].i
+        let mut k3: i32 = 0
+        while k3 < db[0].tables[ti].row_count {
+            if k3 != r and db[0].tables[ti].rows[k3].rowid == newrow.rowid {
+                db_set_err(db, "UNIQUE constraint failed")
+                row_free(&newrow)
+                return 2
+            }
+            k3 = k3 + 1
+        }
+    }
+    # NOT NULL + CHECK constraints apply to the updated row too
+    let mut kc: i32 = 0
+    while kc < ncols {
+        if db[0].tables[ti].cols[kc].notnull == 1 and newrow.cells[kc].t == TYPE_NULL {
+            let cnm: string = db[0].tables[ti].cols[kc].name.b
+            let tnm: string = db[0].tables[ti].name.b
+            row_free(&newrow)
+            db_set_err(db, "NOT NULL constraint failed: " + tnm + "." + cnm)
+            return 2
+        }
+        kc = kc + 1
+    }
+    if check_row(db, ti, newrow) != 0 {
+        row_free(&newrow)
+        return 2
+    }
+    # BEFORE UPDATE triggers (OLD = current row, NEW = new values).
+    # RAISE(IGNORE) leaves the row untouched.
+    let btrc: i32 = fire_triggers(db, ti, TRG_EV_UPDATE, TRG_BEFORE, 1, newrow, 1, row, u[0].colnames, u[0].col_count)
+    if btrc == RAISE_IGNORE {
+        row_free(&newrow)
+        return 1
+    }
+    if btrc != 0 {
+        row_free(&newrow)
+        return btrc
+    }
+    i32arr_grow(changed, changed_cap, nchanged[0] + 1)
+    i64arr_grow(oldrids, oldrids_cap, nchanged[0] + 1)
+    rowarr_grow(oldrows, oldrows_cap, nchanged[0] + 1)
+    oldrids[0][nchanged[0]] = row.rowid
+    oldrows[0][nchanged[0]] = row
+    changed[0][nchanged[0]] = r
+    db[0].tables[ti].rows[r] = newrow
+    nchanged[0] = nchanged[0] + 1
     return 0
 }
 
 # UPDATE table SET col = expr, ... [WHERE expr]
-function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i32 {
+# UPDATE ... FROM join scan: fill the joined buffer with the target row's
+# cells plus the LAST cartesian combination of FROM-table rows for which
+# WHERE is true (SQLite updates from an arbitrary — in practice the last —
+# match). Returns 1 if a matching combination exists, 0 otherwise. When the
+# statement has no WHERE, every combination matches and the last wins.
+function update_from_match(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, ti: i32, from_tis: ptr<i32>, bases: ptr<i32>, ntis: i32, joined: Row, trow: Row) -> i32 {
+    let ncols: i32 = db[0].tables[ti].col_count
+    let mut c: i32 = 0
+    while c < ncols {
+        joined.cells[c] = trow.cells[c]
+        c = c + 1
+    }
+    let nf: i32 = u[0].from_count
+    let mut idx: ptr<i32> = i32arr_alloc(nf)
+    let mut best: ptr<i32> = i32arr_alloc(nf)
+    let mut has_best: i32 = 0
+    let mut j: i32 = 0
+    while j < nf {
+        idx[j] = 0
+        best[j] = 0
+        j = j + 1
+    }
+    while true {
+        let mut j2: i32 = 0
+        while j2 < nf {
+            let fti: i32 = from_tis[j2]
+            let fr: i32 = idx[j2]
+            let fbase: i32 = bases[j2 + 1]
+            let mut c2: i32 = 0
+            while c2 < db[0].tables[fti].col_count {
+                joined.cells[fbase + c2] = db[0].tables[fti].rows[fr].cells[c2]
+                c2 = c2 + 1
+            }
+            j2 = j2 + 1
+        }
+        if u[0].has_where == 0 or v_truth(eval_expr(p, joined, u[0].where_expr)) == 1 {
+            # snapshot this matching combination: the scan below keeps
+            # overwriting the buffer, so the LAST match must be replayed after
+            has_best = 1
+            let mut jb: i32 = 0
+            while jb < nf {
+                best[jb] = idx[jb]
+                jb = jb + 1
+            }
+        }
+        # advance the odometer over the FROM tables (last table innermost)
+        let mut j3: i32 = nf - 1
+        while j3 >= 0 {
+            idx[j3] = idx[j3] + 1
+            if idx[j3] < db[0].tables[from_tis[j3]].row_count {
+                break
+            }
+            idx[j3] = 0
+            j3 = j3 - 1
+        }
+        if j3 < 0 {
+            break
+        }
+    }
+    if has_best == 1 {
+        # replay the last matching combination into the joined buffer
+        let mut j4: i32 = 0
+        while j4 < nf {
+            let fti: i32 = from_tis[j4]
+            let fr: i32 = best[j4]
+            let fbase: i32 = bases[j4 + 1]
+            let mut c3: i32 = 0
+            while c3 < db[0].tables[fti].col_count {
+                joined.cells[fbase + c3] = db[0].tables[fti].rows[fr].cells[c3]
+                c3 = c3 + 1
+            }
+            j4 = j4 + 1
+        }
+    }
+    mem_free(idx as ptr<void>)
+    mem_free(best as ptr<void>)
+    return has_best
+}
+
+function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let ti: i32 = find_table(db, u[0].table.b)
     if ti < 0 {
         db_set_err(db, "no such table")
@@ -2144,21 +2538,124 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
         }
         j = j + 1
     }
+    # UPDATE ... FROM scope (milestone 17): the target table plus each FROM
+    # table; a joined row is the target cells followed by each FROM table's
+    # cells. SET exprs and WHERE see the joined row; RETURNING sees only the
+    # target table's columns (SQLite rejects FROM columns there).
+    let mut ntis: i32 = 1
+    let mut tis: ptr<i32> = i32arr_alloc(1 + u[0].from_count)
+    let mut bases: ptr<i32> = i32arr_alloc(1 + u[0].from_count)
+    let mut aliases: ptr<NameBuf> = null
+    let mut alias_cap: i32 = 0
+    let mut from_tis: ptr<i32> = null
+    let mut total_cols: i32 = ncols
+    tis[0] = ti
+    bases[0] = 0
+    if u[0].has_from == 1 {
+        from_tis = i32arr_alloc(u[0].from_count)
+        namearr_grow(&aliases, &alias_cap, u[0].from_count + 1)
+        buf_set_str(aliases[0].b, 127, "")
+        let mut fj: i32 = 0
+        while fj < u[0].from_count {
+            let fti: i32 = find_table(db, u[0].from_tables[fj].b)
+            if fti < 0 {
+                db_set_err(db, "no such table")
+                mem_free(tis as ptr<void>)
+                mem_free(bases as ptr<void>)
+                mem_free(map as ptr<void>)
+                if aliases != null {
+                    mem_free(aliases as ptr<void>)
+                }
+                if from_tis != null {
+                    mem_free(from_tis as ptr<void>)
+                }
+                return 1
+            }
+            from_tis[fj] = fti
+            ntis = ntis + 1
+            tis[fj + 1] = fti
+            bases[fj + 1] = total_cols
+            total_cols = total_cols + db[0].tables[fti].col_count
+            aliases[fj + 1] = u[0].from_alias[fj]
+            fj = fj + 1
+        }
+    }
     # resolve column references inside the SET expressions and WHERE clause
-    # (the parser leaves EX_COLUMN indices unresolved for DML statements)
+    # against the multi-table scope (unqualified names must be unique across
+    # all of them, like a SELECT FROM list)
     let mut jr: i32 = 0
     while jr < u[0].col_count {
-        if resolve_expr_cols(p, db, ti, u[0].exprs[jr]) != 0 {
+        if resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, u[0].exprs[jr]) != 0 {
+            mem_free(tis as ptr<void>)
+            mem_free(bases as ptr<void>)
+            mem_free(map as ptr<void>)
+            if aliases != null {
+                mem_free(aliases as ptr<void>)
+            }
+            if from_tis != null {
+                mem_free(from_tis as ptr<void>)
+            }
             return 1
         }
         jr = jr + 1
     }
-    if u[0].has_where == 1 and resolve_expr_cols(p, db, ti, u[0].where_expr) != 0 {
+    if u[0].has_where == 1 and resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, u[0].where_expr) != 0 {
+        mem_free(tis as ptr<void>)
+        mem_free(bases as ptr<void>)
+        mem_free(map as ptr<void>)
+        if aliases != null {
+            mem_free(aliases as ptr<void>)
+        }
+        if from_tis != null {
+            mem_free(from_tis as ptr<void>)
+        }
         return 1
     }
-    # evaluate new values for every matching row (SET exprs see the old row);
-    # a single-table scope frame lets subqueries in WHERE / SET reference the
-    # candidate row (correlated subqueries)
+    # resolve RETURNING projection / ORDER BY column references too (target
+    # table only — FROM columns are not visible to RETURNING)
+    if u[0].ret.has == 1 {
+        let mut rj: i32 = 0
+        while rj < u[0].ret.count {
+            if resolve_expr_cols(p, db, ti, u[0].ret.exprs[rj]) != 0 {
+                mem_free(tis as ptr<void>)
+                mem_free(bases as ptr<void>)
+                mem_free(map as ptr<void>)
+                if aliases != null {
+                    mem_free(aliases as ptr<void>)
+                }
+                if from_tis != null {
+                    mem_free(from_tis as ptr<void>)
+                }
+                return 1
+            }
+            rj = rj + 1
+        }
+        let mut oj: i32 = 0
+        while oj < u[0].ret.order_count {
+            if resolve_expr_cols(p, db, ti, u[0].ret.order_exprs[oj]) != 0 {
+                mem_free(tis as ptr<void>)
+                mem_free(bases as ptr<void>)
+                mem_free(map as ptr<void>)
+                if aliases != null {
+                    mem_free(aliases as ptr<void>)
+                }
+                if from_tis != null {
+                    mem_free(from_tis as ptr<void>)
+                }
+                return 1
+            }
+            oj = oj + 1
+        }
+    }
+    # RETURNING row collector
+    let mut rrows: ptr<Row> = null
+    let mut rrows_cap: i32 = 0
+    let mut rkeys: ptr<Row> = null
+    let mut rkeys_cap: i32 = 0
+    let mut nrret: i32 = 0
+    # evaluate new values for every matching row (SET exprs see the old row,
+    # or the joined row for UPDATE FROM); a scope frame lets subqueries in
+    # WHERE / SET reference the candidate row (correlated subqueries)
     let mut changed: ptr<i32> = null
     let mut changed_cap: i32 = 0
     let mut oldrids: ptr<i64> = null
@@ -2166,84 +2663,119 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
     let mut oldrows: ptr<Row> = null
     let mut oldrows_cap: i32 = 0
     let mut nchanged: i32 = 0
-    let mut utis: array<i32, 1> = []
-    utis[0] = ti
-    let mut ubases: array<i32, 1> = []
-    ubases[0] = 0
-    corr_push(p, utis, 1, ubases, null)
-    let mut r: i32 = 0
-    while r < db[0].tables[ti].row_count {
-        let row: Row = db[0].tables[ti].rows[r]
-        if u[0].has_where == 1 {
-            let wv: Value = eval_expr(p, row, u[0].where_expr)
-            if v_truth(wv) == 0 {
+    # joined-row scratch buffer (only used when has_from == 1)
+    let mut joined: Row = Row { cells: null, cap: 0, rowid: 0 }
+    if u[0].has_from == 1 {
+        joined = row_alloc(total_cols)
+    }
+    if u[0].ret.has == 1 {
+        # RETURNING path: two-phase. First collect the WHERE-matching
+        # candidates + their ORDER BY keys (evaluated on the OLD row — the
+        # RETURNING ORDER BY sees pre-update values). The selection below
+        # restricts BOTH the write and the returned rows, like SQLite.
+        let mut cand: ptr<i32> = null
+        let mut cand_cap: i32 = 0
+        let mut ncand: i32 = 0
+        let mut ckeys: ptr<Row> = null
+        let mut ckeys_cap: i32 = 0
+        corr_push(p, tis, ntis, bases, aliases)
+        let mut r: i32 = 0
+        while r < db[0].tables[ti].row_count {
+            let row: Row = db[0].tables[ti].rows[r]
+            let mut wmatch: i32 = 1
+            if u[0].has_from == 1 {
+                wmatch = update_from_match(db, p, u, ti, from_tis, bases, ntis, joined, row)
+            } elif u[0].has_where == 1 {
+                let wv: Value = eval_expr(p, row, u[0].where_expr)
+                if v_truth(wv) == 0 {
+                    wmatch = 0
+                }
+            }
+            if wmatch == 0 {
                 r = r + 1
                 continue
             }
-        }
-        # deep copy: the SET writes below must not touch the table's row
-        let mut newrow: Row = row_clone(row, ncols)
-        let mut j2: i32 = 0
-        while j2 < u[0].col_count {
-            let ci: i32 = map[j2]
-            let v: Value = eval_expr(p, row, u[0].exprs[j2])
-            newrow.cells[ci] = apply_affinity(v, db[0].tables[ti].cols[ci].aff)
-            j2 = j2 + 1
-        }
-        # primary key updated -> the rowid follows the new pk value; reject
-        # collisions with any other row (original or already-updated)
-        if pk_updated == 1 {
-            if newrow.cells[pk_idx].t != TYPE_INTEGER {
-                db_set_err(db, "PRIMARY KEY must be an integer")
-                return 1
-            }
-            newrow.rowid = newrow.cells[pk_idx].i
-            let mut k3: i32 = 0
-            while k3 < db[0].tables[ti].row_count {
-                if k3 != r and db[0].tables[ti].rows[k3].rowid == newrow.rowid {
-                    db_set_err(db, "UNIQUE constraint failed")
-                    return 1
+            i32arr_grow(&cand, &cand_cap, ncand + 1)
+            cand[ncand] = r
+            if u[0].ret.has_order == 1 {
+                let mut keys: Row = row_alloc(u[0].ret.order_count)
+                let mut t: i32 = 0
+                while t < u[0].ret.order_count {
+                    keys.cells[t] = eval_expr(p, row, u[0].ret.order_exprs[t])
+                    t = t + 1
                 }
-                k3 = k3 + 1
+                rowarr_grow(&ckeys, &ckeys_cap, ncand + 1)
+                ckeys[ncand] = keys
             }
-        }
-        # NOT NULL + CHECK constraints apply to the updated row too
-        let mut kc: i32 = 0
-        while kc < ncols {
-            if db[0].tables[ti].cols[kc].notnull == 1 and newrow.cells[kc].t == TYPE_NULL {
-                let cnm: string = db[0].tables[ti].cols[kc].name.b
-                let tnm: string = db[0].tables[ti].name.b
-                row_free(&newrow)
-                db_set_err(db, "NOT NULL constraint failed: " + tnm + "." + cnm)
-                return 1
-            }
-            kc = kc + 1
-        }
-        if check_row(db, ti, newrow) != 0 {
-            row_free(&newrow)
-            return 1
-        }
-        # BEFORE UPDATE triggers (OLD = current row, NEW = new values).
-        # RAISE(IGNORE) leaves the row untouched.
-        let btrc: i32 = fire_triggers(db, ti, TRG_EV_UPDATE, TRG_BEFORE, 1, newrow, 1, row, u[0].colnames, u[0].col_count)
-        if btrc == RAISE_IGNORE {
-            row_free(&newrow)
+            ncand = ncand + 1
             r = r + 1
-            continue
         }
-        if btrc != 0 {
-            row_free(&newrow)
-            return btrc
+        corr_pop(p)
+        let mut sel: ptr<i32> = null
+        let mut sel_cap: i32 = 0
+        let _: i32 = ret_select(u[0].ret, ckeys, ncand, &sel, &sel_cap)
+        # build + store the new row for each selected candidate (scan order)
+        let mut ci: i32 = 0
+        while ci < ncand {
+            if sel[ci] == 1 {
+                let mut src: Row = db[0].tables[ti].rows[cand[ci]]
+                if u[0].has_from == 1 {
+                    if update_from_match(db, p, u, ti, from_tis, bases, ntis, joined, src) == 0 {
+                        ci = ci + 1
+                        continue
+                    }
+                    src = joined
+                }
+                let sr: i32 = update_store_row(db, p, u, ti, map, pk_idx, pk_updated, cand[ci], src, &changed, &changed_cap, &oldrids, &oldrids_cap, &oldrows, &oldrows_cap, &nchanged)
+                if sr == 1 {
+                    ci = ci + 1
+                    continue
+                }
+                if sr != 0 {
+                    return sr
+                }
+            }
+            ci = ci + 1
         }
-        i32arr_grow(&changed, &changed_cap, nchanged + 1)
-        i64arr_grow(&oldrids, &oldrids_cap, nchanged + 1)
-        rowarr_grow(&oldrows, &oldrows_cap, nchanged + 1)
-        oldrids[nchanged] = row.rowid
-        oldrows[nchanged] = row
-        changed[nchanged] = r
-        db[0].tables[ti].rows[r] = newrow
-        nchanged = nchanged + 1
-        r = r + 1
+        mem_free(sel as ptr<void>)
+        mem_free(cand as ptr<void>)
+        if ckeys != null {
+            rowarr_free(ckeys, ncand)
+        }
+    } else {
+        # plain UPDATE (no RETURNING): scan and build/store in one pass
+        corr_push(p, tis, ntis, bases, aliases)
+        let mut r: i32 = 0
+        while r < db[0].tables[ti].row_count {
+            let row: Row = db[0].tables[ti].rows[r]
+            let mut wmatch: i32 = 1
+            if u[0].has_from == 1 {
+                wmatch = update_from_match(db, p, u, ti, from_tis, bases, ntis, joined, row)
+            } elif u[0].has_where == 1 {
+                let wv: Value = eval_expr(p, row, u[0].where_expr)
+                if v_truth(wv) == 0 {
+                    wmatch = 0
+                }
+            }
+            if wmatch == 0 {
+                r = r + 1
+                continue
+            }
+            let mut src: Row = row
+            if u[0].has_from == 1 {
+                src = joined
+            }
+            let sr: i32 = update_store_row(db, p, u, ti, map, pk_idx, pk_updated, r, src, &changed, &changed_cap, &oldrids, &oldrids_cap, &oldrows, &oldrows_cap, &nchanged)
+            if sr == 1 {
+                r = r + 1
+                continue
+            }
+            if sr != 0 {
+                return sr
+            }
+            r = r + 1
+        }
+        corr_pop(p)
     }
     # persist: rewrite each changed row (delete old cell, insert new record)
     let mut i: i32 = 0
@@ -2304,6 +2836,10 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
         if atrc != 0 and atrc != RAISE_IGNORE {
             return atrc
         }
+        # RETURNING reflects the NEW row values, after AFTER triggers
+        if u[0].ret.has == 1 {
+            ret_collect(db, p, ti, u[0].ret, row, &rrows, &rrows_cap, &rkeys, &rkeys_cap, &nrret)
+        }
         i = i + 1
     }
     # rowids may have moved: re-sort the in-memory rows into rowid order
@@ -2326,12 +2862,33 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i
     mem_free(changed as ptr<void>)
     mem_free(oldrids as ptr<void>)
     mem_free(map as ptr<void>)
-    corr_pop(p)
+    mem_free(tis as ptr<void>)
+    mem_free(bases as ptr<void>)
+    if aliases != null {
+        mem_free(aliases as ptr<void>)
+    }
+    if from_tis != null {
+        mem_free(from_tis as ptr<void>)
+    }
+    if u[0].has_from == 1 {
+        row_free(&joined)
+    }
+    if u[0].ret.has == 1 {
+        ret_finish(db, p, ti, u[0].ret, rrows, rkeys, nrret, res, nres, mode)
+        if rrows != null {
+            rowarr_free(rrows, nrret)
+        }
+        if rkeys != null {
+            rowarr_free(rkeys, nrret)
+        }
+    } else {
+        nres[0] = 0
+    }
     return 0
 }
 
 # DELETE FROM table [WHERE expr]
-function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i32 {
+function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let ti: i32 = find_table(db, d[0].table.b)
     if ti < 0 {
         # a delete through a view requires an INSTEAD OF DELETE trigger
@@ -2345,6 +2902,29 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i
     if d[0].has_where == 1 and resolve_expr_cols(p, db, ti, d[0].where_expr) != 0 {
         return 1
     }
+    # resolve RETURNING projection / ORDER BY column references too
+    if d[0].ret.has == 1 {
+        let mut rj: i32 = 0
+        while rj < d[0].ret.count {
+            if resolve_expr_cols(p, db, ti, d[0].ret.exprs[rj]) != 0 {
+                return 1
+            }
+            rj = rj + 1
+        }
+        let mut oj: i32 = 0
+        while oj < d[0].ret.order_count {
+            if resolve_expr_cols(p, db, ti, d[0].ret.order_exprs[oj]) != 0 {
+                return 1
+            }
+            oj = oj + 1
+        }
+    }
+    # RETURNING row collector
+    let mut rrows: ptr<Row> = null
+    let mut rrows_cap: i32 = 0
+    let mut rkeys: ptr<Row> = null
+    let mut rkeys_cap: i32 = 0
+    let mut nrret: i32 = 0
     # delete matching rows from the b-tree, collecting their indices; a
     # single-table scope frame lets subqueries in WHERE reference the
     # candidate row (correlated subqueries)
@@ -2355,50 +2935,141 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i
     dtis[0] = ti
     let mut dbases: array<i32, 1> = []
     dbases[0] = 0
-    corr_push(p, dtis, 1, dbases, null)
-    let mut r: i32 = 0
-    while r < db[0].tables[ti].row_count {
-        let row: Row = db[0].tables[ti].rows[r]
-        if d[0].has_where == 1 {
-            let wv: Value = eval_expr(p, row, d[0].where_expr)
-            if v_truth(wv) == 0 {
+    if d[0].ret.has == 1 {
+        # RETURNING path: two-phase. First collect the WHERE-matching
+        # candidates + their ORDER BY keys (BEFORE triggers do NOT fire yet —
+        # SQLite sorts and LIMITs first, then runs the write only on the rows
+        # RETURNING will report: the LIMIT restricts the DML itself).
+        let mut cand: ptr<i32> = null
+        let mut cand_cap: i32 = 0
+        let mut ncand: i32 = 0
+        let mut ckeys: ptr<Row> = null
+        let mut ckeys_cap: i32 = 0
+        corr_push(p, dtis, 1, dbases, null)
+        let mut r: i32 = 0
+        while r < db[0].tables[ti].row_count {
+            let row: Row = db[0].tables[ti].rows[r]
+            if d[0].has_where == 1 {
+                let wv: Value = eval_expr(p, row, d[0].where_expr)
+                if v_truth(wv) == 0 {
+                    r = r + 1
+                    continue
+                }
+            }
+            i32arr_grow(&cand, &cand_cap, ncand + 1)
+            cand[ncand] = r
+            if d[0].ret.has_order == 1 {
+                let mut keys: Row = row_alloc(d[0].ret.order_count)
+                let mut t: i32 = 0
+                while t < d[0].ret.order_count {
+                    keys.cells[t] = eval_expr(p, row, d[0].ret.order_exprs[t])
+                    t = t + 1
+                }
+                rowarr_grow(&ckeys, &ckeys_cap, ncand + 1)
+                ckeys[ncand] = keys
+            }
+            ncand = ncand + 1
+            r = r + 1
+        }
+        corr_pop(p)
+        # selection mask over the candidates
+        let mut sel: ptr<i32> = null
+        let mut sel_cap: i32 = 0
+        let _: i32 = ret_select(d[0].ret, ckeys, ncand, &sel, &sel_cap)
+        # write the selected rows in scan order (triggers fire here)
+        let mut ci: i32 = 0
+        while ci < ncand {
+            if sel[ci] == 1 {
+                let ridx: i32 = cand[ci]
+                let row: Row = db[0].tables[ti].rows[ridx]
+                # BEFORE DELETE triggers; RAISE(IGNORE) keeps the row
+                let btrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_BEFORE, 0, row, 1, row, null, 0)
+                if btrc == RAISE_IGNORE {
+                    ci = ci + 1
+                    continue
+                }
+                if btrc != 0 {
+                    return btrc
+                }
+                let dr: i32 = btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
+                if dr != 0 {
+                    db_set_err(db, "delete failed")
+                    return 1
+                }
+                # maintain every index on the table
+                let mut ki: i32 = 0
+                while ki < db[0].index_count {
+                    if buf_eq_ci(db[0].indexes[ki].table.b, d[0].table.b) == 1 {
+                        idx_maintain_delete(db, ki, row)
+                    }
+                    ki = ki + 1
+                }
+                let atrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_AFTER, 0, row, 1, row, null, 0)
+                if atrc != 0 and atrc != RAISE_IGNORE {
+                    mem_free(del as ptr<void>)
+                    return atrc
+                }
+                i32arr_grow(&del, &del_cap, ndel + 1)
+                del[ndel] = ridx
+                # RETURNING reflects the OLD (pre-delete) row values
+                ret_collect(db, p, ti, d[0].ret, row, &rrows, &rrows_cap, &rkeys, &rkeys_cap, &nrret)
+                ndel = ndel + 1
+            }
+            ci = ci + 1
+        }
+        mem_free(sel as ptr<void>)
+        mem_free(cand as ptr<void>)
+        if ckeys != null {
+            rowarr_free(ckeys, ncand)
+        }
+    } else {
+        # plain DELETE (no RETURNING): scan and delete in one pass
+        corr_push(p, dtis, 1, dbases, null)
+        let mut r: i32 = 0
+        while r < db[0].tables[ti].row_count {
+            let row: Row = db[0].tables[ti].rows[r]
+            if d[0].has_where == 1 {
+                let wv: Value = eval_expr(p, row, d[0].where_expr)
+                if v_truth(wv) == 0 {
+                    r = r + 1
+                    continue
+                }
+            }
+            # BEFORE DELETE triggers; RAISE(IGNORE) keeps the row
+            let btrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_BEFORE, 0, row, 1, row, null, 0)
+            if btrc == RAISE_IGNORE {
                 r = r + 1
                 continue
             }
-        }
-        # BEFORE DELETE triggers; RAISE(IGNORE) keeps the row
-        let btrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_BEFORE, 0, row, 1, row, null, 0)
-        if btrc == RAISE_IGNORE {
-            r = r + 1
-            continue
-        }
-        if btrc != 0 {
-            return btrc
-        }
-        let dr: i32 = btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
-        if dr != 0 {
-            db_set_err(db, "delete failed")
-            return 1
-        }
-        # maintain every index on the table
-        let mut ki: i32 = 0
-        while ki < db[0].index_count {
-            if buf_eq_ci(db[0].indexes[ki].table.b, d[0].table.b) == 1 {
-                idx_maintain_delete(db, ki, row)
+            if btrc != 0 {
+                return btrc
             }
-            ki = ki + 1
+            let dr: i32 = btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
+            if dr != 0 {
+                db_set_err(db, "delete failed")
+                return 1
+            }
+            # maintain every index on the table
+            let mut ki: i32 = 0
+            while ki < db[0].index_count {
+                if buf_eq_ci(db[0].indexes[ki].table.b, d[0].table.b) == 1 {
+                    idx_maintain_delete(db, ki, row)
+                }
+                ki = ki + 1
+            }
+            # AFTER DELETE triggers (row is off the b-tree; in-memory removal and
+            # cell freeing happen below — firing here keeps row order)
+            let atrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_AFTER, 0, row, 1, row, null, 0)
+            if atrc != 0 and atrc != RAISE_IGNORE {
+                mem_free(del as ptr<void>)
+                return atrc
+            }
+            i32arr_grow(&del, &del_cap, ndel + 1)
+            del[ndel] = r
+            ndel = ndel + 1
+            r = r + 1
         }
-        # AFTER DELETE triggers (row is off the b-tree; in-memory removal and
-        # cell freeing happen below — firing here keeps row order)
-        let atrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_AFTER, 0, row, 1, row, null, 0)
-        if atrc != 0 and atrc != RAISE_IGNORE {
-            mem_free(del as ptr<void>)
-            return atrc
-        }
-        i32arr_grow(&del, &del_cap, ndel + 1)
-        del[ndel] = r
-        ndel = ndel + 1
-        r = r + 1
+        corr_pop(p)
     }
     # remove the rows from memory (highest index first keeps indices valid).
     # Each deleted row's cells are freed; the vacated slot is zeroed so the
@@ -2418,7 +3089,17 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i
         i = i - 1
     }
     mem_free(del as ptr<void>)
-    corr_pop(p)
+    if d[0].ret.has == 1 {
+        ret_finish(db, p, ti, d[0].ret, rrows, rkeys, nrret, res, nres, mode)
+        if rrows != null {
+            rowarr_free(rrows, nrret)
+        }
+        if rkeys != null {
+            rowarr_free(rkeys, nrret)
+        }
+    } else {
+        nres[0] = 0
+    }
     return 0
 }
 
@@ -2786,6 +3467,12 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
         }
         return v_scalar_apply(e.fnc, a, b, c, nargs)
     }
+    if e.kind == EX_ROW {
+        # a bare row value outside IN / a comparison is a misuse; the parse
+        # desugar never leaves one here (SELECT (1,2) is rejected in compile)
+        db_set_err(p[0].db as ptr<Database>, "row value misused")
+        return v_null()
+    }
     if e.kind == EX_SUBQ {
         # running the subquery once per evaluation is correct for both
         # correlated and uncorrelated subqueries (just slower than the VDBE
@@ -2798,7 +3485,14 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
             p[0].corr[p[0].corr_depth - 1].row = row
         }
         let sub: SelectStmt = p[0].subs[e.col]
-        if sub.col_count != 1 and e.op != SUBQ_EXISTS {
+        let mut rw2: i32 = p_row_width(p, e.left)
+        if rw2 > 0 {
+            # row-value probe: the subquery must return exactly the row width
+            if sub.col_count != rw2 {
+                db_set_err(dbp, p_err_num("sub-select returns ", sub.col_count as i64, " columns - expected ", rw2 as i64))
+                return v_null()
+            }
+        } elif sub.col_count != 1 and e.op != SUBQ_EXISTS {
             db_set_err(dbp, "sub-select returns more than 1 column")
             return v_null()
         }
@@ -2821,27 +3515,81 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
             }
         } elif e.op == SUBQ_IN or e.op == SUBQ_NOTIN {
             # x IN (sub): 1 if any match, NULL if no match but any operand was
-            # NULL, else 0 — exactly the OR-chain 3VL of the desugared list form
-            let probe: Value = eval_expr(p, row, e.left)
-            let mut matched: i32 = 0
-            let mut any_null: i32 = 0
-            let mut r: i32 = 0
-            while r < nsb {
-                let v: Value = sb.rows[r].cells[0]
-                if probe.t == TYPE_NULL or v.t == TYPE_NULL {
-                    any_null = 1
-                } elif v_compare(probe, v) == 0 {
-                    matched = 1
-                    break
+            # NULL, else 0 — exactly the OR-chain 3VL of the desugared list
+            # form. A row probe (a,b) IN (SELECT x,y ...) compares every
+            # column of each result row (row-value IN, milestone 17).
+            let mut w: i32 = p_row_width(p, e.left)
+            if w == 0 {
+                let probe: Value = eval_expr(p, row, e.left)
+                let mut matched: i32 = 0
+                let mut any_null: i32 = 0
+                let mut r: i32 = 0
+                while r < nsb {
+                    let v: Value = sb.rows[r].cells[0]
+                    if probe.t == TYPE_NULL or v.t == TYPE_NULL {
+                        any_null = 1
+                    } elif v_compare(probe, v) == 0 {
+                        matched = 1
+                        break
+                    }
+                    r = r + 1
                 }
-                r = r + 1
-            }
-            if matched == 1 {
-                rv = v_int(1)
-            } elif any_null == 1 {
-                rv = v_null()
+                if matched == 1 {
+                    rv = v_int(1)
+                } elif any_null == 1 {
+                    rv = v_null()
+                } else {
+                    rv = v_int(0)
+                }
             } else {
-                rv = v_int(0)
+                # row probe: evaluate the LHS columns once, then test each
+                # result row against all of them (AND semantics per row, OR
+                # across rows, 3VL as above)
+                let mut probe: ptr<Value> = valarr_alloc(w)
+                let mut cn2: i32 = e.left
+                let mut c2: i32 = 0
+                while c2 < w {
+                    probe[c2] = eval_expr(p, row, p[0].arena[cn2].left)
+                    cn2 = p[0].arena[cn2].right
+                    c2 = c2 + 1
+                }
+                let mut matched: i32 = 0
+                let mut any_null: i32 = 0
+                let mut r: i32 = 0
+                while r < nsb {
+                    let mut row_match: i32 = 1
+                    let mut row_null: i32 = 0
+                    let mut c3: i32 = 0
+                    while c3 < w {
+                        let pv: Value = probe[c3]
+                        let vv: Value = sb.rows[r].cells[c3]
+                        if pv.t == TYPE_NULL or vv.t == TYPE_NULL {
+                            row_null = 1
+                            break
+                        }
+                        if v_compare(pv, vv) != 0 {
+                            row_match = 0
+                            break
+                        }
+                        c3 = c3 + 1
+                    }
+                    if row_match == 1 and row_null == 0 {
+                        matched = 1
+                        break
+                    }
+                    if row_null == 1 {
+                        any_null = 1
+                    }
+                    r = r + 1
+                }
+                if matched == 1 {
+                    rv = v_int(1)
+                } elif any_null == 1 {
+                    rv = v_null()
+                } else {
+                    rv = v_int(0)
+                }
+                mem_free(probe as ptr<void>)
             }
         }
         rbuf_free(&sb)
@@ -4756,13 +5504,13 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
         return exec_drop_trigger(db, &s[0].drop)
     }
     if s[0].kind == ST_INSERT {
-        return exec_insert(db, p, &s[0].insert)
+        return exec_insert(db, p, &s[0].insert, res, nres, mode)
     }
     if s[0].kind == ST_UPDATE {
-        return exec_update(db, p, &s[0].update)
+        return exec_update(db, p, &s[0].update, res, nres, mode)
     }
     if s[0].kind == ST_DELETE {
-        return exec_delete(db, p, &s[0].delete)
+        return exec_delete(db, p, &s[0].delete, res, nres, mode)
     }
     # compound SELECT: every arm runs as its own SELECT, then the results
     # merge (UNION/INTERSECT/EXCEPT). Never the VDBE path.
@@ -6493,6 +7241,36 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].insert.upd_exprs as ptr<void>)
     s[0].insert.upd_exprs = null
     s[0].insert.upd_cap = 0
+    mem_free(s[0].insert.ret.exprs as ptr<void>)
+    s[0].insert.ret.exprs = null
+    mem_free(s[0].insert.ret.alias as ptr<void>)
+    s[0].insert.ret.alias = null
+    mem_free(s[0].insert.ret.order_exprs as ptr<void>)
+    s[0].insert.ret.order_exprs = null
+    mem_free(s[0].insert.ret.order_descs as ptr<void>)
+    s[0].insert.ret.order_descs = null
+    s[0].insert.ret.cap = 0
+    s[0].insert.ret.order_cap = 0
+    mem_free(s[0].update.ret.exprs as ptr<void>)
+    s[0].update.ret.exprs = null
+    mem_free(s[0].update.ret.alias as ptr<void>)
+    s[0].update.ret.alias = null
+    mem_free(s[0].update.ret.order_exprs as ptr<void>)
+    s[0].update.ret.order_exprs = null
+    mem_free(s[0].update.ret.order_descs as ptr<void>)
+    s[0].update.ret.order_descs = null
+    s[0].update.ret.cap = 0
+    s[0].update.ret.order_cap = 0
+    mem_free(s[0].delete.ret.exprs as ptr<void>)
+    s[0].delete.ret.exprs = null
+    mem_free(s[0].delete.ret.alias as ptr<void>)
+    s[0].delete.ret.alias = null
+    mem_free(s[0].delete.ret.order_exprs as ptr<void>)
+    s[0].delete.ret.order_exprs = null
+    mem_free(s[0].delete.ret.order_descs as ptr<void>)
+    s[0].delete.ret.order_descs = null
+    s[0].delete.ret.cap = 0
+    s[0].delete.ret.order_cap = 0
     mem_free(s[0].select.cols as ptr<void>)
     s[0].select.cols = null
     s[0].select.col_cap = 0
@@ -6568,7 +7346,13 @@ export function zero_stmt() -> Stmt {
             or_clause: OR_NONE, on_conflict: CONFLICT_NONE,
             conf_count: 0, conf_cols: null, conf_cap: 0,
             upd_count: 0, upd_cols: null, upd_exprs: null, upd_cap: 0,
-            has_upd_where: 0, upd_where: 0
+            has_upd_where: 0, upd_where: 0,
+            ret: RetClause {
+                has: 0, star: 0, count: 0, exprs: null, alias: null, cap: 0,
+                has_order: 0, order_count: 0, order_exprs: null,
+                order_descs: null, order_cap: 0, has_limit: 0, limit: 0,
+                has_offset: 0, offset: 0
+            }
         },
         select: SelectStmt {
             col_count: 0, cols: null, col_cap: 0, from_count: 0, from_tables: null, from_cap: 0,
@@ -6583,9 +7367,22 @@ export function zero_stmt() -> Stmt {
         drop: DropStmt { table: NameBuf { b: [] }, if_not_exists: 0 },
         update: UpdateStmt {
             table: NameBuf { b: [] }, col_count: 0, colnames: null, exprs: null, col_cap: 0,
-            has_where: 0, where_expr: 0
+            has_where: 0, where_expr: 0,
+            ret: RetClause {
+                has: 0, star: 0, count: 0, exprs: null, alias: null, cap: 0,
+                has_order: 0, order_count: 0, order_exprs: null,
+                order_descs: null, order_cap: 0, has_limit: 0, limit: 0,
+                has_offset: 0, offset: 0
+            }
         },
-        delete: DeleteStmt { table: NameBuf { b: [] }, has_where: 0, where_expr: 0 },
+        delete: DeleteStmt { table: NameBuf { b: [] }, has_where: 0, where_expr: 0,
+            ret: RetClause {
+                has: 0, star: 0, count: 0, exprs: null, alias: null, cap: 0,
+                has_order: 0, order_count: 0, order_exprs: null,
+                order_descs: null, order_cap: 0, has_limit: 0, limit: 0,
+                has_offset: 0, offset: 0
+            }
+        },
         create_index: CreateIndexStmt {
             name: NameBuf { b: [] }, table: NameBuf { b: [] },
             col_count: 0, cols: null, col_cap: 0, unique: 0

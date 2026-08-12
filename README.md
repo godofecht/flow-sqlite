@@ -64,7 +64,35 @@ re-materialize and re-emit the whole chain. Chains compose (flip-then-LEFT,
 LEFT-then-flip, FULL over FULL), aggregates/GROUP BY/ORDER BY work over the
 padded set, and the ON clause enforces SQLite's scope rule with the dedicated
 `ON clause references tables to its right` error. The corpus gained
-`44_rightfulljoin.sql`. Milestone 6 (this tag): **expression
+`44_rightfulljoin.sql`. Milestone 17 (this tag): **the RETURNING clause** for
+INSERT / UPDATE / DELETE — full projections (`RETURNING *`, aliases,
+expressions, subqueries, `rowid`), evaluated on the new row for
+INSERT/UPDATE and the old row for DELETE, with output after AFTER
+triggers. SQLite's quirks are reproduced exactly: `ORDER BY ... LIMIT` on
+RETURNING *selects* which rows pass (sort, then LIMIT) but emits them in scan
+order, and for UPDATE/DELETE the LIMIT also restricts the DML itself (only the
+returned rows are written), with ORDER BY keys evaluated on the old row and
+BEFORE triggers firing only for the selected rows. Parse rules match too
+(aggregates rejected; ORDER BY needs LIMIT on UPDATE/DELETE; INSERT rejects
+both). Implemented with a shared `RetClause` AST node and a select-then-write
+two-phase executor for UPDATE/DELETE. The corpus gained `45_returning.sql`.
+Milestone 17 also brings **row-value comparisons** — `(a,b) IN (SELECT x,y
+...)` / `NOT IN` (validated at prepare time against the subquery's column
+count), `(a,b) IN (row-list)` desugared to per-column equality chains,
+`(a,b) = / <> / < / > / <= / >= (c,d)` with lexicographic semantics and
+ordinary NULL propagation, and the exact SQLite prepare errors (`row value
+misused`, `IN(...) element has N terms - expected M`, `sub-select returns N
+columns - expected M`). A row probe is an `EX_ROW` arena chain (element in
+`left`, next node in `right`), evaluated column-wise in both the VDBE path
+(compile-time fold) and the tree-walking executor. And **UPDATE ... FROM** —
+multi-table targets where SET and WHERE see the joined row (target cells
+followed by each FROM table's cells), unqualified names must be unique across
+the scope (SQLite's ambiguity error), RETURNING stays target-only, and a
+target row matching several joined rows is updated from the LAST match (the
+odometer snapshots the winning combination — the earlier draft kept the last
+scanned combination whether it matched or not). Aliased self-joins work. The
+corpus gained `46_rowvalue_in.sql` and `47_update_from.sql`.
+Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
 SQLite's integer/real semantics), **scalar functions** (`length`, `upper`,
@@ -205,8 +233,8 @@ original CREATE text; this engine does not).
 | Piece | Status |
 |-------|--------|
 | SQL lexer (`src/tokenizer.flow`) | ✅ words, numbers, strings (`''` escapes), operators (`<>`), `--` and `/* */` comments |
-| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON` + `LEFT/RIGHT/FULL [OUTER] JOIN .. ON`; **`ALTER TABLE`**: `RENAME TO`, `ADD [COLUMN]`, `RENAME [COLUMN]`, `DROP [COLUMN]`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)`; **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW` |
-| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; **ALTER TABLE** rewrites catalog rows + row records on disk (with backfill, index retarget/rename, and rowid-safe delete+reinsert row rewrites); SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement); **compound SELECTs** merge arm results left-to-right with sqlite-matching semantics; **views** expand to temp tables on reference |
+| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON` + `LEFT/RIGHT/FULL [OUTER] JOIN .. ON`; **RETURNING** (expressions, aliases, `*`, ORDER BY/LIMIT on UPDATE/DELETE); **`UPDATE ... FROM`** (comma / INNER-JOIN-shaped multi-table targets, aliases); **row values** `(a,b)` as IN probes / list elements / comparison operands, desugared to per-column chains with SQLite's prepare errors; **`ALTER TABLE`**: `RENAME TO`, `ADD [COLUMN]`, `RENAME [COLUMN]`, `DROP [COLUMN]`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)`; **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW` |
+| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; **RETURNING** for INSERT/UPDATE/DELETE (select-then-write two-phase for UPDATE/DELETE, LIMIT restricts the DML, scan-order emission); **UPDATE ... FROM** (joined-row evaluation for SET/WHERE, last-match-wins odometer, RETURNING target-only); **row-value IN** executed column-wise in both the VDBE fold and the tree walker; **ALTER TABLE** rewrites catalog rows + row records on disk (with backfill, index retarget/rename, and rowid-safe delete+reinsert row rewrites); SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement); **compound SELECTs** merge arm results left-to-right with sqlite-matching semantics; **views** expand to temp tables on reference |
 | Value system (`src/value.flow`) | ✅ 5 storage classes, type affinity, comparison rules |
 | Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor |
 | **VDBE (`src/vdbe.flow`)** | ✅ AST → bytecode compiler + stack VM (`OP_Column`, `OP_IfNot`, `OP_AggStep`, `OP_ResultRow`, …), prepared execution, result-buffer sorter |
@@ -286,7 +314,7 @@ src/
 │                  # pipeline (GROUP BY / aggregates / ORDER BY / projection)
 ├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
 │                  # stack VM (vdbe_run), accumulator slots, result-buffer sort
-├── main.flow      # self-testing demo (536 checks, incl. joins)
+├── main.flow      # self-testing demo (584 checks, incl. joins + RETURNING)
 ├── repl.flow      # persistent interactive shell
 ├── bench.flow     # VDBE vs tree-walker: result-diff harness + timing table
 ├── persist_write.flow / persist_read.flow  # cross-run persistence demo
@@ -298,7 +326,7 @@ src/
 tests/
 ├── difftest.py    # differential harness: flow REPL binary vs system sqlite3
 ├── bench_cli.py   # differential latency micro-benchmark (see below)
-└── corpus/*.sql   # 41 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
+└── corpus/*.sql   # 45 SQL scripts: DDL, DML, WHERE, ORDER BY, aggregates,
                    # grouping, NULLs, type ordering, arithmetic, strings,
                    # affinity, errors, PKs, aliases, qualified names,
                    # transactions, indexes, joins, subqueries, CTEs,

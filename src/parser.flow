@@ -6,7 +6,7 @@
 import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_set_str, buf_copy, buf_len,
     span_is_int, parse_i64_span, parse_f64_span, col_affinity, str_eq,
-    AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT, AFF_NUMERIC,
+    fmt_i64, AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT, AFF_NUMERIC,
     TYPE_NULL, TYPE_TEXT
 }
 import sqlite.tokenizer {
@@ -230,6 +230,34 @@ function p_set_err(p: ptr<Parser>, msg: string) {
     p[0].ok = 0
 }
 
+# build "pre + n + post + m" for an error message. The flow transpiler's
+# chained concat with an integer operand generates a statement-expression
+# temporary (snprintf into a block-local) whose scope ends before flow_strcat
+# reads it — ASan stack-use-after-scope, and silently-wrong messages in
+# practice. Formatting each number into a named string first keeps every
+# concatenation between live strings.
+export function p_err_num(pre: string, n: i64, post: string, m: i64) -> string {
+    let mut nb1: array<u8, 24> = []
+    fmt_i64(nb1, 24, n)
+    let mut ns1: string = nb1
+    let mut nb2: array<u8, 24> = []
+    fmt_i64(nb2, 24, m)
+    let mut ns2: string = nb2
+    let mut a: string = pre + ns1
+    let mut b: string = a + post
+    let mut c: string = b + ns2
+    return c
+}
+
+# "pre + n" for a one-number error message (same safety rationale)
+export function p_err_one(pre: string, n: i64) -> string {
+    let mut nb: array<u8, 24> = []
+    fmt_i64(nb, 24, n)
+    let mut ns: string = nb
+    let mut msg: string = pre + ns
+    return msg
+}
+
 function p_accept_kw(p: ptr<Parser>, kw: string) -> i32 {
     if p_kw(p, kw) == 1 {
         p_advance(p)
@@ -366,6 +394,56 @@ export function p_build_in_values(p: ptr<Parser>, left: i32, vals: ptr<Value>, n
         p[0].arena[or2].right = eq2
         node = or2
         i = i + 1
+    }
+    return node
+}
+
+# (a, b, ...) IN (materialized row set): OR of per-row AND chains of
+# per-column equalities — the row-value analog of p_build_in_values. vals is
+# a flat w-column x nrows array (row r's column c at vals[r*w + c]); the
+# probe columns come from the EX_ROW chain at lhs.
+export function p_build_in_rows(p: ptr<Parser>, lhs: i32, vals: ptr<Value>, nrows: i32, w: i32) -> i32 {
+    if nrows <= 0 {
+        # x IN (empty) is always FALSE (even for NULL x)
+        return p_lit_node(p, v_int(0))
+    }
+    let mut node: i32 = 0 - 1
+    let mut r: i32 = 0
+    while r < nrows {
+        let mut andc: i32 = 0 - 1
+        let mut ln: i32 = lhs
+        let mut c: i32 = 0
+        while c < w {
+            let lv: i32 = p_lit_node(p, vals[r * w + c])
+            let eq: i32 = p_new_expr(p)
+            p[0].arena[eq].kind = EX_BINARY
+            p[0].arena[eq].op = OP_EQ
+            p[0].arena[eq].left = p[0].arena[ln].left
+            p[0].arena[eq].right = lv
+            if andc < 0 {
+                andc = eq
+            } else {
+                let a2: i32 = p_new_expr(p)
+                p[0].arena[a2].kind = EX_BINARY
+                p[0].arena[a2].op = OP_AND
+                p[0].arena[a2].left = andc
+                p[0].arena[a2].right = eq
+                andc = a2
+            }
+            ln = p[0].arena[ln].right
+            c = c + 1
+        }
+        if node < 0 {
+            node = andc
+        } else {
+            let o2: i32 = p_new_expr(p)
+            p[0].arena[o2].kind = EX_BINARY
+            p[0].arena[o2].op = OP_OR
+            p[0].arena[o2].left = node
+            p[0].arena[o2].right = andc
+            node = o2
+        }
+        r = r + 1
     }
     return node
 }
@@ -616,6 +694,10 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
                 }
                 node = p_subq_node(p, SUBQ_IN, sidx)
                 p[0].arena[node].left = left
+                if p_row_width(p, left) > 0 and p[0].subs[sidx].col_count != p_row_width(p, left) {
+                    p_set_err(p, p_err_num("sub-select returns ", p[0].subs[sidx].col_count as i64, " columns - expected ", p_row_width(p, left) as i64))
+                    return 0
+                }
             } else {
                 node = p_build_in(p, left)
                 if p[0].ok == 0 {
@@ -669,6 +751,10 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
                 }
                 node = p_subq_node(p, SUBQ_IN, sidx)
                 p[0].arena[node].left = left
+                if p_row_width(p, left) > 0 and p[0].subs[sidx].col_count != p_row_width(p, left) {
+                    p_set_err(p, p_err_num("sub-select returns ", p[0].subs[sidx].col_count as i64, " columns - expected ", p_row_width(p, left) as i64))
+                    return 0
+                }
             } else {
                 node = p_build_in(p, left)
                 if p[0].ok == 0 {
@@ -713,11 +799,52 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
             if p[0].ok == 0 {
                 return 0
             }
-            node = p_new_expr(p)
-            p[0].arena[node].kind = EX_BINARY
-            p[0].arena[node].op = op
-            p[0].arena[node].left = left
-            p[0].arena[node].right = right
+            # row-value operands: desugar to per-column chains. Only the
+            # comparison operators accept rows (SQLite: "row value misused"
+            # for anything else, e.g. (a,b) LIKE ...).
+            let mut lw2: i32 = p_row_width(p, left)
+            let mut rw2: i32 = p_row_width(p, right)
+            if lw2 > 0 or rw2 > 0 {
+                if op == OP_EQ or op == OP_NE or op == OP_LT or op == OP_LE or op == OP_GT or op == OP_GE {
+                    if lw2 > 0 and rw2 > 0 and lw2 != rw2 {
+                        p_set_err(p, "row value misused")
+                        return 0
+                    }
+                    if lw2 == 0 or rw2 == 0 {
+                        p_set_err(p, "row value misused")
+                        return 0
+                    }
+                    if op == OP_EQ {
+                        node = p_build_row_eq(p, left, right)
+                        if p[0].ok == 0 {
+                            return 0
+                        }
+                    } elif op == OP_NE {
+                        let inner2: i32 = p_build_row_eq(p, left, right)
+                        if p[0].ok == 0 {
+                            return 0
+                        }
+                        node = p_new_expr(p)
+                        p[0].arena[node].kind = EX_UNARY
+                        p[0].arena[node].op = 1   # NOT
+                        p[0].arena[node].right = inner2
+                    } else {
+                        node = p_build_row_cmp(p, op, left, right)
+                        if p[0].ok == 0 {
+                            return 0
+                        }
+                    }
+                } else {
+                    p_set_err(p, "row value misused")
+                    return 0
+                }
+            } else {
+                node = p_new_expr(p)
+                p[0].arena[node].kind = EX_BINARY
+                p[0].arena[node].op = op
+                p[0].arena[node].left = left
+                p[0].arena[node].right = right
+            }
             # LIKE ... ESCAPE 'c' — store the escape char in the node's lit
             if op == OP_LIKE and p_kw(p, "ESCAPE") == 1 {
                 p_advance(p)
@@ -788,6 +915,127 @@ function p_build_between(p: ptr<Parser>, left: i32) -> i32 {
 # x IN (v1, v2, ...)  ->  OR chain of (x = v). Elements parse as full
 # expressions (comma-separated); NULL elements give NULL comparison rows,
 # matching SQLite's IN semantics via ordinary three-valued OR.
+# the width of a row value (0 if the node is not an EX_ROW chain head)
+export function p_row_width(p: ptr<Parser>, node: i32) -> i32 {
+    if node < 0 {
+        return 0
+    }
+    if p[0].arena[node].kind == EX_ROW {
+        return p[0].arena[node].col
+    }
+    return 0
+}
+
+# build an AND chain of per-column equalities lhs.i = rhs.i for two row values
+# of equal width (SQLite's row-value = semantics: strict per-column equality
+# with ordinary NULL propagation, so (a,b)=(c,d) == a=c AND b=d). Sets a
+# prepare error on a width mismatch and returns 0.
+function p_build_row_eq(p: ptr<Parser>, lhs: i32, rhs: i32) -> i32 {
+    let mut w: i32 = p_row_width(p, lhs)
+    if w <= 0 {
+        w = p_row_width(p, rhs)
+    }
+    if w <= 0 {
+        p_set_err(p, "row value misused")
+        return 0
+    }
+    if p_row_width(p, lhs) != p_row_width(p, rhs) {
+        p_set_err(p, "row value misused")
+        return 0
+    }
+    let mut node: i32 = 0 - 1
+    let mut ln: i32 = lhs
+    let mut rn: i32 = rhs
+    let mut i: i32 = 0
+    while i < w {
+        let eq: i32 = p_new_expr(p)
+        p[0].arena[eq].kind = EX_BINARY
+        p[0].arena[eq].op = OP_EQ
+        p[0].arena[eq].left = p[0].arena[ln].left
+        p[0].arena[eq].right = p[0].arena[rn].left
+        if node < 0 {
+            node = eq
+        } else {
+            let and2: i32 = p_new_expr(p)
+            p[0].arena[and2].kind = EX_BINARY
+            p[0].arena[and2].op = OP_AND
+            p[0].arena[and2].left = node
+            p[0].arena[and2].right = eq
+            node = and2
+        }
+        ln = p[0].arena[ln].right
+        rn = p[0].arena[rn].right
+        i = i + 1
+    }
+    return node
+}
+
+# build the lexicographic row comparison desugar for op (LT/LE/GT/GE):
+# (a,b) OP (c,d) == (a OP c) OR (a = c AND (b OP d)). A NULL in any
+# deciding column comparison propagates NULL exactly like SQLite.
+function p_build_row_cmp(p: ptr<Parser>, op: i32, lhs: i32, rhs: i32) -> i32 {
+    let w: i32 = p_row_width(p, lhs)
+    if w <= 0 {
+        p_set_err(p, "row value misused")
+        return 0
+    }
+    if p_row_width(p, rhs) != w {
+        p_set_err(p, "row value misused")
+        return 0
+    }
+    # per-column head comparison (a OP c)
+    let head_cmp: i32 = p_new_expr(p)
+    p[0].arena[head_cmp].kind = EX_BINARY
+    p[0].arena[head_cmp].op = op
+    p[0].arena[head_cmp].left = p[0].arena[lhs].left
+    p[0].arena[head_cmp].right = p[0].arena[rhs].left
+    if w == 1 {
+        return head_cmp
+    }
+    # AND chain of a=c for all but the last column, then the tail comparison
+    let mut eq_chain: i32 = 0 - 1
+    let mut ln: i32 = lhs
+    let mut rn: i32 = rhs
+    let mut i: i32 = 0
+    while i < w - 1 {
+        let eq: i32 = p_new_expr(p)
+        p[0].arena[eq].kind = EX_BINARY
+        p[0].arena[eq].op = OP_EQ
+        p[0].arena[eq].left = p[0].arena[ln].left
+        p[0].arena[eq].right = p[0].arena[rn].left
+        if eq_chain < 0 {
+            eq_chain = eq
+        } else {
+            let and2: i32 = p_new_expr(p)
+            p[0].arena[and2].kind = EX_BINARY
+            p[0].arena[and2].op = OP_AND
+            p[0].arena[and2].left = eq_chain
+            p[0].arena[and2].right = eq
+            eq_chain = and2
+        }
+        ln = p[0].arena[ln].right
+        rn = p[0].arena[rn].right
+        i = i + 1
+    }
+    # last column: a OP c (relative to the remaining tail elements)
+    let tail_cmp: i32 = p_new_expr(p)
+    p[0].arena[tail_cmp].kind = EX_BINARY
+    p[0].arena[tail_cmp].op = op
+    p[0].arena[tail_cmp].left = p[0].arena[ln].left
+    p[0].arena[tail_cmp].right = p[0].arena[rn].left
+    let body: i32 = p_new_expr(p)
+    p[0].arena[body].kind = EX_BINARY
+    p[0].arena[body].op = OP_AND
+    p[0].arena[body].left = eq_chain
+    p[0].arena[body].right = tail_cmp
+    let or2: i32 = p_new_expr(p)
+    p[0].arena[or2].kind = EX_BINARY
+    p[0].arena[or2].op = OP_OR
+    p[0].arena[or2].left = head_cmp
+    p[0].arena[or2].right = body
+    return or2
+}
+
 function p_build_in(p: ptr<Parser>, left: i32) -> i32 {
     if p_accept_op(p, "(") == 0 {
         p_set_err(p, "expected ( after IN")
@@ -801,22 +1049,65 @@ function p_build_in(p: ptr<Parser>, left: i32) -> i32 {
     if p[0].ok == 0 {
         return 0
     }
-    let eq: i32 = p_new_expr(p)
-    p[0].arena[eq].kind = EX_BINARY
-    p[0].arena[eq].op = OP_EQ
-    p[0].arena[eq].left = left
-    p[0].arena[eq].right = elem
-    let mut node: i32 = eq
+    let mut row_mode: i32 = 0
+    let mut lw: i32 = p_row_width(p, left)
+    if lw > 0 or p_row_width(p, elem) > 0 {
+        row_mode = 1
+        if lw <= 0 {
+            # scalar IN with a row element: SQLite rejects the whole expression
+            p_set_err(p, "row value misused")
+            return 0
+        }
+        let mut ew: i32 = p_row_width(p, elem)
+        if ew != lw {
+            if ew <= 0 {
+                p_set_err(p, p_err_one("IN(...) element has 1 term - expected ", lw as i64))
+            } else {
+                p_set_err(p, p_err_num("IN(...) element has ", ew as i64, " terms - expected ", lw as i64))
+            }
+            return 0
+        }
+    }
+    let mut node: i32 = 0
+    if row_mode == 1 {
+        node = p_build_row_eq(p, left, elem)
+        if p[0].ok == 0 {
+            return 0
+        }
+    } else {
+        let eq: i32 = p_new_expr(p)
+        p[0].arena[eq].kind = EX_BINARY
+        p[0].arena[eq].op = OP_EQ
+        p[0].arena[eq].left = left
+        p[0].arena[eq].right = elem
+        node = eq
+    }
     while p_accept_op(p, ",") == 1 {
         let e2: i32 = p_parse_expr(p, 0)
         if p[0].ok == 0 {
             return 0
         }
-        let eq2: i32 = p_new_expr(p)
-        p[0].arena[eq2].kind = EX_BINARY
-        p[0].arena[eq2].op = OP_EQ
-        p[0].arena[eq2].left = left
-        p[0].arena[eq2].right = e2
+        let mut eq2: i32 = 0
+        if row_mode == 1 {
+            if p_row_width(p, e2) <= 0 {
+                p_set_err(p, p_err_one("IN(...) element has 1 term - expected ", lw as i64))
+                return 0
+            }
+            if p_row_width(p, e2) != lw {
+                p_set_err(p, p_err_num("IN(...) element has ", p_row_width(p, e2) as i64, " terms - expected ", lw as i64))
+                return 0
+            }
+            eq2 = p_build_row_eq(p, left, e2)
+            if p[0].ok == 0 {
+                return 0
+            }
+        } else {
+            eq2 = p_new_expr(p)
+            p[0].arena[eq2].kind = EX_BINARY
+            p[0].arena[eq2].op = OP_EQ
+            p[0].arena[eq2].left = left
+            p[0].arena[eq2].right = e2
+        }
         let or2: i32 = p_new_expr(p)
         p[0].arena[or2].kind = EX_BINARY
         p[0].arena[or2].op = OP_OR
@@ -893,14 +1184,47 @@ function p_parse_primary(p: ptr<Parser>) -> i32 {
             }
             return p_subq_node(p, SUBQ_VALUE, sidx)
         }
-        let inner: i32 = p_parse_expr(p, 0)
+        let first: i32 = p_parse_expr(p, 0)
         if p[0].ok == 0 {
             return 0
+        }
+        # (a, b, ...) is a row value (EX_ROW chain); (expr) is plain grouping
+        if p_accept_op(p, ",") == 1 {
+            let mut head: i32 = p_new_expr(p)
+            p[0].arena[head].kind = EX_ROW
+            p[0].arena[head].left = first
+            p[0].arena[head].right = 0 - 1
+            p[0].arena[head].col = 1
+            while true {
+                let elem: i32 = p_parse_expr(p, 0)
+                if p[0].ok == 0 {
+                    return 0
+                }
+                let nx: i32 = p_new_expr(p)
+                p[0].arena[nx].kind = EX_ROW
+                p[0].arena[nx].left = elem
+                p[0].arena[nx].right = 0 - 1
+                p[0].arena[head].col = p[0].arena[head].col + 1
+                # append to the chain tail
+                let mut tail: i32 = head
+                while p[0].arena[tail].right >= 0 {
+                    tail = p[0].arena[tail].right
+                }
+                p[0].arena[tail].right = nx
+                if p_accept_op(p, ",") == 0 {
+                    break
+                }
+            }
+            if p_accept_op(p, ")") == 0 {
+                p_set_err(p, "expected )")
+                return 0
+            }
+            return head
         }
         if p_accept_op(p, ")") == 0 {
             p_set_err(p, "expected )")
         }
-        return inner
+        return first
     }
     if p_kw(p, "EXISTS") == 1 {
         p_advance(p)   # EXISTS
@@ -1439,6 +1763,38 @@ function parse_update(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         break
     }
     s[0].update.col_count = ncols
+    # UPDATE ... FROM <table [[AS] alias], ...> (milestone 17): the FROM
+    # tables join the target for WHERE / SET / RETURNING evaluation (comma /
+    # INNER JOIN only — SQLite's LEFT JOIN in UPDATE FROM is out of scope).
+    if p_accept_kw(p, "FROM") == 1 {
+        s[0].update.has_from = 1
+        while true {
+            namearr_grow(&s[0].update.from_tables, &s[0].update.from_cap, s[0].update.from_count + 1)
+            namearr_grow(&s[0].update.from_alias, &s[0].update.from_alias_cap, s[0].update.from_count + 1)
+            if p_read_name(p, s[0].update.from_tables[s[0].update.from_count].b, 127) == 0 {
+                return 0
+            }
+            buf_set_str(s[0].update.from_alias[s[0].update.from_count].b, 127, "")
+            if p_accept_kw(p, "AS") == 1 {
+                if p_read_name(p, s[0].update.from_alias[s[0].update.from_count].b, 127) == 0 {
+                    return 0
+                }
+            } elif p_peek_is_alias(p) == 1 {
+                if p_read_name(p, s[0].update.from_alias[s[0].update.from_count].b, 127) == 0 {
+                    return 0
+                }
+            }
+            s[0].update.from_count = s[0].update.from_count + 1
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            if p_kw(p, "JOIN") == 1 or p_kw(p, "INNER") == 1 or p_kw(p, "CROSS") == 1 or p_kw(p, "LEFT") == 1 or p_kw(p, "RIGHT") == 1 or p_kw(p, "FULL") == 1 {
+                p_set_err(p, "unsupported JOIN in UPDATE FROM")
+                return 0
+            }
+            break
+        }
+    }
     if p_accept_kw(p, "WHERE") == 1 {
         let w: i32 = p_parse_expr(p, 0)
         if p[0].ok == 0 {
@@ -1446,6 +1802,150 @@ function parse_update(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
         s[0].update.where_expr = w
         s[0].update.has_where = 1
+    }
+    if p_parse_returning(p, &s[0].update.ret, 1) == 0 {
+        return 0
+    }
+    return 1
+}
+
+# parse a RETURNING clause: RETURNING <expr [AS alias], ... | *>
+# [ORDER BY expr [ASC|DESC], ...] [LIMIT n [OFFSET m]] — dml selects which
+# statement kind this is (0 = INSERT, 1 = UPDATE, 2 = DELETE) for SQLite's
+# per-kind rules: INSERT rejects ORDER BY / LIMIT entirely; UPDATE/DELETE
+# allow ORDER BY only when a LIMIT is present.
+function p_parse_returning(p: ptr<Parser>, ret: ptr<RetClause>, dml: i32) -> i32 {
+    if p_accept_kw(p, "RETURNING") == 0 {
+        return 1
+    }
+    ret[0].has = 1
+    if p_op(p, "*") == 1 {
+        p_advance(p)
+        ret[0].star = 1
+    } else {
+        while true {
+            name_i32_grow(&ret[0].alias, &ret[0].exprs, &ret[0].cap, ret[0].count + 1)
+            let tstart: i32 = p[0].pos
+            let e: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            let tend: i32 = p[0].pos
+            ret[0].exprs[ret[0].count] = e
+            # aggregates are not allowed in RETURNING (SQLite: prepare error)
+            if p_expr_has_func(p, e) == 1 {
+                p_set_err(p, "misuse of aggregate function")
+                return 0
+            }
+            # output name: an AS alias, else the column name for a bare
+            # column reference, else the raw SQL text (like the SELECT path)
+            if p_accept_kw(p, "AS") == 1 {
+                if p_read_name(p, ret[0].alias[ret[0].count].b, 127) == 0 {
+                    return 0
+                }
+            } elif p[0].arena[e].kind == EX_COLUMN and p_expr_is_bare_col(p, tstart, tend) == 1 {
+                let mut k: i32 = 0
+                while k < 128 {
+                    let c: i32 = p[0].arena[e].colname.b[k] as i32
+                    ret[0].alias[ret[0].count].b[k] = p[0].arena[e].colname.b[k]
+                    if c == 0 {
+                        break
+                    }
+                    k = k + 1
+                }
+            } else {
+                p_capture_expr(p, &ret[0].alias[ret[0].count], tstart, tend)
+            }
+            ret[0].count = ret[0].count + 1
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            break
+        }
+    }
+    # INSERT: SQLite rejects ORDER BY / LIMIT after RETURNING outright
+    if dml == 0 {
+        if p_kw(p, "ORDER") == 1 or p_kw(p, "LIMIT") == 1 {
+            p_set_err(p, "syntax error")
+            return 0
+        }
+        return 1
+    }
+    if p_accept_kw(p, "ORDER") == 1 {
+        if p_accept_kw(p, "BY") == 0 {
+            p_set_err(p, "expected BY")
+            return 0
+        }
+        while true {
+            pair_i32_grow(&ret[0].order_exprs, &ret[0].order_descs, &ret[0].order_cap, ret[0].order_count + 1)
+            let o: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            if p_expr_has_func(p, o) == 1 {
+                p_set_err(p, "misuse of aggregate function")
+                return 0
+            }
+            ret[0].order_exprs[ret[0].order_count] = o
+            ret[0].order_descs[ret[0].order_count] = 0
+            if p_accept_kw(p, "DESC") == 1 {
+                ret[0].order_descs[ret[0].order_count] = 1
+            } else {
+                p_accept_kw(p, "ASC")
+            }
+            ret[0].order_count = ret[0].order_count + 1
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            break
+        }
+        ret[0].has_order = 1
+    }
+    if p_accept_kw(p, "LIMIT") == 1 {
+        let t: Token = p_peek(p)
+        if t.kind == TK_NUMBER {
+            let pnum: ptr<u8> = t.raw
+            ret[0].limit = parse_i64_span(pnum, 0, t.len)
+            ret[0].has_limit = 1
+            p_advance(p)
+        } else {
+            p_set_err(p, "expected number after LIMIT")
+            return 0
+        }
+        # LIMIT m, n is SQLite's legacy OFFSET form (offset m, limit n)
+        if p_accept_op(p, ",") == 1 {
+            let t2: Token = p_peek(p)
+            if t2.kind == TK_NUMBER {
+                ret[0].has_offset = 1
+                ret[0].offset = ret[0].limit
+                let pnum2: ptr<u8> = t2.raw
+                ret[0].limit = parse_i64_span(pnum2, 0, t2.len)
+                p_advance(p)
+            } else {
+                p_set_err(p, "expected number after LIMIT")
+                return 0
+            }
+        }
+        if p_accept_kw(p, "OFFSET") == 1 {
+            let t3: Token = p_peek(p)
+            if t3.kind == TK_NUMBER {
+                ret[0].has_offset = 1
+                let pnum3: ptr<u8> = t3.raw
+                ret[0].offset = parse_i64_span(pnum3, 0, t3.len)
+                p_advance(p)
+            } else {
+                p_set_err(p, "expected number after OFFSET")
+                return 0
+            }
+        }
+    }
+    if ret[0].has_order == 1 and ret[0].has_limit == 0 {
+        if dml == 1 {
+            p_set_err(p, "ORDER BY without LIMIT on UPDATE")
+        } else {
+            p_set_err(p, "ORDER BY without LIMIT on DELETE")
+        }
+        return 0
     }
     return 1
 }
@@ -1467,6 +1967,9 @@ function parse_delete(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
         s[0].delete.where_expr = w
         s[0].delete.has_where = 1
+    }
+    if p_parse_returning(p, &s[0].delete.ret, 2) == 0 {
+        return 0
     }
     return 1
 }
@@ -1866,6 +2369,16 @@ function dflt_has_col(p: ptr<Parser>, eidx: i32) -> i32 {
     if e.kind == EX_SUBQ {
         if e.left >= 0 and dflt_has_col(p, e.left) == 1 {
             return 1
+        }
+        return 0
+    }
+    if e.kind == EX_ROW {
+        let mut cn9: i32 = eidx
+        while cn9 >= 0 {
+            if dflt_has_col(p, p[0].arena[cn9].left) == 1 {
+                return 1
+            }
+            cn9 = p[0].arena[cn9].right
         }
         return 0
     }
@@ -2596,6 +3109,9 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             return 0
         }
         s[0].insert.is_default_values = 1
+        if p_parse_returning(p, &s[0].insert.ret, 0) == 0 {
+            return 0
+        }
         return 1
     }
     if p_accept_kw(p, "VALUES") == 0 {
@@ -2717,6 +3233,9 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             p_set_err(p, "expected NOTHING or UPDATE")
             return 0
         }
+    }
+    if p_parse_returning(p, &s[0].insert.ret, 0) == 0 {
+        return 0
     }
     return 1
 }
