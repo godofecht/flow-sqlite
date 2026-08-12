@@ -1814,6 +1814,118 @@ export function sel_has_window_deep(p: ptr<Parser>, sel: SelectStmt) -> i32 {
     return 0
 }
 
+# 1 if one expression tree contains an EX_SUBQ node anywhere (projection /
+# WHERE / GROUP BY / HAVING / ORDER BY terms, inside CASE, function args,
+# row values). Used to keep correlated subqueries out of the VDBE recursive-
+# CTE fast path: emit_subq materializes subqueries at COMPILE time, which is
+# only correct when the subquery cannot see the per-iteration delta table.
+function expr_has_subq(p: ptr<Parser>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_SUBQ {
+        return 1
+    }
+    if e.kind == EX_FUNC or e.kind == EX_BINARY {
+        if e.left >= 0 and expr_has_subq(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_has_subq(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_has_subq(p, e.col) == 1 {
+            return 1
+        }
+        if e.filter_expr >= 0 and expr_has_subq(p, e.filter_expr) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        if e.right >= 0 {
+            return expr_has_subq(p, e.right)
+        }
+        return 0
+    }
+    if e.kind == EX_CASE or e.kind == EX_WHEN {
+        if e.left >= 0 and expr_has_subq(p, e.left) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_has_subq(p, e.right) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_has_subq(p, e.col) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_ROW {
+        let mut cn9: i32 = eidx
+        while cn9 >= 0 {
+            if expr_has_subq(p, p[0].arena[cn9].left) == 1 {
+                return 1
+            }
+            cn9 = p[0].arena[cn9].right
+        }
+        return 0
+    }
+    return 0
+}
+
+# 1 if any expression in this select (or any nested subquery / FROM subquery
+# / CTE body / compound arm) contains an EX_SUBQ node. Mirrors
+# sel_has_window_deep's traversal.
+export function sel_tree_has_subq(p: ptr<Parser>, sel: SelectStmt) -> i32 {
+    let mut c: i32 = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 0 and expr_has_subq(p, sel.cols[c].expr) == 1 {
+            return 1
+        }
+        c = c + 1
+    }
+    if sel.has_where == 1 and expr_has_subq(p, sel.where_expr) == 1 {
+        return 1
+    }
+    if sel.has_having == 1 and expr_has_subq(p, sel.having_expr) == 1 {
+        return 1
+    }
+    let mut g: i32 = 0
+    while g < sel.group_count {
+        if expr_has_subq(p, sel.group_exprs[g]) == 1 {
+            return 1
+        }
+        g = g + 1
+    }
+    let mut o: i32 = 0
+    while o < sel.order_count {
+        if expr_has_subq(p, sel.order_exprs[o]) == 1 {
+            return 1
+        }
+        o = o + 1
+    }
+    let mut f: i32 = 0
+    while f < sel.from_count {
+        if sel.from_subq != null and sel.from_subq[f] >= 0 and
+           sel_tree_has_subq(p, p[0].subs[sel.from_subq[f]]) == 1 {
+            return 1
+        }
+        f = f + 1
+    }
+    let mut ct: i32 = 0
+    while ct < sel.cte_count {
+        if sel_tree_has_subq(p, p[0].subs[sel.cte_subs[ct]]) == 1 {
+            return 1
+        }
+        ct = ct + 1
+    }
+    let mut sa: i32 = 0
+    while sa < sel.set_count {
+        if sel_tree_has_subq(p, p[0].subs[sel.set_subs[sa]]) == 1 {
+            return 1
+        }
+        sa = sa + 1
+    }
+    return 0
+}
+
 # "misuse of window function <name>()" — the resolve-time rejection message
 # for window functions in banned positions (WHERE / GROUP BY / HAVING / ON /
 # another window's OVER clause).
@@ -2892,6 +3004,14 @@ export function resolve_select_full(db: ptr<Database>, p: ptr<Parser>, sel: Sele
             }
             o2 = o2 + 1
         }
+    }
+    # HAVING without GROUP BY is only legal on an aggregate query (SQLite:
+    # "HAVING clause on a non-aggregate query") — a constant HAVING on a plain
+    # query is rejected too. Checked AFTER column resolution so an ambiguous
+    # or unknown column reports first, like SQLite.
+    if sel.has_having == 1 and sel.has_group == 0 and sel.is_agg == 0 {
+        db_set_err(db, "HAVING clause on a non-aggregate query")
+        return 1
     }
     # SQLite allows bare columns beside aggregates in a non-grouped aggregate
     # query (evaluated against the representative row), so no mixing ban.

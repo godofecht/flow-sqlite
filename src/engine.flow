@@ -65,7 +65,7 @@ import sqlite.dbtypes {
     expr_has_window, sel_has_window_deep, win_fnc_name,
     resolve_expr_cols, resolve_select, resolve_select_full, ord_target, order_is_aliased,
     star_range, limit_apply,
-    sel_tree_has_join, db_temp_make, db_temp_make_schema, db_drop_temps,
+    sel_tree_has_join, sel_tree_has_subq, db_temp_make, db_temp_make_schema, db_drop_temps,
     corrarr_grow, row_alloc, row_free, row_clone, row_ensure_cells,
     rowarr_grow, rowarr_free,
     rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow,
@@ -80,7 +80,8 @@ import sqlite.idxtree {
     idx_cur_valid, idx_cur_key, idx_free_pages,
     ikey_put_value, ikey_put_int, ikey_prefix, ikey_rowid_of_entry
 }import sqlite.vdbe {
- exec_select_vdbe, exec_select_vdbe_r }
+    exec_select_vdbe, exec_select_vdbe_r, vdbe_run_r, compile_select,
+    program_free, vm_free, Program, Vm }
 
 extern {
     function printf(fmt: string, val: i64) -> i32
@@ -2418,6 +2419,50 @@ function select_out_width(db: ptr<Database>, sel: SelectStmt) -> i32 {
                     }
                 }
                 f = f + 1
+            }
+        }
+        c = c + 1
+    }
+    return w
+}
+
+# select_out_width that also sees through FROM subqueries (a star over one
+# contributes the subquery's own expanded width, recursing). Returns 0 when
+# any width is unknowable (a star over a missing table) — callers treat 0 as
+# "skip the estimate" and let normal resolution surface the real error, the
+# same way SQLite only reports the CTE width mismatch when it can compute it.
+function select_out_width_deep(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> i32 {
+    let mut w: i32 = 0
+    let mut c: i32 = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 0 {
+            w = w + 1
+        } else {
+            let mut f: i32 = 0
+            while f < sel.from_count {
+                if sel.cols[c].star_tab.b[0] == 0 or buf_eq_ci(sel.cols[c].star_tab.b, sel.from_tables[f].b) == 1 {
+                    if sel.from_subq != null and sel.from_subq[f] >= 0 {
+                        let subw: i32 = select_out_width_deep(db, p, p[0].subs[sel.from_subq[f]])
+                        if subw < 1 {
+                            return 0
+                        }
+                        w = w + subw
+                    } else {
+                        let mut fsch2: i32 = SCHEMA_ANY
+                        if sel.from_schema != null {
+                            fsch2 = sel.from_schema[f]
+                        }
+                        let t2: i32 = find_table_sc(db, sel.from_tables[f].b, fsch2)
+                        if t2 >= 0 {
+                            w = w + db[0].tables[t2].col_count
+                        }
+                    }
+                }
+                f = f + 1
+            }
+            # a bare * with no FROM is one column (SQLite's `SELECT *`)
+            if sel.from_count == 0 and sel.cols[c].star_tab.b[0] == 0 {
+                w = w + 1
             }
         }
         c = c + 1
@@ -5405,6 +5450,22 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
                 oi = oi + 1
             }
             c = c + 1
+        }
+        # HAVING without GROUP BY filters the single implicit group (the row
+        # is dropped when the having expression is false)
+        if sel.has_having == 1 {
+            let hv2: Value = eval_expr_group(p, db, src_rows, sel_idx, 0, nsel, sel.having_expr)
+            if v_truth(hv2) == 0 {
+                row_free(&out)
+                if has_win == 1 {
+                    win_teardown(p)
+                }
+                if worder != null {
+                    mem_free(worder as ptr<void>)
+                }
+                nres[0] = 0
+                return 0
+            }
         }
         rbuf_put(res, 0, out, width)
         row_free(&out)
@@ -8504,7 +8565,33 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
     if sub.set_ops[armidx] == SET_UNION_ALL {
         opname = "UNION ALL"
     }
-    # 1. run the SEED: the compound of arms 0..set_count-2 (the recursive
+    # 1. the explicit WITH c(a, b) list must match the seed's width, and
+    # SQLite checks this at PREPARE — before the seed's columns are resolved
+    # (so a `SELECT * FROM u, u` seed reports the width error, not an
+    # ambiguous column). select_out_width_deep also sees through FROM
+    # subqueries; when even it cannot know the width (a star over a missing
+    # table) it returns 0 and normal resolution surfaces the real error.
+    if ctei >= 0 {
+        let off0: i32 = sel.cte_cols_offs[ctei]
+        let offn0: i32 = sel.cte_cols_offs[ctei + 1] - off0
+        if offn0 > 0 {
+            let mut sw0: i32 = select_out_width_deep(db, p, sub)
+            if sw0 > 0 and sw0 != offn0 {
+                let mut nmb0: NameBuf = NameBuf { b: [] }
+                buf_copy(nmb0.b, 127, name, 128)
+                let tnm0: string = nmb0.b
+                let mut vb0: array<u8, 96> = []
+                let mut cb0: array<u8, 96> = []
+                fmt_i64(vb0, 96, sw0 as i64)
+                fmt_i64(cb0, 96, offn0 as i64)
+                let vs0: string = vb0
+                let cs0: string = cb0
+                db_set_err(db, "table " + tnm0 + " has " + vs0 + " values for " + cs0 + " columns")
+                return 1
+            }
+        }
+    }
+    # 2. run the SEED: the compound of arms 0..set_count-2 (the recursive
     # term is the LAST arm and must not run yet — it references the CTE name
     # which has no table until we create it below)
     let mut seedsel: SelectStmt = sub
@@ -8572,6 +8659,38 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
         ri = ri + 1
     }
     let is_union: i32 = sub.set_ops[armidx] == SET_UNION
+    # ---- VDBE fast path ----
+    # When the recursive term is a plain single-table scan (no joins, no
+    # windows, no subqueries in its expressions), compile it to bytecode ONCE
+    # and re-run the program against each delta. The fallback path below runs
+    # exec_select_stmt per iteration, which re-materializes, re-resolves and
+    # re-compiles the term every time — deep recursion pays that cost
+    # thousands of times; the compiled path pays it exactly once.
+    let use_vdbe: i32 = 0
+    let mut ti2: i32 = 0 - 1
+    let mut prog: Program = Program {
+        instrs: null, instr_cap: 0, n_instr: 0, lits: null, lits_cap: 0, n_lits: 0,
+        ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_cap: 0,
+        has_limit: 0, limit: 0, nagg: 0, aggfnc: null, aggarg: null, aggstar: null,
+        aggdist: null, aggfilter: null, agg_cap: 0, is_grouped: 0,
+        is_distinct: lastarm.is_distinct
+    }
+    let mut vmv: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0, dists: null, dist_caps: null, dist_cnt: null, dist_meta_cap: 0, raise_kind: 0, raise_msg: [] }
+    if sel_tree_has_join(p, lastarm) == 0 and sel_has_window_deep(p, lastarm) == 0 and sel_tree_has_subq(p, lastarm) == 0 {
+        let mut rc_c: i32 = 1
+        if resolve_select(db, p, lastarm, &ti2) == 0 {
+            rc_c = compile_select(p, db, lastarm, ti2, &prog)
+        }
+        if rc_c == 0 {
+            use_vdbe = 1
+        } else {
+            # compile-side failure: fall back to the per-iteration path. A
+            # VDBE-only limitation is not a user-facing error, so clear the
+            # message; a genuine error (e.g. an out-of-range ORDER BY ordinal)
+            # re-surfaces identically on the first iteration.
+            db[0].err[0] = 0
+        }
+    }
     let mut guard: i64 = 0
     while true {
         if ndelta == 0 {
@@ -8586,10 +8705,21 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
         # run the recursive term against the current delta
         let mut newb: ResultBuf = rbuf_new()
         let mut nnew: i32 = 0
-        if exec_select_stmt(db, p, lastarm, &newb, &nnew) != 0 {
+        let mut rc_run: i32 = 0
+        if use_vdbe == 1 {
+            # compiled bytecode: one VM run against the current delta table
+            rc_run = vdbe_run_r(db, ti2, &prog, &vmv, &newb, &nnew, null, 0)
+        } else {
+            rc_run = exec_select_stmt(db, p, lastarm, &newb, &nnew)
+        }
+        if rc_run != 0 {
             rbuf_free(&newb)
             rbuf_free(&acc)
             rbuf_free(&deltab)
+            if use_vdbe == 1 {
+                program_free(&prog)
+                vm_free(&vmv)
+            }
             return 1
         }
         if nnew == 0 {
@@ -8606,6 +8736,10 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
             rbuf_free(&newb)
             rbuf_free(&acc)
             rbuf_free(&deltab)
+            if use_vdbe == 1 {
+                program_free(&prog)
+                vm_free(&vmv)
+            }
             return 1
         }
         # next delta: this iteration's output, deduplicated against every
@@ -8643,6 +8777,10 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
     # the full accumulated result is what the outer SELECT reads
     if nacc > 0 or ndelta > 0 {
         temp_set_rows(db, t, acc.rows, nacc, w)
+    }
+    if use_vdbe == 1 {
+        program_free(&prog)
+        vm_free(&vmv)
     }
     rbuf_free(&acc)
     rbuf_free(&deltab)

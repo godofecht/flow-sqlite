@@ -181,6 +181,22 @@ indexes enforce uniqueness via row scans. Also fixes two latent parser
 bugs: `DROP ... IF EXISTS` (the old code wanted `IF NOT EXISTS`), and
 stored `CREATE TEMP TRIGGER` text now captures its leading CREATE. The
 corpus gained `52_temp.sql`; self-checks grew to 666.
+Error-order hardening (pre-milestone-22b): an `INSERT ... SELECT` whose
+source has an **ambiguous column reports it before the destination width
+check** (`INSERT INTO t SELECT * FROM u, u` → `ambiguous column name` even
+when the widths happen to match, and a duplicated FROM name is ambiguous
+regardless of alias or WHERE/ORDER BY placement — distinct aliases
+`u AS a, u AS b` disambiguate). The recursive-CTE materializer now runs
+its explicit-column-list width check **before** resolving the seed, so
+`WITH RECURSIVE c(x) AS (SELECT * FROM u, u ...)` reports `table c has 2
+values for 1 columns` like SQLite (not an ambiguous column). Also added
+**standalone `HAVING` without GROUP BY**: parsed, resolved (so `SELECT *
+FROM u, u HAVING 1` is still ambiguous first), then rejected on non-
+aggregate queries with `HAVING clause on a non-aggregate query`, and
+applied as a filter over the single implicit group for aggregate queries in
+both the VDBE and tree-walking executors (`SELECT count(*) FROM t HAVING
+0` → zero rows). The corpus gained `53_error_order.sql`; self-checks grew
+to 681.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with

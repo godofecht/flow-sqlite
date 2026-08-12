@@ -4612,6 +4612,20 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             s[0].select.has_having = 1
         }
     }
+    # HAVING without GROUP BY (SQLite treats the query as one implicit group
+    # and rejects non-aggregate queries at prepare: "HAVING clause on a
+    # non-aggregate query"). The check lives in resolve_select_full, AFTER
+    # column resolution, so an ambiguous/unknown column reports first like
+    # SQLite.
+    if s[0].select.has_group == 0 and p_accept_kw(p, "HAVING") == 1 {
+        s[0].select.from_bare = 0
+        let h2: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        s[0].select.having_expr = h2
+        s[0].select.has_having = 1
+    }
     # WINDOW name AS (window-spec) [, ...] — named window definitions scoped
     # to this SELECT (sqlite: between GROUP BY/HAVING and ORDER BY)
     if p_accept_kw(p, "WINDOW") == 1 {

@@ -1117,12 +1117,26 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
         } else {
             # non-grouped aggregate query: exactly one result row. The bank
             # was reset before the scan (OP_ACC_RESET) and stepped inline, so
-            # the projection just finalizes it.
+            # the projection just finalizes it. HAVING without GROUP BY
+            # filters the single implicit group (skip to halt when false).
+            let mut hav_if: i32 = 0 - 1
+            if sel.has_having == 1 {
+                if emit_expr(p, prog, aggmap, sel.having_expr, 1) != 0 {
+                    return 1
+                }
+                hav_if = prog[0].n_instr
+                if emit(prog, OP_IF_NOT, 0, 0, 0) != 0 {
+                    return 1
+                }
+            }
             if emit_projection(p, db, prog, aggmap, sel, ti, 1) != 0 {
                 return 1
             }
             if emit(prog, OP_RESULT_ROW, prog[0].ncols, 0, 0) != 0 {
                 return 1
+            }
+            if hav_if >= 0 {
+                prog[0].instrs[hav_if].p1 = prog[0].n_instr
             }
         }
     }

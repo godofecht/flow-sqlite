@@ -2139,6 +2139,55 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check(dbp, "SELECT count(*) FROM sqlite_temp_master WHERE name='m22x'", 1, "if-not-exists no-op")
 
+    # ---- error-order regression: ambiguous column beats width mismatch ----
+    # (INSERT ... SELECT over a duplicated FROM name: sqlite resolves the
+    # source's columns before checking the destination width)
+    db_exec(dbp, "CREATE TABLE m22amb(x INTEGER);")
+    db_exec(dbp, "CREATE TABLE m22amb2(x INTEGER, y INTEGER);")
+    db_exec(dbp, "CREATE TABLE m22u(y INTEGER);")
+    db_exec(dbp, "INSERT INTO m22u VALUES (2);")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m22amb SELECT * FROM m22u, m22u", "ambiguous column")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m22amb2 SELECT * FROM m22u, m22u", "ambiguous column")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m22amb(x) SELECT * FROM m22u, m22u", "ambiguous column")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m22amb SELECT * FROM m22u, m22u WHERE 1", "ambiguous column")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m22amb SELECT * FROM m22u, m22u ORDER BY y", "ambiguous column")
+    # distinct aliases disambiguate a duplicated table (width error, no
+    # ambiguity) but a repeated alias is ambiguous again
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m22amb SELECT * FROM m22u AS a, m22u AS b", "1 columns but 2 values")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m22amb SELECT * FROM m22u AS a, m22u AS a", "ambiguous column")
+    # the recursive-CTE seed reports the explicit-list width error before
+    # resolving its columns (sqlite's prepare order)
+    total = total + 1
+    pass = pass + run_check_err(dbp, "WITH RECURSIVE c(x) AS (SELECT * FROM m22u, m22u UNION ALL SELECT y FROM c WHERE y < 5) SELECT * FROM c", "2 values for 1 columns")
+    db_exec(dbp, "DROP TABLE m22amb;")
+    db_exec(dbp, "DROP TABLE m22amb2;")
+    db_exec(dbp, "DROP TABLE m22u;")
+
+    # ---- standalone HAVING (without GROUP BY) ----
+    db_exec(dbp, "CREATE TABLE m22h(y INTEGER);")
+    db_exec(dbp, "INSERT INTO m22h VALUES (2);")
+    db_exec(dbp, "INSERT INTO m22h VALUES (3);")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT 1 HAVING 1", "HAVING clause on a non-aggregate query")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT y FROM m22h HAVING 1", "HAVING clause on a non-aggregate query")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22h HAVING 1", 2, "single-group having keeps row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM (SELECT count(*) FROM m22h HAVING 0)", 0, "single-group having drops row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT sum(y) FROM m22h HAVING sum(y) > 4", 5, "having on agg expr")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT * FROM m22h, m22h HAVING 1", "ambiguous column")
+    db_exec(dbp, "DROP TABLE m22h;")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0
