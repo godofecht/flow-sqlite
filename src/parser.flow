@@ -5,8 +5,8 @@
 
 import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_set_str, buf_copy, buf_len,
-    span_is_int, parse_i64_span, parse_f64_span, col_affinity, str_eq,
-    fmt_i64, AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT, AFF_NUMERIC,
+    buf_eq_ci, span_is_int, parse_i64_span, parse_f64_span, col_affinity,
+    str_eq, fmt_i64, AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT, AFF_NUMERIC,
     TYPE_NULL, TYPE_TEXT
 }
 import sqlite.tokenizer {
@@ -127,7 +127,7 @@ function winarr_grow(p: ptr<Parser>, need: i32) {
     # spec for parser_reset to free
     let mut z: i32 = p[0].wins_cap
     while z < nc {
-        let mut zs: WinSpec = WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1 }
+        let mut zs: WinSpec = WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1, ref_name: NameBuf { b: [] }, is_named: 0 }
         p[0].wins[z] = zs
         z = z + 1
     }
@@ -162,7 +162,7 @@ function subarr_grow(p: ptr<Parser>, need: i32) {
 # re-zero pool slots after a reset so a later parse error can never leave a
 # stale already-freed spec in a slot the next reset will free again.
 function zero_winspec() -> WinSpec {
-    return WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1 }
+    return WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1, ref_name: NameBuf { b: [] }, is_named: 0 }
 }
 
 function zero_sub() -> SelectStmt {
@@ -177,7 +177,9 @@ function zero_sub() -> SelectStmt {
         has_limit: 0, limit: 0, has_offset: 0, offset: 0, is_agg: 0,
         is_distinct: 0, cte_count: 0, cte_names: null, cte_subs: null,
         cte_cap: 0, cte_subs_cap: 0, set_count: 0, set_ops: null,
-        set_ops_cap: 0, set_subs: null, set_subs_cap: 0
+        set_ops_cap: 0, set_subs: null, set_subs_cap: 0,
+        win_count: 0, win_names: null, win_specs: null, win_cap: 0,
+        win_specs_cap: 0
     }
 }
 
@@ -197,6 +199,13 @@ function sub_free(s: SelectStmt) {
     mem_free(s.cte_subs as ptr<void>)
     mem_free(s.set_ops as ptr<void>)
     mem_free(s.set_subs as ptr<void>)
+    mem_free(s.win_names as ptr<void>)
+    let mut wfi: i32 = 0
+    while wfi < s.win_count {
+        win_free(s.win_specs[wfi])
+        wfi = wfi + 1
+    }
+    mem_free(s.win_specs as ptr<void>)
 }
 
 # tokenize sql into the parser's token buffer, growing it until it fits
@@ -406,7 +415,7 @@ function p_new_expr(p: ptr<Parser>) -> i32 {
     p[0].arena[idx] = Expr {
         kind: EX_LITERAL, op: 0, fnc: 0, col: 0 - 1,
         colname: NameBuf { b: [] }, tabname: NameBuf { b: [] }, lit: v_null(),
-        left: 0 - 1, right: 0 - 1, ti: 0
+        left: 0 - 1, right: 0 - 1, ti: 0, filter_expr: 0 - 1
     }
     return idx
 }
@@ -598,6 +607,7 @@ function p_peek_is_alias(p: ptr<Parser>) -> i32 {
        tok_is_kw(p[0].toks, p[0].pos, "HAVING") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "LIMIT") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "FROM") == 1 or
+       tok_is_kw(p[0].toks, p[0].pos, "WINDOW") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "JOIN") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "INNER") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "CROSS") == 1 or
@@ -1828,6 +1838,45 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
         p_set_err(p, "expected )")
         return 0
     }
+    # FILTER (WHERE expr) — allowed on aggregate functions, with or without an
+    # OVER clause; rejected on window-only and non-aggregate functions. The
+    # filter expr lives in Expr.filter_expr (SQLite evaluates it per row and
+    # only rows where it is true contribute to the aggregate).
+    let mut filter: i32 = 0 - 1
+    if p_kw(p, "FILTER") == 1 {
+        p_advance(p)   # FILTER
+        if p_accept_op(p, "(") == 0 {
+            p_set_err(p, "expected ( after FILTER")
+            return 0
+        }
+        if p_kw(p, "WHERE") == 0 {
+            p_set_err(p, "expected WHERE")
+            return 0
+        }
+        p_advance(p)   # WHERE
+        filter = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        if p_accept_op(p, ")") == 0 {
+            p_set_err(p, "expected ) after FILTER")
+            return 0
+        }
+        if is_winfn == 1 {
+            p_set_err(p, "FILTER clause may only be used with aggregate window functions")
+            return 0
+        }
+        if fnc < FN_COUNT or fnc > FN_MAX {
+            p_set_err(p, p_err_two(p_err_two("FILTER may not be used with non-aggregate ", fname_lower(fnc)), "()"))
+            return 0
+        }
+        # sqlite rejects nested aggregates inside a FILTER expression
+        if p_expr_has_func(p, filter) == 1 {
+            p_set_err(p, "misuse of aggregate function")
+            return 0
+        }
+        p[0].arena[node].filter_expr = filter
+    }
     if is_winfn == 1 {
         # window-only functions take a fixed argument count; validate before
         # the OVER check so bare misuse reports the arity error first
@@ -1979,55 +2028,85 @@ function fname_lower(fnc: i32) -> string {
 }
 
 # parse an OVER clause: OVER ( [PARTITION BY e,...] [ORDER BY e [ASC|DESC],...]
-# [ROWS|RANGE frame] )  or  OVER <name> (named windows are not supported).
-# Returns the WinSpec index, or -1 with p.ok = 0 on error.
+# [ROWS|RANGE frame] ), OVER <name>, or OVER (<name> [clauses]). A named
+# reference stores the name (and any clauses the OVER adds) in the WinSpec
+# slot; it is resolved against the select's WINDOW clause at parse_select's
+# tail (p_resolve_named_windows). Returns the WinSpec index, or -1 with
+# p.ok = 0 on error.
 function p_parse_window(p: ptr<Parser>) -> i32 {
     p_advance(p)   # OVER
-    # OVER <identifier>: named window reference — no WINDOW clause support
+    let mut ws: WinSpec = WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1, ref_name: NameBuf { b: [] }, is_named: 0 }
+    let mut named: i32 = 0
+    # OVER <name> — bare named window reference
     if p_peek(p).kind == TK_WORD and p_op(p, "(") == 0 {
-        let mut wn: array<u8, 128> = []
-        tok_raw_copy(p[0].toks, p[0].pos, wn, 127)
-        let wns: string = wn
+        tok_raw_copy(p[0].toks, p[0].pos, ws.ref_name.b, 127)
+        named = 1
         p_advance(p)
-        p_set_err(p, p_err_two("no such window: ", wns))
-        return 0 - 1
+        return p_win_store(p, ws)
     }
     if p_accept_op(p, "(") == 0 {
         p_set_err(p, "expected ( after OVER")
         return 0 - 1
     }
-    # OVER (<name>) — a parenthesized named window reference
+    # OVER ( <name> [clauses] ) — a parenthesized named window reference
     if p_peek(p).kind == TK_WORD and p_kw(p, "PARTITION") == 0 and p_kw(p, "ORDER") == 0 and
        p_kw(p, "ROWS") == 0 and p_kw(p, "RANGE") == 0 {
-        let mut wn2: array<u8, 128> = []
-        tok_raw_copy(p[0].toks, p[0].pos, wn2, 127)
-        let wns2: string = wn2
+        tok_raw_copy(p[0].toks, p[0].pos, ws.ref_name.b, 127)
+        named = 1
         p_advance(p)
-        p_advance(p)   # closing )
-        p_set_err(p, p_err_two("no such window: ", wns2))
+        if p_op(p, ")") == 1 {
+            p_advance(p)
+            return p_win_store(p, ws)
+        }
+    }
+    # anonymous spec, or a named reference with extra clauses: parse the body
+    if p_parse_win_spec_body(p, &ws) == 0 {
+        win_free(ws)
         return 0 - 1
     }
+    if named == 0 {
+        # anonymous OVER: the spec is final — compute the default frame and
+        # run the static validation now
+        if p_win_finalize(p, &ws) == 0 {
+            win_free(ws)
+            return 0 - 1
+        }
+    }
+    return p_win_store(p, ws)
+}
+
+# append a WinSpec to the parser's window pool and return its index
+function p_win_store(p: ptr<Parser>, ws: WinSpec) -> i32 {
     winarr_grow(p, p[0].nwins + 1)
     let w: i32 = p[0].nwins
     p[0].nwins = p[0].nwins + 1
-    let mut ws: WinSpec = WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1 }
+    p[0].wins[w] = ws
+    return w
+}
+
+# parse the clauses inside a window definition body (the caller consumed the
+# opening paren): [PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE frame], then
+# the closing paren. Does NOT compute the default frame or run the static
+# validation — those run on the final (merged) spec via p_win_finalize.
+# Returns 1 ok, 0 with p.ok set on error.
+function p_parse_win_spec_body(p: ptr<Parser>, ws: ptr<WinSpec>) -> i32 {
     if p_kw(p, "PARTITION") == 1 {
         p_advance(p)   # PARTITION
         if p_kw(p, "BY") == 0 {
-            win_free(ws)
+            win_free(ws[0])
             p_set_err(p, "expected BY after PARTITION")
-            return 0 - 1
+            return 0
         }
         p_advance(p)   # BY
         while true {
             let pe: i32 = p_parse_expr(p, 0)
             if p[0].ok == 0 {
-                win_free(ws)
-                return 0 - 1
+                win_free(ws[0])
+                return 0
             }
-            i32arr_grow(&ws.part_exprs, &ws.part_cap, ws.part_count + 1)
-            ws.part_exprs[ws.part_count] = pe
-            ws.part_count = ws.part_count + 1
+            i32arr_grow(&ws[0].part_exprs, &ws[0].part_cap, ws[0].part_count + 1)
+            ws[0].part_exprs[ws[0].part_count] = pe
+            ws[0].part_count = ws[0].part_count + 1
             if p_accept_op(p, ",") == 0 {
                 break
             }
@@ -2036,16 +2115,16 @@ function p_parse_window(p: ptr<Parser>) -> i32 {
     if p_kw(p, "ORDER") == 1 {
         p_advance(p)   # ORDER
         if p_kw(p, "BY") == 0 {
-            win_free(ws)
+            win_free(ws[0])
             p_set_err(p, "expected BY after ORDER")
-            return 0 - 1
+            return 0
         }
         p_advance(p)   # BY
         while true {
             let oe2: i32 = p_parse_expr(p, 0)
             if p[0].ok == 0 {
-                win_free(ws)
-                return 0 - 1
+                win_free(ws[0])
+                return 0
             }
             let mut desc: i32 = 0
             if p_kw(p, "DESC") == 1 {
@@ -2066,17 +2145,17 @@ function p_parse_window(p: ptr<Parser>) -> i32 {
                     nulls = 2
                     p_advance(p)
                 } else {
-                    win_free(ws)
+                    win_free(ws[0])
                     p_set_err(p, "expected FIRST or LAST after NULLS")
-                    return 0 - 1
+                    return 0
                 }
             }
-            pair_i32_grow(&ws.order_exprs, &ws.order_descs, &ws.order_cap, ws.order_count + 1)
-            i32arr_grow(&ws.order_nulls, &ws.order_nulls_cap, ws.order_count + 1)
-            ws.order_exprs[ws.order_count] = oe2
-            ws.order_descs[ws.order_count] = desc
-            ws.order_nulls[ws.order_count] = nulls
-            ws.order_count = ws.order_count + 1
+            pair_i32_grow(&ws[0].order_exprs, &ws[0].order_descs, &ws[0].order_cap, ws[0].order_count + 1)
+            i32arr_grow(&ws[0].order_nulls, &ws[0].order_nulls_cap, ws[0].order_count + 1)
+            ws[0].order_exprs[ws[0].order_count] = oe2
+            ws[0].order_descs[ws[0].order_count] = desc
+            ws[0].order_nulls[ws[0].order_count] = nulls
+            ws[0].order_count = ws[0].order_count + 1
             if p_accept_op(p, ",") == 0 {
                 break
             }
@@ -2092,76 +2171,264 @@ function p_parse_window(p: ptr<Parser>) -> i32 {
         p_advance(p)
     }
     if fmode >= 0 {
-        ws.frame_set = 1
-        ws.frame_rows = fmode
+        ws[0].frame_set = 1
+        ws[0].frame_rows = fmode
         let mut has_between: i32 = 0
         if p_kw(p, "BETWEEN") == 1 {
             has_between = 1
             p_advance(p)
         }
-        if p_parse_frame_bound(p, &ws.start_kind, &ws.start_expr) == 0 {
-            return 0 - 1
+        if p_parse_frame_bound(p, &ws[0].start_kind, &ws[0].start_expr) == 0 {
+            return 0
         }
         if has_between == 1 {
             if p_kw(p, "AND") == 0 {
                 p_set_err(p, "expected AND")
-                return 0 - 1
+                return 0
             }
             p_advance(p)   # AND
-            if p_parse_frame_bound(p, &ws.end_kind, &ws.end_expr) == 0 {
-                return 0 - 1
+            if p_parse_frame_bound(p, &ws[0].end_kind, &ws[0].end_expr) == 0 {
+                return 0
             }
         } else {
             # single-boundary shorthand: a PRECEDING start extends to CURRENT
             # ROW; a CURRENT ROW or FOLLOWING start extends to UNBOUNDED
             # FOLLOWING
-            if ws.start_kind == WF_OFFSET_PRECEDING or ws.start_kind == WF_UNBOUNDED_PRECEDING {
-                ws.end_kind = WF_CURRENT_ROW
+            if ws[0].start_kind == WF_OFFSET_PRECEDING or ws[0].start_kind == WF_UNBOUNDED_PRECEDING {
+                ws[0].end_kind = WF_CURRENT_ROW
             } else {
-                ws.end_kind = WF_UNBOUNDED_FOLLOWING
+                ws[0].end_kind = WF_UNBOUNDED_FOLLOWING
             }
         }
     }
     if p_accept_op(p, ")") == 0 {
-        win_free(ws)
+        win_free(ws[0])
         p_set_err(p, "expected ) to close window definition")
-        return 0 - 1
+        return 0
     }
+    return 1
+}
+
+# compute the default frame (when no explicit frame) and run the static frame
+# validation on a FINAL (already-merged) spec. Returns 1 ok, 0 with p.ok set.
+function p_win_finalize(p: ptr<Parser>, ws: ptr<WinSpec>) -> i32 {
     # default frame: RANGE UNBOUNDED PRECEDING..CURRENT ROW when the window
     # has an ORDER BY, else RANGE UNBOUNDED PRECEDING..UNBOUNDED FOLLOWING
-    if ws.frame_set == 0 {
-        if ws.order_count > 0 {
-            ws.start_kind = WF_UNBOUNDED_PRECEDING
-            ws.end_kind = WF_CURRENT_ROW
+    if ws[0].frame_set == 0 {
+        if ws[0].order_count > 0 {
+            ws[0].start_kind = WF_UNBOUNDED_PRECEDING
+            ws[0].end_kind = WF_CURRENT_ROW
         } else {
-            ws.start_kind = WF_UNBOUNDED_PRECEDING
-            ws.end_kind = WF_UNBOUNDED_FOLLOWING
+            ws[0].start_kind = WF_UNBOUNDED_PRECEDING
+            ws[0].end_kind = WF_UNBOUNDED_FOLLOWING
         }
     }
     # static frame validation (sqlite: "unsupported frame specification")
-    if ws.start_kind == WF_UNBOUNDED_FOLLOWING or
-       ws.end_kind == WF_UNBOUNDED_PRECEDING {
-        win_free(ws)
+    if ws[0].start_kind == WF_UNBOUNDED_FOLLOWING or
+       ws[0].end_kind == WF_UNBOUNDED_PRECEDING {
         p_set_err(p, "unsupported frame specification")
-        return 0 - 1
+        return 0
     }
-    if (ws.start_kind == WF_OFFSET_FOLLOWING or ws.start_kind == WF_UNBOUNDED_FOLLOWING) and
-       (ws.end_kind == WF_OFFSET_PRECEDING or ws.end_kind == WF_UNBOUNDED_PRECEDING) {
-        win_free(ws)
+    if (ws[0].start_kind == WF_OFFSET_FOLLOWING or ws[0].start_kind == WF_UNBOUNDED_FOLLOWING) and
+       (ws[0].end_kind == WF_OFFSET_PRECEDING or ws[0].end_kind == WF_UNBOUNDED_PRECEDING) {
         p_set_err(p, "unsupported frame specification")
-        return 0 - 1
+        return 0
     }
     # RANGE mode with offset boundaries requires exactly one ORDER BY term
-    if ws.frame_rows == 0 and (ws.start_kind == WF_OFFSET_PRECEDING or ws.start_kind == WF_OFFSET_FOLLOWING or
-                               ws.end_kind == WF_OFFSET_PRECEDING or ws.end_kind == WF_OFFSET_FOLLOWING) {
-        if ws.order_count != 1 {
-            win_free(ws)
+    if ws[0].frame_rows == 0 and (ws[0].start_kind == WF_OFFSET_PRECEDING or ws[0].start_kind == WF_OFFSET_FOLLOWING or
+                                  ws[0].end_kind == WF_OFFSET_PRECEDING or ws[0].end_kind == WF_OFFSET_FOLLOWING) {
+        if ws[0].order_count != 1 {
             p_set_err(p, "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression")
-            return 0 - 1
+            return 0
         }
     }
-    p[0].wins[w] = ws
-    return w
+    return 1
+}
+
+# WINDOW name AS (window-spec) [, ...] — named window definitions scoped to
+# this SELECT (the WINDOW keyword is already consumed). Each spec is
+# finalized (default frame + static validation) immediately, like sqlite: an
+# unused invalid definition still errors.
+function p_parse_window_clause(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    while true {
+        namearr_grow(&s[0].select.win_names, &s[0].select.win_cap, s[0].select.win_count + 1)
+        winspecarr_grow(&s[0].select.win_specs, &s[0].select.win_specs_cap, s[0].select.win_count + 1)
+        if p_read_name(p, s[0].select.win_names[s[0].select.win_count].b, 127) == 0 {
+            return 0
+        }
+        if p_accept_kw(p, "AS") == 0 {
+            p_set_err(p, "expected AS")
+            return 0
+        }
+        if p_accept_op(p, "(") == 0 {
+            p_set_err(p, "expected ( after window name")
+            return 0
+        }
+        let mut ws: WinSpec = WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1, ref_name: NameBuf { b: [] }, is_named: 0 }
+        if p_parse_win_spec_body(p, &ws) == 0 {
+            win_free(ws)
+            return 0
+        }
+        # duplicate definition in the same clause is a syntax error
+        let mut d: i32 = 0
+        while d < s[0].select.win_count {
+            if buf_eq_ci(s[0].select.win_names[d].b, s[0].select.win_names[s[0].select.win_count].b) == 1 {
+                p_set_err(p, "syntax error")
+                win_free(ws)
+                return 0
+            }
+            d = d + 1
+        }
+        ws.is_named = 1
+        if p_win_finalize(p, &ws) == 0 {
+            win_free(ws)
+            return 0
+        }
+        s[0].select.win_specs[s[0].select.win_count] = ws
+        s[0].select.win_count = s[0].select.win_count + 1
+        if p_accept_op(p, ",") == 1 {
+            continue
+        }
+        break
+    }
+    return 1
+}
+
+# resolve every EX_WIN named reference in this select's projection and ORDER
+# BY against the WINDOW clause definitions. Subquery bodies are not walked
+# (their own parse_select resolved them). Returns 1 ok, 0 with p.ok set.
+function p_resolve_named_windows(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    let mut c: i32 = 0
+    while c < s[0].select.col_count {
+        if s[0].select.cols[c].is_star == 0 and p_resolve_win_expr(p, s, s[0].select.cols[c].expr) == 0 {
+            return 0
+        }
+        c = c + 1
+    }
+    let mut o: i32 = 0
+    while o < s[0].select.order_count {
+        if p_resolve_win_expr(p, s, s[0].select.order_exprs[o]) == 0 {
+            return 0
+        }
+        o = o + 1
+    }
+    return 1
+}
+
+# walk one expression tree, resolving named-window EX_WIN references in place.
+# Mirrors p_expr_has_window's descent (EX_SUBQ bodies and EX_WIN spec
+# expressions are never walked).
+function p_resolve_win_expr(p: ptr<Parser>, s: ptr<Stmt>, eidx: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_WIN {
+        let ws: WinSpec = p[0].wins[e.op]
+        if ws.ref_name.b[0] == 0 {
+            return 1
+        }
+        # find the named definition (case-insensitive, like identifiers)
+        let mut bi: i32 = 0 - 1
+        let mut k: i32 = 0
+        while k < s[0].select.win_count {
+            if buf_eq_ci(ws.ref_name.b, s[0].select.win_names[k].b) == 1 {
+                bi = k
+            }
+            k = k + 1
+        }
+        let rns: string = ws.ref_name.b
+        if bi < 0 {
+            p_set_err(p, p_err_two("no such window: ", rns))
+            return 0
+        }
+        let base: WinSpec = s[0].select.win_specs[bi]
+        # PARTITION BY can never be added to a named window reference; a pure
+        # reference inherits the base's partition
+        if ws.part_count > 0 {
+            p_set_err(p, p_err_two("cannot override PARTITION clause of window: ", rns))
+            return 0
+        }
+        if base.part_count > 0 {
+            let mut pi: i32 = 0
+            while pi < base.part_count {
+                i32arr_grow(&p[0].wins[e.op].part_exprs, &p[0].wins[e.op].part_cap, pi + 1)
+                p[0].wins[e.op].part_exprs[pi] = base.part_exprs[pi]
+                pi = pi + 1
+            }
+            p[0].wins[e.op].part_count = base.part_count
+        }
+        # ORDER BY: the OVER's own wins unless the base has one too; else
+        # deep-copy the base's terms into the (in-place merged) spec
+        if ws.order_count > 0 {
+            if base.order_count > 0 {
+                p_set_err(p, p_err_two("cannot override ORDER BY clause of window: ", rns))
+                return 0
+            }
+        } elif base.order_count > 0 {
+            let mut oi: i32 = 0
+            while oi < base.order_count {
+                pair_i32_grow(&p[0].wins[e.op].order_exprs, &p[0].wins[e.op].order_descs, &p[0].wins[e.op].order_cap, oi + 1)
+                i32arr_grow(&p[0].wins[e.op].order_nulls, &p[0].wins[e.op].order_nulls_cap, oi + 1)
+                p[0].wins[e.op].order_exprs[oi] = base.order_exprs[oi]
+                p[0].wins[e.op].order_descs[oi] = base.order_descs[oi]
+                p[0].wins[e.op].order_nulls[oi] = base.order_nulls[oi]
+                oi = oi + 1
+            }
+            p[0].wins[e.op].order_count = base.order_count
+        }
+        # frame: same rule — the OVER's own wins unless the base has one
+        if ws.frame_set == 1 {
+            if base.frame_set == 1 {
+                p_set_err(p, p_err_two("cannot override frame specification of window: ", rns))
+                return 0
+            }
+        } elif base.frame_set == 1 {
+            p[0].wins[e.op].frame_set = 1
+            p[0].wins[e.op].frame_rows = base.frame_rows
+            p[0].wins[e.op].start_kind = base.start_kind
+            p[0].wins[e.op].start_expr = base.start_expr
+            p[0].wins[e.op].end_kind = base.end_kind
+            p[0].wins[e.op].end_expr = base.end_expr
+        }
+        p[0].wins[e.op].ref_name.b[0] = 0
+        # the merged spec is final: compute its default frame + validate
+        if p_win_finalize(p, &p[0].wins[e.op]) == 0 {
+            return 0
+        }
+        return 1
+    }
+    if e.kind == EX_FUNC or e.kind == EX_BINARY {
+        if e.left >= 0 and p_resolve_win_expr(p, s, e.left) == 0 {
+            return 0
+        }
+        if e.right >= 0 and p_resolve_win_expr(p, s, e.right) == 0 {
+            return 0
+        }
+        if e.col >= 0 and p_resolve_win_expr(p, s, e.col) == 0 {
+            return 0
+        }
+        if e.filter_expr >= 0 and p_resolve_win_expr(p, s, e.filter_expr) == 0 {
+            return 0
+        }
+        return 1
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        if e.right >= 0 {
+            return p_resolve_win_expr(p, s, e.right)
+        }
+        return 1
+    }
+    if e.kind == EX_CASE or e.kind == EX_WHEN {
+        if e.left >= 0 and p_resolve_win_expr(p, s, e.left) == 0 {
+            return 0
+        }
+        if e.right >= 0 and p_resolve_win_expr(p, s, e.right) == 0 {
+            return 0
+        }
+        if e.col >= 0 and p_resolve_win_expr(p, s, e.col) == 0 {
+            return 0
+        }
+        return 1
+    }
+    return 1
 }
 
 # parse one frame boundary: UNBOUNDED PRECEDING / UNBOUNDED FOLLOWING /
@@ -2231,6 +2498,9 @@ function p_expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
         if e.left >= 0 and p_expr_has_func(p, e.left) == 1 {
             return 1
         }
+        if e.filter_expr >= 0 and p_expr_has_func(p, e.filter_expr) == 1 {
+            return 1
+        }
         return 0
     }
     if e.kind == EX_BINARY {
@@ -2284,6 +2554,9 @@ function p_expr_has_window(p: ptr<Parser>, eidx: i32) -> i32 {
             return 1
         }
         if e.col >= 0 and p_expr_has_window(p, e.col) == 1 {
+            return 1
+        }
+        if e.filter_expr >= 0 and p_expr_has_window(p, e.filter_expr) == 1 {
             return 1
         }
         return 0
@@ -4120,6 +4393,13 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             s[0].select.has_having = 1
         }
     }
+    # WINDOW name AS (window-spec) [, ...] — named window definitions scoped
+    # to this SELECT (sqlite: between GROUP BY/HAVING and ORDER BY)
+    if p_accept_kw(p, "WINDOW") == 1 {
+        if p_parse_window_clause(p, s) == 0 {
+            return 0
+        }
+    }
     if p_accept_kw(p, "ORDER") == 1 {
         if p_accept_kw(p, "BY") == 0 {
             p_set_err(p, "expected BY")
@@ -4257,6 +4537,11 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             return 0
         }
         ai = ai + 1
+    }
+    # resolve OVER <name> references against this select's WINDOW clause
+    # (must run after the full select — including ORDER BY — is parsed)
+    if p_resolve_named_windows(p, s) == 0 {
+        return 0
     }
     # the statement must end here (EOF, ;, or ) for a subquery/CTE body, or a
     # set operator when this is a compound arm) — sqlite3 rejects trailing

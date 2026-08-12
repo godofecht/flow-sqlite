@@ -109,6 +109,7 @@ export struct Program {
     aggarg: ptr<i32>,          # arena index of each aggregate's argument
     aggstar: ptr<i32>,         # 1 if the aggregate is COUNT(*)
     aggdist: ptr<i32>,         # 1 if the aggregate is COUNT(DISTINCT x) etc.
+    aggfilter: ptr<i32>,       # arena index of each aggregate's FILTER expr (-1 none)
     agg_cap: i32,
     is_grouped: i32,
     is_distinct: i32           # SELECT DISTINCT: dedup rows at the gather
@@ -177,6 +178,7 @@ export function program_free(prog: ptr<Program>) {
     mem_free(prog[0].aggarg as ptr<void>)
     mem_free(prog[0].aggstar as ptr<void>)
     mem_free(prog[0].aggdist as ptr<void>)
+    mem_free(prog[0].aggfilter as ptr<void>)
     prog[0].instrs = null
     prog[0].instr_cap = 0
     prog[0].lits = null
@@ -187,6 +189,7 @@ export function program_free(prog: ptr<Program>) {
     prog[0].aggarg = null
     prog[0].aggstar = null
     prog[0].aggdist = null
+    prog[0].aggfilter = null
     prog[0].agg_cap = 0
 }
 
@@ -317,12 +320,14 @@ function aggmeta_grow(prog: ptr<Program>, need: i32) {
     prog[0].aggarg = realloc(prog[0].aggarg as ptr<void>, (nc as i64) * 4) as ptr<i32>
     prog[0].aggstar = realloc(prog[0].aggstar as ptr<void>, (nc as i64) * 4) as ptr<i32>
     prog[0].aggdist = realloc(prog[0].aggdist as ptr<void>, (nc as i64) * 4) as ptr<i32>
+    prog[0].aggfilter = realloc(prog[0].aggfilter as ptr<void>, (nc as i64) * 4) as ptr<i32>
     let mut i: i32 = prog[0].agg_cap
     while i < nc {
         prog[0].aggfnc[i] = 0
         prog[0].aggarg[i] = 0
         prog[0].aggstar[i] = 0
         prog[0].aggdist[i] = 0
+        prog[0].aggfilter[i] = 0 - 1
         i = i + 1
     }
     prog[0].agg_cap = nc
@@ -344,6 +349,7 @@ function assign_agg(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: 
     # mode (no argument) or distinct mode (seen-list filtering)
     prog[0].aggstar[ns] = 0
     prog[0].aggdist[ns] = 0
+    prog[0].aggfilter[ns] = e.filter_expr
     if p[0].arena[e.right].kind == EX_STAR {
         prog[0].aggstar[ns] = 1
     }
@@ -783,6 +789,19 @@ function emit_projection(p: ptr<Parser>, db: ptr<Database>, prog: ptr<Program>, 
 function emit_agg_steps(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, ctx: i32) -> i32 {
     let mut s: i32 = 0
     while s < prog[0].nagg {
+        # FILTER (WHERE expr): evaluate the filter first; when it is not true
+        # the OP_IF_NOT jumps past this aggregate's step (the argument is
+        # never pushed, so the stack stays balanced)
+        let mut skip_pc: i32 = 0 - 1
+        if prog[0].aggfilter[s] >= 0 {
+            if emit_expr(p, prog, aggmap, prog[0].aggfilter[s], ctx) != 0 {
+                return 1
+            }
+            skip_pc = prog[0].n_instr
+            if emit(prog, OP_IF_NOT, 0, 0, 0) != 0 {
+                return 1
+            }
+        }
         if prog[0].aggstar[s] == 0 {
             let arg: i32 = prog[0].aggarg[s]
             if emit_expr(p, prog, aggmap, arg, ctx) != 0 {
@@ -795,6 +814,9 @@ function emit_agg_steps(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, ct
             if emit(prog, OP_AGG_STEP, prog[0].aggfnc[s], s, 1) != 0 {
                 return 1
             }
+        }
+        if skip_pc >= 0 {
+            prog[0].instrs[skip_pc].p1 = prog[0].n_instr
         }
         s = s + 1
     }
@@ -2082,7 +2104,8 @@ export function exec_select_vdbe_r(db: ptr<Database>, p: ptr<Parser>, sel: Selec
         instrs: null, instr_cap: 0, n_instr: 0, lits: null, lits_cap: 0, n_lits: 0,
         ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_cap: 0,
         has_limit: 0, limit: 0, nagg: 0, aggfnc: null, aggarg: null, aggstar: null,
-        aggdist: null, agg_cap: 0, is_grouped: 0, is_distinct: sel.is_distinct
+        aggdist: null, aggfilter: null, agg_cap: 0, is_grouped: 0,
+        is_distinct: sel.is_distinct
     }
     if compile_select(p, db, sel, ti, &prog) != 0 {
         program_free(&prog)

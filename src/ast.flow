@@ -203,9 +203,11 @@ export struct Expr {
     lit: Value,
     left: i32,
     right: i32,
-    ti: i32     # 0 = normal column (col = joined-cell index);
+    ti: i32,    # 0 = normal column (col = joined-cell index);
                 # < 0 = outer-scope reference: the column lives in the
                 # enclosing query's row at frame depth (-ti - 1), cell e.col
+    filter_expr: i32   # FILTER (WHERE expr) on an aggregate / window call
+                       # (-1 if none); read by EX_FUNC and EX_WIN nodes
 }
 
 # one enclosing SELECT's scope for correlated-subquery resolution: the FROM
@@ -238,7 +240,10 @@ export struct WinSpec {
     start_kind: i32,     # WF_* code of the frame start boundary
     start_expr: i32,     # arena index of the offset expr (-1 if none)
     end_kind: i32,       # WF_* code of the frame end boundary
-    end_expr: i32        # arena index of the offset expr (-1 if none)
+    end_expr: i32,       # arena index of the offset expr (-1 if none)
+    ref_name: NameBuf,   # OVER <name>: the referenced WINDOW-clause window
+                         # (empty = anonymous OVER; cleared by resolution)
+    is_named: i32        # 1 if this slot is a WINDOW-clause named definition
 }
 
 export struct CorrFrame {
@@ -381,7 +386,12 @@ export struct SelectStmt {
     set_ops: ptr<i32>,      # set operator joining arm i to arm i+1 (SET_*)
     set_ops_cap: i32,
     set_subs: ptr<i32>,     # Parser.subs indices of arms 1..set_count
-    set_subs_cap: i32
+    set_subs_cap: i32,
+    win_count: i32,         # WINDOW name AS (spec) definitions of this select
+    win_names: ptr<NameBuf>,
+    win_specs: ptr<WinSpec>,
+    win_cap: i32,
+    win_specs_cap: i32
 }
 
 export struct DropStmt {

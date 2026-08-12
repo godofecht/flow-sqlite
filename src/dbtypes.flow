@@ -799,6 +799,9 @@ export function expr_has_col(p: ptr<Parser>, eidx: i32) -> i32 {
         if e.left >= 0 and expr_has_col(p, e.left) == 1 {
             return 1
         }
+        if e.filter_expr >= 0 and expr_has_col(p, e.filter_expr) == 1 {
+            return 1
+        }
         return 0
     }
     if e.kind == EX_CASE {
@@ -971,6 +974,9 @@ export function expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
         if e.left >= 0 and expr_has_func(p, e.left) == 1 {
             return 1
         }
+        if e.filter_expr >= 0 and expr_has_func(p, e.filter_expr) == 1 {
+            return 1
+        }
         return 0
     }
     if e.kind == EX_BINARY {
@@ -1042,6 +1048,9 @@ export function expr_has_window(p: ptr<Parser>, eidx: i32) -> i32 {
         if e.col >= 0 and expr_has_window(p, e.col) == 1 {
             return 1
         }
+        if e.filter_expr >= 0 and expr_has_window(p, e.filter_expr) == 1 {
+            return 1
+        }
         return 0
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
@@ -1110,6 +1119,9 @@ function expr_first_window_node(p: ptr<Parser>, eidx: i32) -> i32 {
         if n < 0 and e.col >= 0 {
             n = expr_first_window_node(p, e.col)
         }
+        if n < 0 and e.filter_expr >= 0 {
+            n = expr_first_window_node(p, e.filter_expr)
+        }
         return n
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
@@ -1174,6 +1186,9 @@ function expr_collect_win_ops(p: ptr<Parser>, eidx: i32, seen: ptr<i32>, nseen: 
         if e.col >= 0 {
             expr_collect_win_ops(p, e.col, seen, nseen)
         }
+        if e.filter_expr >= 0 {
+            expr_collect_win_ops(p, e.filter_expr, seen, nseen)
+        }
         return
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
@@ -1221,6 +1236,9 @@ function expr_has_window_deep(p: ptr<Parser>, eidx: i32) -> i32 {
             return 1
         }
         if e.col >= 0 and expr_has_window_deep(p, e.col) == 1 {
+            return 1
+        }
+        if e.filter_expr >= 0 and expr_has_window_deep(p, e.filter_expr) == 1 {
             return 1
         }
         return 0
@@ -1611,6 +1629,9 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
         if e.left >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, e.left) != 0 {
             return 1
         }
+        if e.filter_expr >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, e.filter_expr) != 0 {
+            return 1
+        }
         return 0
     }
     if e.kind == EX_CASE {
@@ -1644,6 +1665,9 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
             return 1
         }
         if e.left >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, e.left) != 0 {
+            return 1
+        }
+        if e.filter_expr >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, e.filter_expr) != 0 {
             return 1
         }
         return 0
@@ -1814,6 +1838,9 @@ function expr_refs_unknown(p: ptr<Parser>, dbp: ptr<Database>, sub: SelectStmt, 
         if e.left >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.left) == 1 {
             return 1
         }
+        if e.filter_expr >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.filter_expr) == 1 {
+            return 1
+        }
         return 0
     }
     if e.kind == EX_SUBQ {
@@ -1880,6 +1907,9 @@ function expr_tree_has_join(p: ptr<Parser>, eidx: i32) -> i32 {
             return 1
         }
         if e.left >= 0 and expr_tree_has_join(p, e.left) == 1 {
+            return 1
+        }
+        if e.filter_expr >= 0 and expr_tree_has_join(p, e.filter_expr) == 1 {
             return 1
         }
         return 0

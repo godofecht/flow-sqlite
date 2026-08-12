@@ -1943,6 +1943,33 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "SELECT lag() OVER (ORDER BY v) FROM m18t", "window lag arity")
 
+    # ---- milestone 19: named windows (WINDOW clause) + FILTER ----
+    db_exec(dbp, "CREATE TABLE m19(a INTEGER, g TEXT, v REAL);")
+    db_exec(dbp, "INSERT INTO m19 VALUES (1,'x',10),(2,'x',20),(3,'x',30),(4,'y',40),(5,'y',50),(6,'y',60);")
+
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT sum(v) OVER w FROM m19 WINDOW w AS (ORDER BY a) LIMIT 1", 10, "named window running sum")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT row_number() OVER w FROM m19 WINDOW w AS (PARTITION BY g ORDER BY v) ORDER BY a DESC LIMIT 1", 3, "named window partition rank")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT sum(v) OVER (w ORDER BY a) FROM m19 WINDOW w AS (PARTITION BY g) ORDER BY a DESC LIMIT 1", 150, "named window order-by override")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT row_number() OVER (w ORDER BY a DESC) FROM m19 WINDOW w AS (PARTITION BY g) ORDER BY a DESC LIMIT 1", 1, "named window order override desc")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT sum(v) OVER (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM m19 WINDOW w AS (PARTITION BY g ORDER BY a) ORDER BY a DESC LIMIT 1", 110, "named window frame override")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT sum(v) FILTER (WHERE v >= 30) OVER w FROM m19 WINDOW w AS (ORDER BY a) ORDER BY a DESC LIMIT 1", 180, "window filter where")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT sum(v) FILTER (WHERE v >= 30) FROM m19 GROUP BY g ORDER BY g LIMIT 1", 30, "plain agg filter")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FILTER (WHERE a % 2 = 1) FROM m19 GROUP BY g ORDER BY g LIMIT 1", 2, "count filter odd")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT sum(v) OVER w FROM m19", "no such window")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT sum(v) OVER (w PARTITION BY g) FROM m19 WINDOW w AS (PARTITION BY x)", "cannot override partition")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT v FILTER (WHERE v > 1) FROM m19", "filter on non-agg rejected")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

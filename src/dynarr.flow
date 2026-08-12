@@ -16,7 +16,7 @@ extern {
 
 import sqlite.value { Value }
 import sqlite.tokenizer { Token }
-import sqlite.ast { Expr, ColDef, NameBuf, SelCol }
+import sqlite.ast { Expr, ColDef, NameBuf, SelCol, WinSpec }
 
 # ---- struct sizes (must match the generated C; verify on struct changes) ----
 export const SZ_VALUE: i64 = 544
@@ -31,11 +31,32 @@ export const SZ_INSTR: i64 = 16
 export const SZ_AGGACC: i64 = 576
 export const SZ_TABLE: i64 = 216
 export const SZ_INDEX: i64 = 296
-export const SZ_SELECT: i64 = 288
-export const SZ_WINSPEC: i64 = 80
+export const SZ_SELECT: i64 = 328
+export const SZ_WINSPEC: i64 = 216
 export const SZ_VIEW: i64 = 152
 export const SZ_TRIGGER: i64 = 288
 export const SZ_RBUF: i64 = 16
+
+export function winspecarr_grow(a: ptr<ptr<WinSpec> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 4 {
+        nc = 4
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_WINSPEC) as ptr<WinSpec>
+    # zero the fresh slots (null arrays) so sub_free can free them safely
+    let mut z: i32 = cap[0]
+    while z < nc {
+        a[0][z] = WinSpec { part_count: 0, part_exprs: null, part_cap: 0, order_count: 0, order_exprs: null, order_descs: null, order_nulls: null, order_nulls_cap: 0, order_cap: 0, frame_set: 0, frame_rows: 0, start_kind: 0, start_expr: 0 - 1, end_kind: 0, end_expr: 0 - 1, ref_name: NameBuf { b: [] }, is_named: 0 }
+        z = z + 1
+    }
+    cap[0] = nc
+}
 
 # free a heap block (null-safe)
 export function mem_free(p: ptr<void>) {
@@ -166,7 +187,7 @@ export function exparr_grow(a: ptr<ptr<Expr> >, cap: ptr<i32>, need: i32) {
             kind: 0, op: 0, fnc: 0, col: 0,
             colname: NameBuf { b: [] }, tabname: NameBuf { b: [] },
             lit: Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: [] },
-            left: 0, right: 0, ti: 0
+            left: 0, right: 0, ti: 0, filter_expr: 0 - 1
         }
         i = i + 1
     }
