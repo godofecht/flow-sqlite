@@ -8280,8 +8280,41 @@ function materialize_view(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>) -> i
     return 0
 }
 
-# materialize a CTE body / FROM subquery into a temp table named `name`
-function materialize_one(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: SelectStmt) -> i32 {
+# apply the explicit WITH c(a, b) column list to temp table t (created from
+# CTE index ctei's seed). The list length must exactly match the table's
+# width, like SQLite ("table c has 2 values for 1 columns"); a missing list
+# leaves the seed's projection names. ctei < 0 means no explicit list.
+function cte_apply_colnames(db: ptr<Database>, t: i32, sel: SelectStmt, ctei: i32) -> i32 {
+    if ctei < 0 {
+        return 0
+    }
+    let w: i32 = db[0].tables[t].col_count
+    let off: i32 = sel.cte_cols_offs[ctei]
+    let offn: i32 = sel.cte_cols_offs[ctei + 1] - off
+    if offn > 0 and offn != w {
+        let mut vb: array<u8, 96> = []
+        let mut cb: array<u8, 96> = []
+        fmt_i64(vb, 96, w as i64)
+        fmt_i64(cb, 96, offn as i64)
+        let vs: string = vb
+        let cs: string = cb
+        let tnm: string = db[0].tables[t].name.b
+        db_set_err(db, "table " + tnm + " has " + vs + " values for " + cs + " columns")
+        return 1
+    }
+    let mut ci: i32 = 0
+    while ci < offn {
+        buf_set_str(db[0].tables[t].cols[ci].name.b, 127, "")
+        buf_copy(db[0].tables[t].cols[ci].name.b, 127, sel.cte_cols[off + ci].b, 128)
+        ci = ci + 1
+    }
+    return 0
+}
+
+# materialize a CTE body / FROM subquery into a temp table named `name`.
+# ctei >= 0 means this is CTE index ctei of sel (whose explicit column list,
+# if any, renames the temp table's columns); ctei < 0 is a FROM subquery.
+function materialize_one(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: SelectStmt, sel: SelectStmt, ctei: i32) -> i32 {
     # already materialized this statement? (a same-named temp table means a
     # caller already created it; real tables are shadowed, not reused)
     let ex: i32 = find_table(db, name)
@@ -8294,23 +8327,252 @@ function materialize_one(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: 
         rbuf_free(&sb)
         return 1
     }
-    if db_temp_make(db, p, name, sub, &sb, nsb) < 0 {
-        rbuf_free(&sb)
+    let t: i32 = db_temp_make(db, p, name, sub, &sb, nsb)
+    rbuf_free(&sb)
+    if t < 0 {
         return 1
     }
-    rbuf_free(&sb)
+    return cte_apply_colnames(db, t, sel, ctei)
+}
+
+# replace a temp table's in-memory rows with a deep copy of src[0..n)
+function temp_set_rows(db: ptr<Database>, t: i32, src: ptr<Row>, n: i32, w: i32) {
+    let mut i: i32 = 0
+    while i < db[0].tables[t].row_count {
+        row_free(&db[0].tables[t].rows[i])
+        i = i + 1
+    }
+    db[0].tables[t].row_count = 0
+    let mut r: i32 = 0
+    while r < n {
+        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+        db[0].tables[t].rows[r] = row_clone(src[r], w)
+        db[0].tables[t].rows[r].rowid = (r + 1) as i64
+        r = r + 1
+    }
+    db[0].tables[t].row_count = n
+    db[0].tables[t].next_rowid = n as i64 + 1
+}
+
+# materialize a recursive CTE: the body is a compound whose LAST arm
+# references the CTE's own name. Arm 0 is the seed; the recursive term runs
+# against ONLY the rows the previous iteration produced (SQLite's delta
+# semantics), appending its output (deduplicated for UNION) until it yields
+# nothing. The explicit column list, when present, names the CTE columns;
+# otherwise the seed's projection aliases do.
+function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: SelectStmt, ctei: i32, sel: SelectStmt) -> i32 {
+    let armidx: i32 = sub.set_count - 1
+    let lastarm: SelectStmt = p[0].subs[sub.set_subs[armidx]]
+    # aggregates / windows in the recursive term are not supported (SQLite:
+    # "recursive aggregate queries not supported")
+    if lastarm.is_agg == 1 or lastarm.has_window == 1 {
+        db_set_err(db, "recursive aggregate queries not supported")
+        return 1
+    }
+    # the set operator joining the recursive term to its left arm
+    let mut opname: string = "UNION"
+    if sub.set_ops[armidx] == SET_UNION_ALL {
+        opname = "UNION ALL"
+    }
+    # 1. run the SEED: the compound of arms 0..set_count-2 (the recursive
+    # term is the LAST arm and must not run yet — it references the CTE name
+    # which has no table until we create it below)
+    let mut seedsel: SelectStmt = sub
+    seedsel.set_count = armidx
+    if armidx > 0 {
+        # prefix copy of the set ops / subs (the parser owns the originals;
+        # we free our copies after the seed run)
+        let newops: ptr<i32> = i32arr_alloc(armidx)
+        let newsubs: ptr<i32> = i32arr_alloc(armidx)
+        let mut q: i32 = 0
+        while q < armidx {
+            newops[q] = sub.set_ops[q]
+            newsubs[q] = sub.set_subs[q]
+            q = q + 1
+        }
+        seedsel.set_ops = newops
+        seedsel.set_subs = newsubs
+    } else {
+        seedsel.set_ops = null
+        seedsel.set_subs = null
+    }
+    let mut seedb: ResultBuf = rbuf_new()
+    let mut nseed: i32 = 0
+    if exec_select_stmt(db, p, seedsel, &seedb, &nseed) != 0 {
+        mem_free(seedsel.set_ops as ptr<void>)
+        mem_free(seedsel.set_subs as ptr<void>)
+        rbuf_free(&seedb)
+        return 1
+    }
+    mem_free(seedsel.set_ops as ptr<void>)
+    mem_free(seedsel.set_subs as ptr<void>)
+    # 2. the temp table holds the current delta while the recursive term
+    # runs. db_temp_make names its columns after the seed's projection
+    # (star-expanded, like sqlite); the explicit WITH c(a, b) list renames
+    # them and must match the seed's width exactly.
+    let t: i32 = db_temp_make(db, p, name, seedsel, &seedb, nseed)
+    rbuf_free(&seedb)
+    if t < 0 {
+        return 1
+    }
+    let w: i32 = db[0].tables[t].col_count
+    if w < 1 {
+        db_set_err(db, "recursive CTE has no columns")
+        return 1
+    }
+    if cte_apply_colnames(db, t, sel, ctei) != 0 {
+        return 1
+    }
+    # accumulated result + current delta both start as the seed's output
+    # (the temp table already holds those rows — db_temp_make cloned them)
+    let mut acc: ResultBuf = rbuf_new()
+    let mut nacc: i32 = 0
+    let mut ri: i32 = 0
+    while ri < nseed {
+        rbuf_put(&acc, nacc, db[0].tables[t].rows[ri], w)
+        nacc = nacc + 1
+        ri = ri + 1
+    }
+    let mut deltab: ResultBuf = rbuf_new()
+    let mut ndelta: i32 = 0
+    ri = 0
+    while ri < nseed {
+        rbuf_put(&deltab, ndelta, db[0].tables[t].rows[ri], w)
+        ndelta = ndelta + 1
+        ri = ri + 1
+    }
+    let is_union: i32 = sub.set_ops[armidx] == SET_UNION
+    let mut guard: i64 = 0
+    while true {
+        if ndelta == 0 {
+            break
+        }
+        guard = guard + 1
+        if guard > 10000000 {
+            # safety valve (SQLite has no practical limit; this only guards
+            # against a runaway bug)
+            break
+        }
+        # run the recursive term against the current delta
+        let mut newb: ResultBuf = rbuf_new()
+        let mut nnew: i32 = 0
+        if exec_select_stmt(db, p, lastarm, &newb, &nnew) != 0 {
+            rbuf_free(&newb)
+            rbuf_free(&acc)
+            rbuf_free(&deltab)
+            return 1
+        }
+        if nnew == 0 {
+            rbuf_free(&newb)
+            break
+        }
+        # width check: the recursive term must match the seed's width
+        let mut aw: i32 = select_out_width(db, lastarm)
+        if nnew > 0 and newb.rows[0].cap > 0 {
+            aw = newb.rows[0].cap
+        }
+        if aw != w {
+            db_set_err(db, "SELECTs to the left and right of " + opname + " do not have the same number of result columns")
+            rbuf_free(&newb)
+            rbuf_free(&acc)
+            rbuf_free(&deltab)
+            return 1
+        }
+        # next delta: this iteration's output, deduplicated against every
+        # accumulated row for UNION (new rows also append to the result)
+        let mut nextb: ResultBuf = rbuf_new()
+        let mut nnext: i32 = 0
+        let mut j: i32 = 0
+        while j < nnew {
+            let mut dup: i32 = 0
+            if is_union == 1 {
+                let mut a2: i32 = 0
+                while a2 < nacc {
+                    if row_eq(newb.rows[j], acc.rows[a2], w) == 1 {
+                        dup = 1
+                    }
+                    a2 = a2 + 1
+                }
+            }
+            if dup == 0 {
+                rbuf_put(&acc, nacc, newb.rows[j], w)
+                nacc = nacc + 1
+                rbuf_put(&nextb, nnext, newb.rows[j], w)
+                nnext = nnext + 1
+            }
+            j = j + 1
+        }
+        rbuf_free(&newb)
+        rbuf_free(&deltab)
+        deltab = nextb
+        ndelta = nnext
+        if ndelta > 0 {
+            temp_set_rows(db, t, deltab.rows, ndelta, w)
+        }
+    }
+    # the full accumulated result is what the outer SELECT reads
+    if nacc > 0 or ndelta > 0 {
+        temp_set_rows(db, t, acc.rows, nacc, w)
+    }
+    rbuf_free(&acc)
+    rbuf_free(&deltab)
     return 0
+}
+
+# which compound arm of a CTE body directly references the CTE's own name
+# in its FROM list? Returns the arm index (0 = the body itself, k > 0 = arm k
+# of the compound), or -1 for no self-reference. SQLite rules: a reference in
+# the seed arm or any arm but the last is "circular reference"; a reference
+# in the LAST arm makes the CTE recursive. (References inside subqueries are
+# not detected here — they surface as "no such table" during execution.)
+function cte_self_ref_arm(p: ptr<Parser>, sub: SelectStmt, name: ptr<u8>) -> i32 {
+    let mut f: i32 = 0
+    while f < sub.from_count {
+        if buf_eq_ci(sub.from_tables[f].b, name) == 1 {
+            return 0
+        }
+        f = f + 1
+    }
+    let mut a: i32 = 0
+    while a < sub.set_count {
+        let arm: SelectStmt = p[0].subs[sub.set_subs[a]]
+        let mut g: i32 = 0
+        while g < arm.from_count {
+            if buf_eq_ci(arm.from_tables[g].b, name) == 1 {
+                return a + 1
+            }
+            g = g + 1
+        }
+        a = a + 1
+    }
+    return -1
 }
 
 # materialize every CTE (in order — later bodies may reference earlier ones)
 # and FROM subquery of one select into temp tables, so column resolution and
 # the FROM lookup can find them. Recurses through the select's own nested
-# subqueries when they run.
+# subqueries when they run. A CTE whose last compound arm references its own
+# name is recursive (WITH RECURSIVE or not — SQLite recurses either way) and
+# routes to materialize_recursive.
 function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> i32 {
     let mut i: i32 = 0
     while i < sel.cte_count {
-        if materialize_one(db, p, sel.cte_names[i].b, p[0].subs[sel.cte_subs[i]]) != 0 {
+        let ctenm: string = sel.cte_names[i].b
+        let refarm: i32 = cte_self_ref_arm(p, p[0].subs[sel.cte_subs[i]], sel.cte_names[i].b)
+        if refarm == 0 or (refarm > 0 and refarm != p[0].subs[sel.cte_subs[i]].set_count) {
+            # self-reference in the seed arm or in any non-last arm: SQLite
+            # rejects it at prepare with "circular reference"
+            db_set_err(db, "circular reference: " + ctenm)
             return 1
+        }
+        if refarm > 0 {
+            if materialize_recursive(db, p, sel.cte_names[i].b, p[0].subs[sel.cte_subs[i]], i, sel) != 0 {
+                return 1
+            }
+        } else {
+            if materialize_one(db, p, sel.cte_names[i].b, p[0].subs[sel.cte_subs[i]], sel, i) != 0 {
+                return 1
+            }
         }
         i = i + 1
     }
@@ -8319,7 +8581,7 @@ function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> 
     let mut f: i32 = 0
     while f < sel.from_count {
         if sel.from_subq[f] >= 0 {
-            if materialize_one(db, p, sel.from_tables[f].b, p[0].subs[sel.from_subq[f]]) != 0 {
+            if materialize_one(db, p, sel.from_tables[f].b, p[0].subs[sel.from_subq[f]], sel, 0 - 1) != 0 {
                 return 1
             }
         } elif find_view(db, sel.from_tables[f].b) >= 0 {
@@ -8623,6 +8885,12 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].select.cte_subs as ptr<void>)
     s[0].select.cte_subs = null
     s[0].select.cte_cap = 0
+    mem_free(s[0].select.cte_cols as ptr<void>)
+    s[0].select.cte_cols = null
+    s[0].select.cte_cols_cap = 0
+    mem_free(s[0].select.cte_cols_offs as ptr<void>)
+    s[0].select.cte_cols_offs = null
+    s[0].select.cte_cols_offs_cap = 0
     mem_free(s[0].update.colnames as ptr<void>)
     s[0].update.colnames = null
     mem_free(s[0].update.exprs as ptr<void>)

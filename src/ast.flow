@@ -384,6 +384,11 @@ export struct SelectStmt {
     cte_subs: ptr<i32>,     # Parser.subs indices of the CTE bodies
     cte_cap: i32,
     cte_subs_cap: i32,
+    cte_cols: ptr<NameBuf>, # per-CTE explicit column list name(col, ...) — the
+    cte_cols_n: i32,        #   i-th CTE's list starts at cols[cte_cols_offs[i]]
+    cte_cols_offs: ptr<i32>,
+    cte_cols_offs_cap: i32,
+    cte_cols_cap: i32,
     set_count: i32,         # compound arms beyond arm 0 (0 = plain select)
     set_ops: ptr<i32>,      # set operator joining arm i to arm i+1 (SET_*)
     set_ops_cap: i32,

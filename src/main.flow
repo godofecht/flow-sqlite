@@ -2035,6 +2035,48 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "INSERT INTO m20u(a) SELECT 1, 2", "wrong number of values")
 
+    # ---- milestone 21: recursive CTEs ----
+    db_exec(dbp, "CREATE TABLE m21e(src INTEGER, dst INTEGER);")
+    db_exec(dbp, "INSERT INTO m21e VALUES (1,2),(2,3),(2,5),(5,6);")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5) SELECT count(*) FROM c", 5, "recursive count")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<5) SELECT sum(x) FROM c", 15, "recursive sum")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION SELECT x+1 FROM c WHERE x<4) SELECT count(*) FROM c", 4, "recursive union dedup count")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE fib(a,b) AS (SELECT 0,1 UNION ALL SELECT b, a+b FROM fib WHERE b<50) SELECT count(*) FROM fib", 10, "fib count")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE fib(a,b) AS (SELECT 0,1 UNION ALL SELECT b, a+b FROM fib WHERE b<50) SELECT max(b) FROM fib", 55, "fib max")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE reach(x) AS (SELECT 1 UNION SELECT dst FROM m21e JOIN reach ON m21e.src = reach.x) SELECT count(*) FROM reach", 5, "transitive closure")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 'a' UNION ALL SELECT x || 'b' FROM c WHERE length(x) < 4) SELECT count(*) FROM c", 4, "text recursion")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH c(x) AS (SELECT 1), d(y) AS (SELECT x+10 FROM c) SELECT y FROM d", 11, "cte chain")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH c(a,b) AS (SELECT 1,2) SELECT a+b FROM c", 3, "cte explicit cols")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<3) SELECT * FROM c))", 3, "recursive in subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<6) SELECT sum(x) FROM c", 21, "recursive sum 6")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION SELECT 2 UNION ALL SELECT x+1 FROM c WHERE x<6) SELECT sum(x) FROM c", 41, "3-arm seed sum")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(a) AS (SELECT 1 UNION ALL SELECT a+1 FROM c WHERE a<4) SELECT sum(a) FROM c", 10, "explicit col recursion")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH c AS (SELECT 1, 2) SELECT count(*) FROM c", 1, "cte unnamed cols")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "WITH RECURSIVE c(x) AS (SELECT x FROM c) SELECT * FROM c", "circular reference")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT sum(x) FROM c) SELECT * FROM c", "recursive aggregate")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x, x+1 FROM c WHERE x<3) SELECT * FROM c", "same number of result columns")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "WITH c(a) AS (SELECT 1, 2) SELECT * FROM c", "values for")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT * FROM m21e, m21e", "ambiguous column")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

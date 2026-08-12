@@ -1442,6 +1442,33 @@ export function star_range(db: ptr<Database>, sel: SelectStmt, c: i32, tis: ptr<
     if sel.cols[c].star_tab.b[0] == 0 {
         t0[0] = 0
         t1[0] = ntis
+        # SQLite rejects a bare * when a FROM name (alias, else table name)
+        # repeats — the tables' columns then cannot be told apart ("ambiguous
+        # column name: main.t.x"). Distinct tables sharing column names are
+        # fine; only duplicated NAMES are ambiguous. The engine has no schema
+        # prefix, so the message drops it (difftest canonicalizes).
+        let mut ti: i32 = 0
+        while ti < ntis {
+            let mut nm: ptr<u8> = db[0].tables[tis[ti]].name.b
+            if sel.from_alias != null and sel.from_alias[ti].b[0] != 0 {
+                nm = sel.from_alias[ti].b
+            }
+            let mut ti2: i32 = ti + 1
+            while ti2 < ntis {
+                let mut nm2: ptr<u8> = db[0].tables[tis[ti2]].name.b
+                if sel.from_alias != null and sel.from_alias[ti2].b[0] != 0 {
+                    nm2 = sel.from_alias[ti2].b
+                }
+                if buf_eq_ci(nm, nm2) == 1 and db[0].tables[tis[ti]].col_count > 0 {
+                    let tnm: string = db[0].tables[tis[ti]].name.b
+                    let cnm: string = db[0].tables[tis[ti]].cols[0].name.b
+                    db_set_err(db, "ambiguous column name: " + tnm + "." + cnm)
+                    return 1
+                }
+                ti2 = ti2 + 1
+            }
+            ti = ti + 1
+        }
         return 0
     }
     let mut t: i32 = 0
@@ -1497,6 +1524,10 @@ function corr_scope_lookup(p: ptr<Parser>, db: ptr<Database>, tabname: ptr<u8>, 
                 return 1
             }
         } else {
+            # qualified: the name must match exactly one FROM entry of the
+            # frame (a duplicate table/alias name is ambiguous)
+            let mut nmatch: i32 = 0
+            let mut mti: i32 = 0 - 1
             let mut ti: i32 = 0
             while ti < fr.ntis {
                 let mut tnm: ptr<u8> = db[0].tables[fr.tis[ti]].name.b
@@ -1504,20 +1535,28 @@ function corr_scope_lookup(p: ptr<Parser>, db: ptr<Database>, tabname: ptr<u8>, 
                     tnm = fr.aliases[ti].b
                 }
                 if buf_eq_ci(tabname, tnm) == 1 {
-                    let mut k: i32 = 0
-                    while k < db[0].tables[fr.tis[ti]].col_count {
-                        if buf_eq_ci(colname, db[0].tables[fr.tis[ti]].cols[k].name.b) == 1 {
-                            out_depth[0] = d
-                            out_t[0] = ti
-                            out_col[0] = k
-                            return 1
-                        }
-                        k = k + 1
-                    }
-                    db_set_err(db, "no such column")
-                    return 0 - 1
+                    nmatch = nmatch + 1
+                    mti = ti
                 }
                 ti = ti + 1
+            }
+            if nmatch > 1 {
+                db_set_err(db, "ambiguous column name")
+                return 0 - 1
+            }
+            if nmatch == 1 {
+                let mut k: i32 = 0
+                while k < db[0].tables[fr.tis[mti]].col_count {
+                    if buf_eq_ci(colname, db[0].tables[fr.tis[mti]].cols[k].name.b) == 1 {
+                        out_depth[0] = d
+                        out_t[0] = mti
+                        out_col[0] = k
+                        return 1
+                    }
+                    k = k + 1
+                }
+                db_set_err(db, "no such column")
+                return 0 - 1
             }
         }
         d = d - 1
@@ -1569,7 +1608,10 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
         let mut col: i32 = 0 - 1
         if e.tabname.b[0] != 0 {
             # qualified t.col: the table must be in the FROM list (its alias
-            # when aliased — SQLite hides the real name behind an alias)
+            # when aliased — SQLite hides the real name behind an alias). A
+            # name matching more than one FROM entry is ambiguous.
+            let mut nmatch: i32 = 0
+            let mut mt2: i32 = 0 - 1
             let mut ti: i32 = 0
             while ti < ntis {
                 let mut tnm: ptr<u8> = db[0].tables[tis[ti]].name.b
@@ -1577,11 +1619,18 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
                     tnm = aliases[ti].b
                 }
                 if buf_eq_ci(e.tabname.b, tnm) == 1 {
-                    t = ti
-                    break
+                    nmatch = nmatch + 1
+                    mt2 = ti
                 }
                 ti = ti + 1
             }
+            if nmatch > 1 {
+                let qnm: string = e.tabname.b
+                let qcn: string = e.colname.b
+                db_set_err(db, "ambiguous column name: " + qnm + "." + qcn)
+                return 1
+            }
+            t = mt2
             if t >= 0 {
                 let mut k: i32 = 0
                 while k < db[0].tables[tis[t]].col_count {
@@ -2109,9 +2158,10 @@ export function resolve_select_full(db: ptr<Database>, p: ptr<Parser>, sel: Sele
                     return 1
                 }
             }
-        } elif sel.cols[cc].star_tab.b[0] != 0 {
+        } elif sel.cols[cc].is_star == 1 {
             # a qualified t.* star must name a FROM table (its alias when
-            # aliased); unqualified stars need no validation
+            # aliased); a bare * must not be ambiguous (a FROM name
+            # repeating, like SQLite)
             let mut s0: i32 = 0
             let mut s1: i32 = 0
             if star_range(db, sel, cc, tis, ntis[0], &s0, &s1) != 0 {

@@ -180,7 +180,9 @@ function zero_sub() -> SelectStmt {
         order_exprs: null, order_descs: null, order_cap: 0, has_window: 0,
         has_limit: 0, limit: 0, has_offset: 0, offset: 0, is_agg: 0,
         is_distinct: 0, cte_count: 0, cte_names: null, cte_subs: null,
-        cte_cap: 0, cte_subs_cap: 0, set_count: 0, set_ops: null,
+        cte_cap: 0, cte_subs_cap: 0, cte_cols: null, cte_cols_n: 0,
+        cte_cols_offs: null, cte_cols_offs_cap: 0, cte_cols_cap: 0,
+        set_count: 0, set_ops: null,
         set_ops_cap: 0, set_subs: null, set_subs_cap: 0, from_bare: 0,
         win_count: 0, win_names: null, win_specs: null, win_cap: 0,
         win_specs_cap: 0
@@ -201,6 +203,8 @@ function sub_free(s: SelectStmt) {
     mem_free(s.order_descs as ptr<void>)
     mem_free(s.cte_names as ptr<void>)
     mem_free(s.cte_subs as ptr<void>)
+    mem_free(s.cte_cols as ptr<void>)
+    mem_free(s.cte_cols_offs as ptr<void>)
     mem_free(s.set_ops as ptr<void>)
     mem_free(s.set_subs as ptr<void>)
     mem_free(s.win_names as ptr<void>)
@@ -4175,18 +4179,40 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
 
 function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     s[0].kind = ST_SELECT
-    # WITH [RECURSIVE] name AS (subquery) [, ...]  — CTEs materialize into
-    # temp tables before the main SELECT runs (recursive bodies are not
-    # supported yet: they reference the CTE name, which has no table yet)
+    # WITH [RECURSIVE] name [(col, ...)] AS (subquery) [, ...] — CTEs
+    # materialize into temp tables before the main SELECT runs. A CTE whose
+    # body references its own name (in the last compound arm) is recursive
+    # and materialized by materialize_recursive.
     if p_accept_kw(p, "WITH") == 1 {
         p_accept_kw(p, "RECURSIVE")
         let mut ncte: i32 = 0
         while true {
             namearr_grow(&s[0].select.cte_names, &s[0].select.cte_cap, ncte + 1)
             i32arr_grow(&s[0].select.cte_subs, &s[0].select.cte_subs_cap, ncte + 1)
+            i32arr_grow(&s[0].select.cte_cols_offs, &s[0].select.cte_cols_offs_cap, ncte + 2)
             if p_read_name(p, s[0].select.cte_names[ncte].b, 127) == 0 {
                 return 0
             }
+            # optional explicit column list: WITH c(a, b) AS (...)
+            s[0].select.cte_cols_offs[ncte] = s[0].select.cte_cols_n
+            if p_accept_op(p, "(") == 1 {
+                while true {
+                    namearr_grow(&s[0].select.cte_cols, &s[0].select.cte_cols_cap, s[0].select.cte_cols_n + 1)
+                    if p_read_name(p, s[0].select.cte_cols[s[0].select.cte_cols_n].b, 127) == 0 {
+                        return 0
+                    }
+                    s[0].select.cte_cols_n = s[0].select.cte_cols_n + 1
+                    if p_accept_op(p, ",") == 1 {
+                        continue
+                    }
+                    break
+                }
+                if p_accept_op(p, ")") == 0 {
+                    p_set_err(p, "expected )")
+                    return 0
+                }
+            }
+            s[0].select.cte_cols_offs[ncte + 1] = s[0].select.cte_cols_n
             if p_accept_kw(p, "AS") == 0 {
                 p_set_err(p, "expected AS")
                 return 0
