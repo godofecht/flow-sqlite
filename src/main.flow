@@ -2077,6 +2077,68 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "SELECT * FROM m21e, m21e", "ambiguous column")
 
+    # ---- milestone 22: TEMP tables & schema-qualified names ----
+    db_exec(dbp, "CREATE TEMP TABLE m22t(a INTEGER);")
+    db_exec(dbp, "INSERT INTO m22t VALUES (1), (2);")
+    db_exec(dbp, "CREATE TABLE m22t(b TEXT);")
+    db_exec(dbp, "INSERT INTO m22t VALUES ('main');")   # unqualified -> temp
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22t", 3, "temp shadows main")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM temp.m22t", 3, "temp. pin")
+    # the unqualified 'main' insert went to the shadowing TEMP table, so the
+    # main one is still empty (sqlite-matching)
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM main.m22t", 0, "main. pin")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM sqlite_temp_master WHERE name='m22t'", 1, "temp master")
+    # an explicit main. insert lands in main (the earlier unqualified one
+    # went to temp); dropping the temp table then unmasks main
+    db_exec(dbp, "INSERT INTO main.m22t VALUES ('explicit-main');")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM main.m22t", 1, "main pin insert")
+    db_exec(dbp, "DROP TABLE temp.m22t;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22t", 1, "after drop temp")
+    db_exec(dbp, "CREATE TEMP TABLE m22x(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "CREATE UNIQUE INDEX m22xi ON m22x(b);")
+    db_exec(dbp, "INSERT INTO m22x VALUES (1, 'one');")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m22x VALUES (2, 'one')", "UNIQUE constraint failed")
+    db_exec(dbp, "DROP INDEX temp.m22xi;")
+    db_exec(dbp, "INSERT INTO m22x VALUES (2, 'one');")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22x", 2, "temp index dropped")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM sqlite_temp_master WHERE name='m22xi'", 0, "temp master no index")
+    db_exec(dbp, "CREATE TEMP VIEW m22v AS SELECT a FROM m22x WHERE a >= 2;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM temp.m22v", 1, "temp view via temp.")
+    db_exec(dbp, "CREATE TEMP TABLE m22log(x INTEGER);")
+    db_exec(dbp, "CREATE TEMP TRIGGER m22tr AFTER INSERT ON m22x BEGIN INSERT INTO m22log VALUES (NEW.a); END;")
+    db_exec(dbp, "INSERT INTO m22x VALUES (3, 'three');")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22log", 1, "temp trigger fires")
+    db_exec(dbp, "DELETE FROM m22log;")
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO m22x VALUES (4, 'four');")
+    db_exec(dbp, "ROLLBACK;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22x", 3, "temp rollback")
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO m22x VALUES (5, 'five');")
+    db_exec(dbp, "COMMIT;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22x", 4, "temp commit")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT * FROM temp.nope", "no such table")
+    # IF NOT EXISTS / DROP IF EXISTS are silent no-ops
+    db_exec(dbp, "CREATE TEMP TABLE IF NOT EXISTS m22x(b TEXT);")
+    db_exec(dbp, "DROP TABLE IF EXISTS nope;")
+    db_exec(dbp, "DROP VIEW IF EXISTS nope;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM sqlite_temp_master WHERE name='m22x'", 1, "if-not-exists no-op")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

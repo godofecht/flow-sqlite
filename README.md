@@ -165,6 +165,22 @@ to 652. Along the way this milestone also fixed a real ambiguity gap: a
 bare `*` (or any reference) over duplicated FROM names is now rejected with
 `ambiguous column name` like SQLite (`SELECT * FROM t, t`), while distinct
 tables sharing column names remain fine (`SELECT * FROM a, b`).
+Milestone 22a (incremental commit, pre-milestone-22): **TEMP tables and
+schema-qualified names** — `CREATE [TEMP|TEMPORARY] TABLE [IF NOT EXISTS]
+[main.|temp.]name`, `DROP TABLE/INDEX/VIEW/TRIGGER [IF EXISTS]
+[main.|temp.]name`, `CREATE [TEMP] INDEX/VIEW/TRIGGER`, and `main.x` /
+`temp.x` qualifiers on every FROM / DML / DDL name. Unqualified references
+resolve temp-first (statement temps → connection TEMP → main), main and
+temp may hold same-named tables, and `temp.` pins the temp schema. Temp
+tables/indexes/views/triggers are in-memory only (no b-tree pages, no
+page-1 catalog rows), vanish at connection close, and are fully
+transactional — BEGIN/statement savepoints snapshot them so ROLLBACK and
+failed statements restore temp-schema state exactly like SQLite
+(`sqlite_temp_master` lists them; `sqlite_master` lists main only). Temp
+indexes enforce uniqueness via row scans. Also fixes two latent parser
+bugs: `DROP ... IF EXISTS` (the old code wanted `IF NOT EXISTS`), and
+stored `CREATE TEMP TRIGGER` text now captures its leading CREATE. The
+corpus gained `52_temp.sql`; self-checks grew to 666.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with

@@ -25,6 +25,14 @@ export const ST_ALTER: i32 = 14
 export const ST_CREATE_TRIGGER: i32 = 15
 export const ST_DROP_TRIGGER: i32 = 16
 
+# ---- Schema codes (milestone 22): how a name's schema was qualified ----
+# Unqualified references search temp first, then main (SQLite's rule).
+# Explicit main./temp. prefixes pin the schema; DDL without a prefix creates
+# in main unless the TEMP/TEMPORARY keyword was used.
+export const SCHEMA_ANY: i32 = 0
+export const SCHEMA_MAIN: i32 = 1
+export const SCHEMA_TEMP: i32 = 2
+
 # ---- ALTER TABLE operations ----
 export const ALTER_RENAME_TABLE: i32 = 1
 export const ALTER_ADD_COLUMN: i32 = 2
@@ -279,6 +287,9 @@ export struct SelCol {
 
 export struct CreateStmt {
     table: NameBuf,
+    schema: i32,        # SCHEMA_MAIN / SCHEMA_TEMP (0 = unqualified -> main
+                        # at exec; TEMP keyword or temp. prefix -> SCHEMA_TEMP)
+    if_not_exists: i32, # 1 for CREATE [TEMP] TABLE IF NOT EXISTS
     col_count: i32,
     cols: ptr<ColDef>,
     col_cap: i32,
@@ -303,6 +314,7 @@ export struct CreateStmt {
 
 export struct InsertStmt {
     table: NameBuf,
+    schema: i32,        # SCHEMA_ANY (unqualified) / SCHEMA_MAIN / SCHEMA_TEMP
     col_count: i32,
     colnames: ptr<NameBuf>,
     col_cap: i32,
@@ -341,6 +353,9 @@ export struct SelectStmt {
     from_count: i32,
     from_tables: ptr<NameBuf>,
     from_cap: i32,
+    from_schema: ptr<i32>,  # parallel to from_tables: SCHEMA_ANY (unqualified)
+                            # / SCHEMA_MAIN (main.) / SCHEMA_TEMP (temp.)
+    from_schema_cap: i32,
     from_jtype: ptr<i32>,   # parallel to from_tables: join type of entry t
                             # (JT_INNER = comma/INNER/CROSS; JT_LEFT = LEFT
                             # [OUTER] JOIN). Entry 0 is always JT_INNER.
@@ -408,11 +423,16 @@ export struct SelectStmt {
 
 export struct DropStmt {
     table: NameBuf,
+    schema: i32,        # SCHEMA_ANY / SCHEMA_MAIN / SCHEMA_TEMP
     if_not_exists: i32
 }
 
 export struct CreateIndexStmt {
     name: NameBuf,
+    schema: i32,        # index's schema: SCHEMA_MAIN / SCHEMA_TEMP (TEMP keyword
+                        # or temp. name prefix). The ON table stays unqualified
+                        # (SQLite rejects qualified names there).
+    if_not_exists: i32,
     table: NameBuf,
     col_count: i32,
     cols: ptr<NameBuf>,   # indexed column names
@@ -421,11 +441,15 @@ export struct CreateIndexStmt {
 }
 
 export struct DropIndexStmt {
-    name: NameBuf
+    name: NameBuf,
+    schema: i32,
+    if_not_exists: i32
 }
 
 export struct CreateViewStmt {
     name: NameBuf,
+    schema: i32,        # SCHEMA_MAIN / SCHEMA_TEMP
+    if_not_exists: i32,
     sql_len: i32,
     sql: ptr<u8>   # heap-copied CREATE VIEW body text (NUL-terminated)
 }
@@ -454,6 +478,7 @@ export struct RetClause {
 
 export struct UpdateStmt {
     table: NameBuf,
+    schema: i32,        # SCHEMA_ANY / SCHEMA_MAIN / SCHEMA_TEMP
     col_count: i32,
     colnames: ptr<NameBuf>,
     exprs: ptr<i32>,      # SET expression arena indices
@@ -471,6 +496,7 @@ export struct UpdateStmt {
 
 export struct DeleteStmt {
     table: NameBuf,
+    schema: i32,        # SCHEMA_ANY / SCHEMA_MAIN / SCHEMA_TEMP
     has_where: i32,
     where_expr: i32,
     ret: RetClause
@@ -494,6 +520,7 @@ export struct Stmt {
 
 export struct TriggerStmt {
     name: NameBuf,
+    schema: i32,          # SCHEMA_MAIN / SCHEMA_TEMP (TEMP keyword or temp. prefix)
     table: NameBuf,
     timing: i32,          # TRG_BEFORE / TRG_AFTER / TRG_INSTEAD
     event: i32,           # TRG_EV_INSERT / UPDATE / DELETE
@@ -512,6 +539,7 @@ export struct TriggerStmt {
 # ALTER TABLE ... — RENAME TO / ADD COLUMN / RENAME COLUMN / DROP COLUMN
 export struct AlterStmt {
     table: NameBuf,
+    schema: i32,        # SCHEMA_ANY / SCHEMA_MAIN / SCHEMA_TEMP
     op: i32,
     new_name: NameBuf,   # RENAME TO target, or the new name for RENAME COLUMN
     old_col: NameBuf,    # RENAME COLUMN / DROP COLUMN source column

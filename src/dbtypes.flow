@@ -14,6 +14,7 @@ import sqlite.value {
 import sqlite.pager { DbFile, pager_init }
 import sqlite.ast {
     NameBuf, ColDef, Expr, CorrFrame, SelectStmt, WinSpec,
+    SCHEMA_ANY, SCHEMA_MAIN, SCHEMA_TEMP,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR, EX_CASE,
     EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN, SUBQ_IN,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
@@ -23,7 +24,8 @@ import sqlite.ast {
 import sqlite.parser { Parser }
 import sqlite.dynarr {
     SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, SZ_VIEW, SZ_TRIGGER, SZ_CORRFRAME,
-    i32arr_alloc, mem_free
+    SZ_COLDEF, i32arr_alloc, i32arr_grow, coldefarr_grow, namearr_grow,
+    mem_free
 }
 
 extern {
@@ -44,6 +46,8 @@ export struct Row {
 
 export struct Table {
     name: NameBuf,
+    temp: i32,          # 1 = connection-persistent TEMP table (in-memory rows
+                        # only, no b-tree / catalog rows; dropped at close)
     col_count: i32,
     cols: ptr<ColDef>,
     col_cap: i32,
@@ -51,8 +55,8 @@ export struct Table {
     rows: ptr<Row>,
     row_cap: i32,
     next_rowid: i64,
-    rootpage: i32,      # root page of this table's b-tree
-    schema_rowid: i64,  # rowid of this table's row in the page-1 catalog
+    rootpage: i32,      # root page of this table's b-tree (0 for temp)
+    schema_rowid: i64,  # rowid of this table's row in the page-1 catalog (0 for temp)
     check_count: i32,   # table-level CHECK constraints (raw SQL text)
     checks: ptr<NameBuf>,
     checks_cap: i32
@@ -63,12 +67,14 @@ export struct Table {
 export struct Index {
     name: NameBuf,
     table: NameBuf,         # the table this index is on
+    temp: i32,              # 1 = temp index (TEMP keyword, temp. name, or on a
+                            # temp table): no b-tree, enforced by row scans
     col_count: i32,
     cols: ptr<i32>,         # column indices into the table
     col_cap: i32,
     unique: i32,
-    rootpage: i32,          # root page of the index b-tree
-    schema_rowid: i64       # rowid of this index's row in the page-1 catalog
+    rootpage: i32,          # root page of the index b-tree (0 for temp)
+    schema_rowid: i64       # rowid of this index's row in the page-1 catalog (0 for temp)
 }
 
 # A view: a named, stored SELECT whose body SQL is kept as text (like
@@ -76,9 +82,10 @@ export struct Index {
 # have no storage of their own — a reference expands to a temp table.
 export struct View {
     name: NameBuf,
+    temp: i32,         # 1 = TEMP view (no catalog row)
     sql_len: i32,
     sql: ptr<u8>,      # heap-copied body text (NUL-terminated)
-    schema_rowid: i64  # rowid of this view's row in the page-1 catalog
+    schema_rowid: i64  # rowid of this view's row in the page-1 catalog (0 for temp)
 }
 
 # A trigger: a named, stored program that fires on INSERT/UPDATE/DELETE of a
@@ -90,10 +97,27 @@ export struct View {
 export struct Trigger {
     name: NameBuf,
     tbl_name: NameBuf,
+    temp: i32,           # 1 = TEMP trigger (no catalog row)
     sql: ptr<u8>,        # heap-copied full CREATE TRIGGER text
     sql_len: i32,
-    schema_rowid: i64,   # rowid of this trigger's row in the page-1 catalog
+    schema_rowid: i64,   # rowid of this trigger's row in the page-1 catalog (0 for temp)
     running: i32         # 1 while this trigger's body is executing
+}
+
+# A deep snapshot of every connection-persistent TEMP object (tables,
+# indexes, views, triggers) taken at BEGIN and at each statement savepoint.
+# Temp objects live only in memory, so the pager journal cannot restore
+# them — rollback restores from these snapshots instead (SQLite makes temp
+# tables fully transactional).
+export struct TempSnap {
+    nt: i32,            # number of temp tables
+    tabs: ptr<Table>,   # deep-copied Table structs (rows/cols/checks deep)
+    ni: i32,            # number of temp indexes
+    idxs: ptr<Index>,
+    nv: i32,            # number of temp views
+    vws: ptr<View>,
+    ng: i32,            # number of temp triggers
+    trgs: ptr<Trigger>
 }
 
 export struct Database {
@@ -117,6 +141,8 @@ export struct Database {
     views: ptr<View>,
     view_cap: i32,
     view_depth: i32,    # active view-expansion depth (guards circular refs)
+    tx_snap: TempSnap,  # TEMP objects as of BEGIN (for ROLLBACK)
+    stmt_snap: TempSnap,# TEMP objects as of the current statement (savepoint)
     err: array<u8, 128>
 }
 
@@ -138,6 +164,8 @@ export struct Database {
     views: ptr<View>,
     view_cap: i32,
     view_depth: i32,    # active view-expansion depth (guards circular refs)
+    tx_snap: TempSnap,  # TEMP objects as of BEGIN (for ROLLBACK)
+    stmt_snap: TempSnap,# TEMP objects as of the current statement (savepoint)
     err: array<u8, 128>
 }
 
@@ -162,10 +190,85 @@ export function db_set_err(db: ptr<Database>, msg: string) {
     buf_set_str(db[0].err, 127, msg)
 }
 
-export function find_view(db: ptr<Database>, name: ptr<u8>) -> i32 {
+# schema-aware table lookup (SCHEMA_ANY / SCHEMA_MAIN / SCHEMA_TEMP). For
+# SCHEMA_ANY the order matches SQLite: statement temp tables (CTEs, FROM
+# subquery materializations) first, then connection temp tables, then main.
+# An explicit main./temp. prefix pins the schema (statement temps are not
+# schema objects and are invisible to both).
+export function find_table_sc(db: ptr<Database>, name: ptr<u8>, schema: i32) -> i32 {
+    if schema == SCHEMA_ANY {
+        # statement temp tables (CTE / FROM-subquery materializations)
+        let mut i: i32 = db[0].temp_start
+        while i < db[0].table_count {
+            if buf_eq_ci(name, db[0].tables[i].name.b) == 1 {
+                return i
+            }
+            i = i + 1
+        }
+        # connection temp tables shadow main tables
+        i = 0
+        while i < db[0].temp_start {
+            if buf_eq_ci(name, db[0].tables[i].name.b) == 1 and db[0].tables[i].temp == 1 {
+                return i
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < db[0].temp_start {
+            if buf_eq_ci(name, db[0].tables[i].name.b) == 1 and db[0].tables[i].temp == 0 {
+                return i
+            }
+            i = i + 1
+        }
+    } elif schema == SCHEMA_TEMP {
+        let mut i2: i32 = 0
+        while i2 < db[0].temp_start {
+            if buf_eq_ci(name, db[0].tables[i2].name.b) == 1 and db[0].tables[i2].temp == 1 {
+                return i2
+            }
+            i2 = i2 + 1
+        }
+    } else {
+        # SCHEMA_MAIN: only persisted (non-temp) tables
+        let mut i3: i32 = 0
+        while i3 < db[0].temp_start {
+            if buf_eq_ci(name, db[0].tables[i3].name.b) == 1 and db[0].tables[i3].temp == 0 {
+                return i3
+            }
+            i3 = i3 + 1
+        }
+    }
+    # a schema-qualified reference that misses its schema falls back to the
+    # statement temp range: a temp VIEW materializes under its own name as a
+    # statement temp table during FROM expansion, so `temp.tv` must find it
+    if schema != SCHEMA_ANY {
+        let mut i4: i32 = db[0].temp_start
+        while i4 < db[0].table_count {
+            if buf_eq_ci(name, db[0].tables[i4].name.b) == 1 {
+                return i4
+            }
+            i4 = i4 + 1
+        }
+    }
+    return 0 - 1
+}
+
+export function find_table(db: ptr<Database>, name: ptr<u8>) -> i32 {
+    return find_table_sc(db, name, SCHEMA_ANY)
+}
+
+export function find_view_sc(db: ptr<Database>, name: ptr<u8>, schema: i32) -> i32 {
     let mut i: i32 = 0
     while i < db[0].view_count {
-        if buf_eq_ci(name, db[0].views[i].name.b) == 1 {
+        let ok: i32 = db[0].views[i].temp == 1
+        if schema == SCHEMA_ANY {
+            ok = 1
+        } elif schema == SCHEMA_MAIN {
+            ok = 1 - db[0].views[i].temp
+        } else {
+            ok = db[0].views[i].temp
+        }
+        if ok == 1 and buf_eq_ci(name, db[0].views[i].name.b) == 1 {
             return i
         }
         i = i + 1
@@ -173,24 +276,8 @@ export function find_view(db: ptr<Database>, name: ptr<u8>) -> i32 {
     return 0 - 1
 }
 
-export function find_table(db: ptr<Database>, name: ptr<u8>) -> i32 {
-    # temp tables (CTE / FROM-subquery materializations) shadow real tables:
-    # search the temp range first
-    let mut i: i32 = db[0].temp_start
-    while i < db[0].table_count {
-        if buf_eq_ci(name, db[0].tables[i].name.b) == 1 {
-            return i
-        }
-        i = i + 1
-    }
-    i = 0
-    while i < db[0].temp_start {
-        if buf_eq_ci(name, db[0].tables[i].name.b) == 1 {
-            return i
-        }
-        i = i + 1
-    }
-    return 0 - 1
+export function find_view(db: ptr<Database>, name: ptr<u8>) -> i32 {
+    return find_view_sc(db, name, SCHEMA_ANY)
 }
 
 # ============================================================================
@@ -239,6 +326,7 @@ export function db_temp_make(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, s
     db[0].table_count = t + 1
     buf_set_str(db[0].tables[t].name.b, 127, "")
     buf_copy(db[0].tables[t].name.b, 127, name, 128)
+    db[0].tables[t].temp = 0   # statement temp table, not a connection TEMP
     db[0].tables[t].col_count = ncols
     db[0].tables[t].cols = null
     db[0].tables[t].col_cap = 0
@@ -303,15 +391,22 @@ export function db_temp_make(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, s
     return t
 }
 
-# Materialize the sqlite_master pseudo-table: one catalog row per table,
-# view, and index (columns type/name/tbl_name/rootpage/sql). The sql column
-# holds the stored view body for views and is empty for tables/indexes (the
-# engine does not retain the original CREATE TABLE/INDEX text). Idempotent:
-# a second call in the same statement finds the already-created temp table.
-# Returns the temp-table index, or -1 with db.err set.
-export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>) -> i32 {
+# Materialize the sqlite_master / sqlite_temp_master pseudo-table: one
+# catalog row per table, view, index, and trigger (columns
+# type/name/tbl_name/rootpage/sql). is_temp=0 lists main-schema objects
+# (sqlite_master), is_temp=1 lists connection TEMP objects
+# (sqlite_temp_master). The sql column holds the stored view/trigger body
+# and is empty for tables/indexes (the engine does not retain the original
+# CREATE TABLE/INDEX text). Idempotent: a second call in the same statement
+# finds the already-created temp table. Returns the temp-table index, or -1
+# with db.err set.
+export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, is_temp: i32) -> i32 {
     let mut nm: NameBuf = NameBuf { b: [] }
-    buf_set_str(nm.b, 127, "sqlite_master")
+    if is_temp == 1 {
+        buf_set_str(nm.b, 127, "sqlite_temp_master")
+    } else {
+        buf_set_str(nm.b, 127, "sqlite_master")
+    }
     let mut i: i32 = db[0].temp_start
     while i < db[0].table_count {
         if buf_eq_ci(db[0].tables[i].name.b, nm.b) == 1 {
@@ -324,6 +419,7 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>) -> i32 {
     db[0].table_count = t + 1
     buf_set_str(db[0].tables[t].name.b, 127, "")
     buf_copy(db[0].tables[t].name.b, 127, nm.b, 128)
+    db[0].tables[t].temp = 0   # statement temp table, not a connection TEMP
     db[0].tables[t].col_count = 5
     db[0].tables[t].cols = null
     db[0].tables[t].col_cap = 0
@@ -365,74 +461,82 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>) -> i32 {
     let mut r: i32 = 0
     let mut tbl: i32 = 0
     while tbl < db[0].temp_start {
-        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
-        let mut row: Row = row_alloc(5)
-        let nlen: i32 = buf_len(db[0].tables[tbl].name.b)
-        row.cells[0] = v_text(tb, 0, 5)
-        row.cells[1] = v_text(db[0].tables[tbl].name.b, 0, nlen)
-        row.cells[2] = v_text(db[0].tables[tbl].name.b, 0, nlen)
-        row.cells[3] = v_int(db[0].tables[tbl].rootpage as i64)
-        row.cells[4] = v_text(emp, 0, 0)
-        row.rowid = (r + 1) as i64
-        db[0].tables[t].rows[r] = row
-        r = r + 1
+        if db[0].tables[tbl].temp == is_temp {
+            rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+            let mut row: Row = row_alloc(5)
+            let nlen: i32 = buf_len(db[0].tables[tbl].name.b)
+            row.cells[0] = v_text(tb, 0, 5)
+            row.cells[1] = v_text(db[0].tables[tbl].name.b, 0, nlen)
+            row.cells[2] = v_text(db[0].tables[tbl].name.b, 0, nlen)
+            row.cells[3] = v_int(db[0].tables[tbl].rootpage as i64)
+            row.cells[4] = v_text(emp, 0, 0)
+            row.rowid = (r + 1) as i64
+            db[0].tables[t].rows[r] = row
+            r = r + 1
+        }
         tbl = tbl + 1
     }
     let mut vw: i32 = 0
     while vw < db[0].view_count {
-        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
-        let mut row2: Row = row_alloc(5)
-        let vlen: i32 = buf_len(db[0].views[vw].name.b)
-        row2.cells[0] = v_text(vw2, 0, 4)
-        row2.cells[1] = v_text(db[0].views[vw].name.b, 0, vlen)
-        row2.cells[2] = v_text(db[0].views[vw].name.b, 0, vlen)
-        row2.cells[3] = v_int(0)
-        if db[0].views[vw].sql != null {
-            row2.cells[4] = v_text(db[0].views[vw].sql, 0, db[0].views[vw].sql_len)
-        } else {
-            row2.cells[4] = v_text(emp, 0, 0)
+        if db[0].views[vw].temp == is_temp {
+            rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+            let mut row2: Row = row_alloc(5)
+            let vlen: i32 = buf_len(db[0].views[vw].name.b)
+            row2.cells[0] = v_text(vw2, 0, 4)
+            row2.cells[1] = v_text(db[0].views[vw].name.b, 0, vlen)
+            row2.cells[2] = v_text(db[0].views[vw].name.b, 0, vlen)
+            row2.cells[3] = v_int(0)
+            if db[0].views[vw].sql != null {
+                row2.cells[4] = v_text(db[0].views[vw].sql, 0, db[0].views[vw].sql_len)
+            } else {
+                row2.cells[4] = v_text(emp, 0, 0)
+            }
+            row2.rowid = (r + 1) as i64
+            db[0].tables[t].rows[r] = row2
+            r = r + 1
         }
-        row2.rowid = (r + 1) as i64
-        db[0].tables[t].rows[r] = row2
-        r = r + 1
         vw = vw + 1
     }
     let mut ix: i32 = 0
     while ix < db[0].index_count {
-        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
-        let mut row3: Row = row_alloc(5)
-        let ilen: i32 = buf_len(db[0].indexes[ix].name.b)
-        let tlen: i32 = buf_len(db[0].indexes[ix].table.b)
-        row3.cells[0] = v_text(ix2, 0, 5)
-        row3.cells[1] = v_text(db[0].indexes[ix].name.b, 0, ilen)
-        row3.cells[2] = v_text(db[0].indexes[ix].table.b, 0, tlen)
-        row3.cells[3] = v_int(db[0].indexes[ix].rootpage as i64)
-        row3.cells[4] = v_text(emp, 0, 0)
-        row3.rowid = (r + 1) as i64
-        db[0].tables[t].rows[r] = row3
-        r = r + 1
+        if db[0].indexes[ix].temp == is_temp {
+            rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+            let mut row3: Row = row_alloc(5)
+            let ilen: i32 = buf_len(db[0].indexes[ix].name.b)
+            let tlen: i32 = buf_len(db[0].indexes[ix].table.b)
+            row3.cells[0] = v_text(ix2, 0, 5)
+            row3.cells[1] = v_text(db[0].indexes[ix].name.b, 0, ilen)
+            row3.cells[2] = v_text(db[0].indexes[ix].table.b, 0, tlen)
+            row3.cells[3] = v_int(db[0].indexes[ix].rootpage as i64)
+            row3.cells[4] = v_text(emp, 0, 0)
+            row3.rowid = (r + 1) as i64
+            db[0].tables[t].rows[r] = row3
+            r = r + 1
+        }
         ix = ix + 1
     }
     let mut tg: array<u8, 8> = []
     buf_set_str(tg, 7, "trigger")
     let mut tr: i32 = 0
     while tr < db[0].trigger_count {
-        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
-        let mut row4: Row = row_alloc(5)
-        let tgn: i32 = buf_len(db[0].triggers[tr].name.b)
-        let tgt: i32 = buf_len(db[0].triggers[tr].tbl_name.b)
-        row4.cells[0] = v_text(tg, 0, 7)
-        row4.cells[1] = v_text(db[0].triggers[tr].name.b, 0, tgn)
-        row4.cells[2] = v_text(db[0].triggers[tr].tbl_name.b, 0, tgt)
-        row4.cells[3] = v_int(0)
-        if db[0].triggers[tr].sql != null {
-            row4.cells[4] = v_text(db[0].triggers[tr].sql, 0, db[0].triggers[tr].sql_len)
-        } else {
-            row4.cells[4] = v_text(emp, 0, 0)
+        if db[0].triggers[tr].temp == is_temp {
+            rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+            let mut row4: Row = row_alloc(5)
+            let tgn: i32 = buf_len(db[0].triggers[tr].name.b)
+            let tgt: i32 = buf_len(db[0].triggers[tr].tbl_name.b)
+            row4.cells[0] = v_text(tg, 0, 7)
+            row4.cells[1] = v_text(db[0].triggers[tr].name.b, 0, tgn)
+            row4.cells[2] = v_text(db[0].triggers[tr].tbl_name.b, 0, tgt)
+            row4.cells[3] = v_int(0)
+            if db[0].triggers[tr].sql != null {
+                row4.cells[4] = v_text(db[0].triggers[tr].sql, 0, db[0].triggers[tr].sql_len)
+            } else {
+                row4.cells[4] = v_text(emp, 0, 0)
+            }
+            row4.rowid = (r + 1) as i64
+            db[0].tables[t].rows[r] = row4
+            r = r + 1
         }
-        row4.rowid = (r + 1) as i64
-        db[0].tables[t].rows[r] = row4
-        r = r + 1
         tr = tr + 1
     }
     db[0].tables[t].row_count = r
@@ -440,22 +544,25 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>) -> i32 {
     return t
 }
 
-# drop every temp table at or after db.temp_start (statement end). Temp
-# tables are marked by rootpage == 0 (real tables always own a b-tree root
-# page >= 1), so a CREATE TABLE in the same statement is kept and compacted.
+# drop every statement temp table at or after db.temp_start (statement
+# end). Statement temp tables are marked by rootpage == 0 and temp == 0
+# (real tables always own a b-tree root page >= 1; connection TEMP tables
+# are rootpage == 0 but temp == 1 and survive), so a CREATE TABLE or
+# CREATE TEMP TABLE in the same statement is kept and compacted.
 export function db_drop_temps(db: ptr<Database>) {
     let mut w: i32 = db[0].temp_start
     let mut t: i32 = db[0].temp_start
     let entry: i32 = db[0].table_count
     while t < db[0].table_count {
-        if db[0].tables[t].rootpage == 0 {
-            # temp table: free its storage
+        if db[0].tables[t].rootpage == 0 and db[0].tables[t].temp == 0 {
+            # statement temp table: free its storage
             rowarr_free(db[0].tables[t].rows, db[0].tables[t].row_count)
             mem_free(db[0].tables[t].cols as ptr<void>)
             db[0].tables[t].cols = null
             db[0].tables[t].col_cap = 0
         } else {
-            # a real table created during this statement: keep it (compact)
+            # a real / connection-temp table created during this statement:
+            # keep it (compact)
             if w != t {
                 db[0].tables[w] = db[0].tables[t]
             }
@@ -473,6 +580,347 @@ export function db_drop_temps(db: ptr<Database>) {
     }
 }
 
+# ============================================================================
+# TEMP-object snapshots (milestone 22)
+# ============================================================================
+
+# deep-copy one connection TEMP table (rows, cols, checks all get fresh
+# heap storage)
+function temp_table_clone(src: Table) -> Table {
+    let mut d: Table = Table {
+        name: NameBuf { b: [] }, temp: 0, col_count: 0, cols: null, col_cap: 0,
+        row_count: 0, rows: null, row_cap: 0, next_rowid: 0,
+        rootpage: 0, schema_rowid: 0, check_count: 0, checks: null, checks_cap: 0
+    }
+    buf_copy(d.name.b, 127, src.name.b, 128)
+    d.temp = src.temp
+    d.col_count = src.col_count
+    d.row_count = src.row_count
+    d.next_rowid = src.next_rowid
+    d.rootpage = src.rootpage
+    d.schema_rowid = src.schema_rowid
+    d.check_count = src.check_count
+    if src.col_count > 0 {
+        coldefarr_grow(&d.cols, &d.col_cap, src.col_count)
+        let mut c: i32 = 0
+        while c < src.col_count {
+            d.cols[c] = src.cols[c]
+            c = c + 1
+        }
+    }
+    if src.row_count > 0 {
+        rowarr_grow(&d.rows, &d.row_cap, src.row_count)
+        let mut r: i32 = 0
+        while r < src.row_count {
+            d.rows[r] = row_clone(src.rows[r], src.col_count)
+            r = r + 1
+        }
+    }
+    if src.check_count > 0 {
+        namearr_grow(&d.checks, &d.checks_cap, src.check_count)
+        let mut k: i32 = 0
+        while k < src.check_count {
+            buf_copy(d.checks[k].b, 127, src.checks[k].b, 128)
+            k = k + 1
+        }
+    }
+    return d
+}
+
+# snapshot every connection TEMP object (deep copies). Takes at BEGIN and at
+# each write-statement savepoint; both are cheap because they only touch the
+# temp schema.
+export function temp_snap_take(db: ptr<Database>, snap: ptr<TempSnap>) {
+    temp_snap_discard(db, snap)
+    let mut nt: i32 = 0
+    let mut t: i32 = 0
+    while t < db[0].temp_start {
+        if db[0].tables[t].temp == 1 {
+            nt = nt + 1
+        }
+        t = t + 1
+    }
+    if nt > 0 {
+        snap[0].tabs = malloc((nt as i64) * SZ_TABLE) as ptr<Table>
+        let mut w: i32 = 0
+        t = 0
+        while t < db[0].temp_start {
+            if db[0].tables[t].temp == 1 {
+                snap[0].tabs[w] = temp_table_clone(db[0].tables[t])
+                w = w + 1
+            }
+            t = t + 1
+        }
+    }
+    snap[0].nt = nt
+    let mut ni: i32 = 0
+    let mut i: i32 = 0
+    while i < db[0].index_count {
+        if db[0].indexes[i].temp == 1 {
+            ni = ni + 1
+        }
+        i = i + 1
+    }
+    if ni > 0 {
+        snap[0].idxs = malloc((ni as i64) * SZ_INDEX) as ptr<Index>
+        let mut w2: i32 = 0
+        i = 0
+        while i < db[0].index_count {
+            if db[0].indexes[i].temp == 1 {
+                let mut di: Index = Index {
+                    name: NameBuf { b: [] }, table: NameBuf { b: [] }, temp: 0,
+                    col_count: 0, cols: null, col_cap: 0, unique: 0,
+                    rootpage: 0, schema_rowid: 0
+                }
+                buf_copy(di.name.b, 127, db[0].indexes[i].name.b, 128)
+                buf_copy(di.table.b, 127, db[0].indexes[i].table.b, 128)
+                di.temp = 1
+                di.col_count = db[0].indexes[i].col_count
+                di.unique = db[0].indexes[i].unique
+                di.rootpage = db[0].indexes[i].rootpage
+                di.schema_rowid = db[0].indexes[i].schema_rowid
+                if di.col_count > 0 {
+                    i32arr_grow(&di.cols, &di.col_cap, di.col_count)
+                    let mut k: i32 = 0
+                    while k < di.col_count {
+                        di.cols[k] = db[0].indexes[i].cols[k]
+                        k = k + 1
+                    }
+                }
+                snap[0].idxs[w2] = di
+                w2 = w2 + 1
+            }
+            i = i + 1
+        }
+    }
+    snap[0].ni = ni
+    let mut nv: i32 = 0
+    let mut v: i32 = 0
+    while v < db[0].view_count {
+        if db[0].views[v].temp == 1 {
+            nv = nv + 1
+        }
+        v = v + 1
+    }
+    if nv > 0 {
+        snap[0].vws = malloc((nv as i64) * SZ_VIEW) as ptr<View>
+        let mut w3: i32 = 0
+        v = 0
+        while v < db[0].view_count {
+            if db[0].views[v].temp == 1 {
+                let mut dv: View = View { name: NameBuf { b: [] }, temp: 0, sql_len: 0, sql: null, schema_rowid: 0 }
+                buf_copy(dv.name.b, 127, db[0].views[v].name.b, 128)
+                dv.temp = 1
+                dv.sql_len = db[0].views[v].sql_len
+                dv.schema_rowid = db[0].views[v].schema_rowid
+                if db[0].views[v].sql != null and db[0].views[v].sql_len > 0 {
+                    dv.sql = malloc((db[0].views[v].sql_len + 1) as i64) as ptr<u8>
+                    let mut k2: i32 = 0
+                    while k2 < db[0].views[v].sql_len {
+                        dv.sql[k2] = db[0].views[v].sql[k2]
+                        k2 = k2 + 1
+                    }
+                    dv.sql[db[0].views[v].sql_len] = 0
+                }
+                snap[0].vws[w3] = dv
+                w3 = w3 + 1
+            }
+            v = v + 1
+        }
+    }
+    snap[0].nv = nv
+    let mut ng: i32 = 0
+    let mut g: i32 = 0
+    while g < db[0].trigger_count {
+        if db[0].triggers[g].temp == 1 {
+            ng = ng + 1
+        }
+        g = g + 1
+    }
+    if ng > 0 {
+        snap[0].trgs = malloc((ng as i64) * SZ_TRIGGER) as ptr<Trigger>
+        let mut w4: i32 = 0
+        g = 0
+        while g < db[0].trigger_count {
+            if db[0].triggers[g].temp == 1 {
+                let mut dg: Trigger = Trigger {
+                    name: NameBuf { b: [] }, tbl_name: NameBuf { b: [] }, temp: 0,
+                    sql: null, sql_len: 0, schema_rowid: 0, running: 0
+                }
+                buf_copy(dg.name.b, 127, db[0].triggers[g].name.b, 128)
+                buf_copy(dg.tbl_name.b, 127, db[0].triggers[g].tbl_name.b, 128)
+                dg.temp = 1
+                dg.sql_len = db[0].triggers[g].sql_len
+                dg.schema_rowid = db[0].triggers[g].schema_rowid
+                if db[0].triggers[g].sql != null and db[0].triggers[g].sql_len > 0 {
+                    dg.sql = malloc((db[0].triggers[g].sql_len + 1) as i64) as ptr<u8>
+                    let mut k3: i32 = 0
+                    while k3 < db[0].triggers[g].sql_len {
+                        dg.sql[k3] = db[0].triggers[g].sql[k3]
+                        k3 = k3 + 1
+                    }
+                    dg.sql[db[0].triggers[g].sql_len] = 0
+                }
+                snap[0].trgs[w4] = dg
+                w4 = w4 + 1
+            }
+            g = g + 1
+        }
+    }
+    snap[0].ng = ng
+}
+
+# free a snapshot's storage
+function temp_snap_free_arrays(db: ptr<Database>, snap: ptr<TempSnap>) {
+    let mut i: i32 = 0
+    while i < snap[0].nt {
+        rowarr_free(snap[0].tabs[i].rows, snap[0].tabs[i].row_cap)
+        mem_free(snap[0].tabs[i].cols as ptr<void>)
+        mem_free(snap[0].tabs[i].checks as ptr<void>)
+        i = i + 1
+    }
+    i = 0
+    while i < snap[0].ni {
+        mem_free(snap[0].idxs[i].cols as ptr<void>)
+        i = i + 1
+    }
+    i = 0
+    while i < snap[0].nv {
+        mem_free(snap[0].vws[i].sql as ptr<void>)
+        i = i + 1
+    }
+    i = 0
+    while i < snap[0].ng {
+        mem_free(snap[0].trgs[i].sql as ptr<void>)
+        i = i + 1
+    }
+    mem_free(snap[0].tabs as ptr<void>)
+    mem_free(snap[0].idxs as ptr<void>)
+    mem_free(snap[0].vws as ptr<void>)
+    mem_free(snap[0].trgs as ptr<void>)
+    snap[0].tabs = null
+    snap[0].idxs = null
+    snap[0].vws = null
+    snap[0].trgs = null
+    snap[0].nt = 0
+    snap[0].ni = 0
+    snap[0].nv = 0
+    snap[0].ng = 0
+}
+
+export function temp_snap_discard(db: ptr<Database>, snap: ptr<TempSnap>) {
+    temp_snap_free_arrays(db, snap)
+}
+
+# replace every connection TEMP object with the snapshot's copies (freeing
+# the current ones). Call after db_reload (which rebuilds main from the
+# pager and wipes in-memory temp objects) to undo temp-schema changes made
+# since the snapshot.
+export function temp_snap_restore(db: ptr<Database>, snap: ptr<TempSnap>) {
+    # free + compact current temp objects out of the arrays
+    let mut w: i32 = 0
+    let mut t: i32 = 0
+    while t < db[0].table_count {
+        if db[0].tables[t].temp == 1 {
+            rowarr_free(db[0].tables[t].rows, db[0].tables[t].row_cap)
+            mem_free(db[0].tables[t].cols as ptr<void>)
+            mem_free(db[0].tables[t].checks as ptr<void>)
+        } else {
+            if w != t {
+                db[0].tables[w] = db[0].tables[t]
+            }
+            w = w + 1
+        }
+        t = t + 1
+    }
+    db[0].table_count = w
+    if db[0].temp_start > db[0].table_count {
+        db[0].temp_start = db[0].table_count
+    }
+    let mut wi: i32 = 0
+    let mut i: i32 = 0
+    while i < db[0].index_count {
+        if db[0].indexes[i].temp == 1 {
+            mem_free(db[0].indexes[i].cols as ptr<void>)
+        } else {
+            if wi != i {
+                db[0].indexes[wi] = db[0].indexes[i]
+            }
+            wi = wi + 1
+        }
+        i = i + 1
+    }
+    db[0].index_count = wi
+    let mut wv: i32 = 0
+    let mut v: i32 = 0
+    while v < db[0].view_count {
+        if db[0].views[v].temp == 1 {
+            mem_free(db[0].views[v].sql as ptr<void>)
+        } else {
+            if wv != v {
+                db[0].views[wv] = db[0].views[v]
+            }
+            wv = wv + 1
+        }
+        v = v + 1
+    }
+    db[0].view_count = wv
+    let mut wg: i32 = 0
+    let mut g: i32 = 0
+    while g < db[0].trigger_count {
+        if db[0].triggers[g].temp == 1 {
+            mem_free(db[0].triggers[g].sql as ptr<void>)
+        } else {
+            if wg != g {
+                db[0].triggers[wg] = db[0].triggers[g]
+            }
+            wg = wg + 1
+        }
+        g = g + 1
+    }
+    db[0].trigger_count = wg
+    # re-append the snapshot copies. The deep-copied heap pointers move into
+    # the db arrays (the snapshot is zeroed below, so nothing double-frees).
+    let mut k: i32 = 0
+    while k < snap[0].nt {
+        tabarr_grow(db, db[0].table_count + 1)
+        db[0].tables[db[0].table_count] = snap[0].tabs[k]
+        db[0].table_count = db[0].table_count + 1
+        k = k + 1
+    }
+    k = 0
+    while k < snap[0].ni {
+        idxarr_grow(db, db[0].index_count + 1)
+        db[0].indexes[db[0].index_count] = snap[0].idxs[k]
+        db[0].index_count = db[0].index_count + 1
+        k = k + 1
+    }
+    k = 0
+    while k < snap[0].nv {
+        viewarr_grow(db, db[0].view_count + 1)
+        db[0].views[db[0].view_count] = snap[0].vws[k]
+        db[0].view_count = db[0].view_count + 1
+        k = k + 1
+    }
+    k = 0
+    while k < snap[0].ng {
+        trigarr_grow(db, db[0].trigger_count + 1)
+        db[0].triggers[db[0].trigger_count] = snap[0].trgs[k]
+        db[0].trigger_count = db[0].trigger_count + 1
+        k = k + 1
+    }
+    # the snapshot storage moves into the db arrays; zero the snapshot so a
+    # second restore/discard does not double-free
+    snap[0].tabs = null
+    snap[0].idxs = null
+    snap[0].vws = null
+    snap[0].trgs = null
+    snap[0].nt = 0
+    snap[0].ni = 0
+    snap[0].nv = 0
+    snap[0].ng = 0
+}
+
 export function corrarr_grow(p: ptr<Parser>, need: i32) {
     if need <= p[0].corr_cap {
         return
@@ -488,15 +936,25 @@ export function corrarr_grow(p: ptr<Parser>, need: i32) {
     p[0].corr_cap = nc
 }
 
-export function find_index(db: ptr<Database>, name: ptr<u8>) -> i32 {
+export function find_index_sc(db: ptr<Database>, name: ptr<u8>, schema: i32) -> i32 {
     let mut i: i32 = 0
     while i < db[0].index_count {
-        if buf_eq_ci(name, db[0].indexes[i].name.b) == 1 {
+        let mut ok: i32 = 1
+        if schema == SCHEMA_MAIN {
+            ok = 1 - db[0].indexes[i].temp
+        } elif schema == SCHEMA_TEMP {
+            ok = db[0].indexes[i].temp
+        }
+        if ok == 1 and buf_eq_ci(name, db[0].indexes[i].name.b) == 1 {
             return i
         }
         i = i + 1
     }
     return 0 - 1
+}
+
+export function find_index(db: ptr<Database>, name: ptr<u8>) -> i32 {
+    return find_index_sc(db, name, SCHEMA_ANY)
 }
 
 # ============================================================================
@@ -600,7 +1058,7 @@ export function tabarr_grow(db: ptr<Database>, need: i32) {
     let mut i: i32 = db[0].table_cap
     while i < nc {
         db[0].tables[i] = Table {
-            name: NameBuf { b: [] }, col_count: 0, cols: null, col_cap: 0,
+            name: NameBuf { b: [] }, temp: 0, col_count: 0, cols: null, col_cap: 0,
             row_count: 0, rows: null, row_cap: 0, next_rowid: 0,
             rootpage: 0, schema_rowid: 0, check_count: 0, checks: null, checks_cap: 0
         }
@@ -624,7 +1082,7 @@ export function idxarr_grow(db: ptr<Database>, need: i32) {
     let mut i: i32 = db[0].index_cap
     while i < nc {
         db[0].indexes[i] = Index {
-            name: NameBuf { b: [] }, table: NameBuf { b: [] }, col_count: 0,
+            name: NameBuf { b: [] }, table: NameBuf { b: [] }, temp: 0, col_count: 0,
             cols: null, col_cap: 0, unique: 0, rootpage: 0, schema_rowid: 0
         }
         i = i + 1
@@ -632,15 +1090,25 @@ export function idxarr_grow(db: ptr<Database>, need: i32) {
     db[0].index_cap = nc
 }
 
-export function find_trigger(db: ptr<Database>, name: ptr<u8>) -> i32 {
+export function find_trigger_sc(db: ptr<Database>, name: ptr<u8>, schema: i32) -> i32 {
     let mut i: i32 = 0
     while i < db[0].trigger_count {
-        if buf_eq_ci(db[0].triggers[i].name.b, name) == 1 {
+        let mut ok: i32 = 1
+        if schema == SCHEMA_MAIN {
+            ok = 1 - db[0].triggers[i].temp
+        } elif schema == SCHEMA_TEMP {
+            ok = db[0].triggers[i].temp
+        }
+        if ok == 1 and buf_eq_ci(db[0].triggers[i].name.b, name) == 1 {
             return i
         }
         i = i + 1
     }
     return 0 - 1
+}
+
+export function find_trigger(db: ptr<Database>, name: ptr<u8>) -> i32 {
+    return find_trigger_sc(db, name, SCHEMA_ANY)
 }
 
 export function trigarr_grow(db: ptr<Database>, need: i32) {
@@ -657,7 +1125,7 @@ export function trigarr_grow(db: ptr<Database>, need: i32) {
     db[0].triggers = realloc(db[0].triggers as ptr<void>, (nc as i64) * SZ_TRIGGER) as ptr<Trigger>
     let mut i: i32 = db[0].trigger_cap
     while i < nc {
-        db[0].triggers[i] = Trigger { name: NameBuf { b: [] }, tbl_name: NameBuf { b: [] }, sql: null, sql_len: 0, schema_rowid: 0, running: 0 }
+        db[0].triggers[i] = Trigger { name: NameBuf { b: [] }, tbl_name: NameBuf { b: [] }, temp: 0, sql: null, sql_len: 0, schema_rowid: 0, running: 0 }
         i = i + 1
     }
     db[0].trigger_cap = nc
@@ -677,7 +1145,7 @@ export function viewarr_grow(db: ptr<Database>, need: i32) {
     db[0].views = realloc(db[0].views as ptr<void>, (nc as i64) * SZ_VIEW) as ptr<View>
     let mut i: i32 = db[0].view_cap
     while i < nc {
-        db[0].views[i] = View { name: NameBuf { b: [] }, sql_len: 0, sql: null, schema_rowid: 0 }
+        db[0].views[i] = View { name: NameBuf { b: [] }, temp: 0, sql_len: 0, sql: null, schema_rowid: 0 }
         i = i + 1
     }
     db[0].view_cap = nc
@@ -2128,7 +2596,11 @@ export function resolve_select_full(db: ptr<Database>, p: ptr<Parser>, sel: Sele
     let nf: i32 = sel.from_count
     let mut i: i32 = 0
     while i < nf {
-        let t: i32 = find_table(db, sel.from_tables[i].b)
+        let mut sc: i32 = SCHEMA_ANY
+        if sel.from_schema != null {
+            sc = sel.from_schema[i]
+        }
+        let t: i32 = find_table_sc(db, sel.from_tables[i].b, sc)
         if t < 0 {
             db_set_err(db, "no such table")
             return 1

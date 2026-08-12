@@ -20,6 +20,7 @@ import sqlite.dynarr {
 import sqlite.ast {
     NameBuf, Expr, CorrFrame, ColDef, SelCol, CreateStmt, InsertStmt,
     SelectStmt, DropStmt, CreateIndexStmt, DropIndexStmt, Stmt, AlterStmt,
+    SCHEMA_ANY, SCHEMA_MAIN, SCHEMA_TEMP,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER, JT_INNER, JT_LEFT, JT_RIGHT, JT_FULL,
@@ -172,7 +173,8 @@ function zero_winspec() -> WinSpec {
 function zero_sub() -> SelectStmt {
     return SelectStmt {
         col_count: 0, cols: null, col_cap: 0, from_count: 0, from_tables: null,
-        from_cap: 0, from_jtype: null, from_jtype_cap: 0, from_on: null,
+        from_cap: 0, from_schema: null, from_schema_cap: 0, from_jtype: null,
+        from_jtype_cap: 0, from_on: null,
         from_on_cap: 0, has_from: 0, from_subq: null, from_subq_cap: 0,
         from_alias: null, from_alias_cap: 0, has_where: 0, where_expr: 0,
         has_group: 0, group_count: 0, group_exprs: null, group_cap: 0,
@@ -194,6 +196,7 @@ function zero_sub() -> SelectStmt {
 function sub_free(s: SelectStmt) {
     mem_free(s.cols as ptr<void>)
     mem_free(s.from_tables as ptr<void>)
+    mem_free(s.from_schema as ptr<void>)
     mem_free(s.from_subq as ptr<void>)
     mem_free(s.from_jtype as ptr<void>)
     mem_free(s.from_on as ptr<void>)
@@ -634,6 +637,32 @@ function p_peek_is_alias(p: ptr<Parser>) -> i32 {
     return 1
 }
 
+# read an optional schema-qualified name `[main|temp .] name` into dst,
+# leaving *schema with SCHEMA_MAIN / SCHEMA_TEMP when the prefix was present
+# (validated against the two known schema names) and SCHEMA_ANY otherwise.
+function p_read_tblname(p: ptr<Parser>, dst: ptr<u8>, cap: i32, schema: ptr<i32>) -> i32 {
+    let mut sm: array<u8, 8> = []
+    buf_set_str(sm, 7, "main")
+    let mut st: array<u8, 8> = []
+    buf_set_str(st, 7, "temp")
+    schema[0] = SCHEMA_ANY
+    if p_read_name(p, dst, cap) == 0 {
+        return 0
+    }
+    if p_op(p, ".") == 1 and (buf_eq_ci(dst, sm) == 1 or buf_eq_ci(dst, st) == 1) {
+        if buf_eq_ci(dst, st) == 1 {
+            schema[0] = SCHEMA_TEMP
+        } else {
+            schema[0] = SCHEMA_MAIN
+        }
+        p_advance(p)   # .
+        if p_read_name(p, dst, cap) == 0 {
+            return 0
+        }
+    }
+    return 1
+}
+
 # parse one FROM entry: a plain table name, or a parenthesized subquery with
 # an optional alias. from_subq[i] = -1 for a table name, else a Parser.subs
 # index; from_tables[i] holds the table name (for subqueries: the alias, or
@@ -643,10 +672,12 @@ function p_read_from_entry(p: ptr<Parser>, s: ptr<Stmt>, i: i32) -> i32 {
     i32arr_grow(&s[0].select.from_subq, &s[0].select.from_subq_cap, i + 1)
     i32arr_grow(&s[0].select.from_jtype, &s[0].select.from_jtype_cap, i + 1)
     i32arr_grow(&s[0].select.from_on, &s[0].select.from_on_cap, i + 1)
+    i32arr_grow(&s[0].select.from_schema, &s[0].select.from_schema_cap, i + 1)
     namearr_grow(&s[0].select.from_alias, &s[0].select.from_alias_cap, i + 1)
     buf_set_str(s[0].select.from_alias[i].b, 127, "")
     s[0].select.from_jtype[i] = JT_INNER
     s[0].select.from_on[i] = 0 - 1
+    s[0].select.from_schema[i] = SCHEMA_ANY
     if p_op(p, "(") == 1 {
         let sidx: i32 = p_parse_subquery(p)
         if sidx < 0 {
@@ -666,7 +697,7 @@ function p_read_from_entry(p: ptr<Parser>, s: ptr<Stmt>, i: i32) -> i32 {
         s[0].select.from_subq[i] = sidx
         return 1
     }
-    if p_read_name(p, s[0].select.from_tables[i].b, 127) == 0 {
+    if p_read_tblname(p, s[0].select.from_tables[i].b, 127, &s[0].select.from_schema[i]) == 0 {
         return 0
     }
     s[0].select.from_subq[i] = 0 - 1
@@ -2642,9 +2673,11 @@ function string_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
 function parse_update(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     p_advance(p)   # UPDATE
     s[0].kind = ST_UPDATE
-    if p_read_name(p, s[0].update.table.b, 127) == 0 {
+    let mut usch: i32 = SCHEMA_ANY
+    if p_read_tblname(p, s[0].update.table.b, 127, &usch) == 0 {
         return 0
     }
+    s[0].update.schema = usch
     if p_accept_kw(p, "SET") == 0 {
         p_set_err(p, "expected SET")
         return 0
@@ -2871,9 +2904,11 @@ function parse_delete(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         p_set_err(p, "expected FROM")
         return 0
     }
-    if p_read_name(p, s[0].delete.table.b, 127) == 0 {
+    let mut dsch: i32 = SCHEMA_ANY
+    if p_read_tblname(p, s[0].delete.table.b, 127, &dsch) == 0 {
         return 0
     }
+    s[0].delete.schema = dsch
     if p_accept_kw(p, "WHERE") == 1 {
         let w: i32 = p_parse_expr(p, 0)
         if p[0].ok == 0 {
@@ -2937,11 +2972,26 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
 # CREATE VIEW name AS select-stmt — the body is stored as raw SQL text (like
 # SQLite's sqlite_master.sql) and re-parsed on every query, so views can be
 # chained (a view over a view) and survive across runs via the catalog.
-function parse_create_view(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+function parse_create_view(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32) -> i32 {
     p_advance(p)   # VIEW
     s[0].kind = ST_CREATE_VIEW
-    if p_read_name(p, s[0].create_view.name.b, 127) == 0 {
+    s[0].create_view.schema = SCHEMA_MAIN
+    if temp_kw == 1 {
+        s[0].create_view.schema = SCHEMA_TEMP
+    }
+    if p_accept_kw(p, "IF") == 1 {
+        if p_accept_kw(p, "NOT") == 0 or p_accept_kw(p, "EXISTS") == 0 {
+            p_set_err(p, "expected IF NOT EXISTS")
+            return 0
+        }
+        s[0].create_view.if_not_exists = 1
+    }
+    let mut sch: i32 = SCHEMA_ANY
+    if p_read_tblname(p, s[0].create_view.name.b, 127, &sch) == 0 {
         return 0
+    }
+    if sch != SCHEMA_ANY {
+        s[0].create_view.schema = sch
     }
     if p_accept_kw(p, "AS") == 0 {
         p_set_err(p, "expected AS")
@@ -3001,26 +3051,52 @@ function parse_txn(p: ptr<Parser>, s: ptr<Stmt>, kind: i32) -> i32 {
 }
 
 function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    let cstart: i32 = p[0].pos   # token index of CREATE
     p_advance(p)   # CREATE
+    # CREATE [TEMP|TEMPORARY] [UNIQUE] INDEX ... — the TEMP keyword sits
+    # between CREATE and the object keyword for all object kinds
+    let mut temp_kw: i32 = 0
+    if p_kw(p, "TEMP") == 1 or p_kw(p, "TEMPORARY") == 1 {
+        temp_kw = 1
+        p_advance(p)
+    }
     # CREATE [UNIQUE] INDEX name ON table (col, ...)
     if p_kw(p, "INDEX") == 1 or p_kw(p, "UNIQUE") == 1 {
-        return parse_create_index(p, s)
+        return parse_create_index(p, s, temp_kw)
     }
     # CREATE VIEW name AS select-stmt
     if p_kw(p, "VIEW") == 1 {
-        return parse_create_view(p, s)
+        return parse_create_view(p, s, temp_kw)
     }
     # CREATE TRIGGER ...
     if p_kw(p, "TRIGGER") == 1 {
-        return parse_create_trigger(p, s)
+        # pass the CREATE token index so the stored SQL capture (which must
+        # start at CREATE, even with a TEMP keyword in between) is correct
+        return parse_create_trigger(p, s, temp_kw, cstart)
     }
     if p_accept_kw(p, "TABLE") == 0 {
         p_set_err(p, "expected TABLE")
         return 0
     }
     s[0].kind = ST_CREATE
-    if p_read_name(p, s[0].create.table.b, 127) == 0 {
+    s[0].create.schema = SCHEMA_MAIN
+    if temp_kw == 1 {
+        s[0].create.schema = SCHEMA_TEMP
+    }
+    # CREATE [TEMP] TABLE IF NOT EXISTS name
+    if p_accept_kw(p, "IF") == 1 {
+        if p_accept_kw(p, "NOT") == 0 or p_accept_kw(p, "EXISTS") == 0 {
+            p_set_err(p, "expected IF NOT EXISTS")
+            return 0
+        }
+        s[0].create.if_not_exists = 1
+    }
+    let mut sch: i32 = SCHEMA_ANY
+    if p_read_tblname(p, s[0].create.table.b, 127, &sch) == 0 {
         return 0
+    }
+    if sch != SCHEMA_ANY {
+        s[0].create.schema = sch
     }
     if p_accept_op(p, "(") == 0 {
         p_set_err(p, "expected (")
@@ -3476,11 +3552,15 @@ function parse_fk_clause(p: ptr<Parser>) -> i32 {
 # The full statement text is captured (like sqlite_master.sql) and re-parsed
 # at fire time. The WHEN expr and body statements are parsed (validated)
 # here; NEW/OLD column validation happens in exec_create_trigger.
-function parse_create_trigger(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
-    let cpos: i32 = p[0].pos   # token index of TRIGGER (CREATE is cpos - 1)
+function parse_create_trigger(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32, cstart: i32) -> i32 {
+    let cpos: i32 = p[0].pos   # token index of TRIGGER (CREATE is at cstart)
     p_advance(p)   # TRIGGER
     s[0].kind = ST_CREATE_TRIGGER
     s[0].trigger.if_not_exists = 0
+    s[0].trigger.schema = SCHEMA_MAIN
+    if temp_kw == 1 {
+        s[0].trigger.schema = SCHEMA_TEMP
+    }
     if p_accept_kw(p, "IF") == 1 {
         if p_accept_kw(p, "NOT") == 0 or p_accept_kw(p, "EXISTS") == 0 {
             p_set_err(p, "expected IF NOT EXISTS")
@@ -3488,8 +3568,12 @@ function parse_create_trigger(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
         s[0].trigger.if_not_exists = 1
     }
-    if p_read_name(p, s[0].trigger.name.b, 127) == 0 {
+    let mut sch: i32 = SCHEMA_ANY
+    if p_read_tblname(p, s[0].trigger.name.b, 127, &sch) == 0 {
         return 0
+    }
+    if sch != SCHEMA_ANY {
+        s[0].trigger.schema = sch
     }
     # timing: BEFORE is the default when omitted
     let mut timing: i32 = TRG_BEFORE
@@ -3594,7 +3678,7 @@ function parse_create_trigger(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         p_set_err(p, "empty trigger body")
         return 0
     }
-    let s0: i32 = p[0].toks[cpos - 1].start
+    let s0: i32 = p[0].toks[cstart].start
     let e0: i32 = p[0].toks[bend].start + p[0].toks[bend].len
     let n: i32 = e0 - s0
     let buf: ptr<u8> = malloc((n + 1) as i64) as ptr<u8>
@@ -3628,10 +3712,16 @@ function parse_create_trigger(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     return 1
 }
 
-# CREATE [UNIQUE] INDEX name ON table (col, ...)  — no IF NOT EXISTS
-# (mirrors CREATE TABLE's unsupported-IF-NOT-EXISTS limitation).
-function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+# CREATE [UNIQUE] [TEMP] INDEX [IF NOT EXISTS] [schema.]name ON table (col,
+# ...). The ON table name is unqualified (SQLite rejects qualified names
+# there); the index lands in temp when the TEMP keyword / temp. prefix says
+# so, or when the ON table resolves to a temp table.
+function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32) -> i32 {
     s[0].kind = ST_CREATE_INDEX
+    s[0].create_index.schema = SCHEMA_MAIN
+    if temp_kw == 1 {
+        s[0].create_index.schema = SCHEMA_TEMP
+    }
     if p_accept_kw(p, "UNIQUE") == 1 {
         s[0].create_index.unique = 1
     }
@@ -3639,8 +3729,19 @@ function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         p_set_err(p, "expected INDEX")
         return 0
     }
-    if p_read_name(p, s[0].create_index.name.b, 127) == 0 {
+    if p_accept_kw(p, "IF") == 1 {
+        if p_accept_kw(p, "NOT") == 0 or p_accept_kw(p, "EXISTS") == 0 {
+            p_set_err(p, "expected IF NOT EXISTS")
+            return 0
+        }
+        s[0].create_index.if_not_exists = 1
+    }
+    let mut sch: i32 = SCHEMA_ANY
+    if p_read_tblname(p, s[0].create_index.name.b, 127, &sch) == 0 {
         return 0
+    }
+    if sch != SCHEMA_ANY {
+        s[0].create_index.schema = sch
     }
     if p_accept_kw(p, "ON") == 0 {
         p_set_err(p, "expected ON")
@@ -3686,9 +3787,11 @@ function parse_alter(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         return 0
     }
     s[0].kind = ST_ALTER
-    if p_read_name(p, s[0].alter.table.b, 127) == 0 {
+    let mut asch: i32 = SCHEMA_ANY
+    if p_read_tblname(p, s[0].alter.table.b, 127, &asch) == 0 {
         return 0
     }
+    s[0].alter.schema = asch
     if p_kw(p, "RENAME") == 1 {
         p_advance(p)
         if p_kw(p, "TO") == 1 {
@@ -3914,48 +4017,83 @@ function parse_add_check(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     return 1
 }
 
+# DROP INDEX [IF EXISTS] [schema.]name | DROP TABLE [IF EXISTS] [schema.]name
+# | DROP VIEW [IF EXISTS] [schema.]name | DROP TRIGGER [IF EXISTS] [schema.]name
 function parse_drop(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     p_advance(p)   # DROP
+    # DROP INDEX [IF EXISTS]
     if p_accept_kw(p, "INDEX") == 1 {
         s[0].kind = ST_DROP_INDEX
-        if p_read_name(p, s[0].drop_index.name.b, 127) == 0 {
+        if p_accept_kw(p, "IF") == 1 {
+            if p_accept_kw(p, "EXISTS") == 0 {
+                p_set_err(p, "expected IF EXISTS")
+                return 0
+            }
+            s[0].drop_index.if_not_exists = 1
+        }
+        let mut sch: i32 = SCHEMA_ANY
+        if p_read_tblname(p, s[0].drop_index.name.b, 127, &sch) == 0 {
             return 0
         }
+        s[0].drop_index.schema = sch
         if p_at_end(p) == 0 and p_op(p, ";") == 0 {
             p_set_err(p, "syntax error")
             return 0
         }
         return 1
     }
+    # DROP VIEW [IF EXISTS] [schema.]name
     if p_accept_kw(p, "VIEW") == 1 {
         s[0].kind = ST_DROP_VIEW
-        if p_read_name(p, s[0].drop.table.b, 127) == 0 {
-            return 0
-        }
-        return 1
-    }
-    if p_accept_kw(p, "TRIGGER") == 1 {
-        s[0].kind = ST_DROP_TRIGGER
         if p_accept_kw(p, "IF") == 1 {
-            if p_accept_kw(p, "NOT") == 0 or p_accept_kw(p, "EXISTS") == 0 {
-                p_set_err(p, "expected IF NOT EXISTS")
+            if p_accept_kw(p, "EXISTS") == 0 {
+                p_set_err(p, "expected IF EXISTS")
                 return 0
             }
             s[0].drop.if_not_exists = 1
         }
-        if p_read_name(p, s[0].drop.table.b, 127) == 0 {
+        let mut sch2: i32 = SCHEMA_ANY
+        if p_read_tblname(p, s[0].drop.table.b, 127, &sch2) == 0 {
             return 0
         }
+        s[0].drop.schema = sch2
         return 1
     }
+    # DROP TRIGGER [IF EXISTS] [schema.]name
+    if p_accept_kw(p, "TRIGGER") == 1 {
+        s[0].kind = ST_DROP_TRIGGER
+        if p_accept_kw(p, "IF") == 1 {
+            if p_accept_kw(p, "EXISTS") == 0 {
+                p_set_err(p, "expected IF EXISTS")
+                return 0
+            }
+            s[0].drop.if_not_exists = 1
+        }
+        let mut sch3: i32 = SCHEMA_ANY
+        if p_read_tblname(p, s[0].drop.table.b, 127, &sch3) == 0 {
+            return 0
+        }
+        s[0].drop.schema = sch3
+        return 1
+    }
+    # DROP TABLE [IF EXISTS] [schema.]name
     if p_accept_kw(p, "TABLE") == 0 {
         p_set_err(p, "expected TABLE")
         return 0
     }
     s[0].kind = ST_DROP
-    if p_read_name(p, s[0].drop.table.b, 127) == 0 {
+    if p_accept_kw(p, "IF") == 1 {
+        if p_accept_kw(p, "EXISTS") == 0 {
+            p_set_err(p, "expected IF EXISTS")
+            return 0
+        }
+        s[0].drop.if_not_exists = 1
+    }
+    let mut sch4: i32 = SCHEMA_ANY
+    if p_read_tblname(p, s[0].drop.table.b, 127, &sch4) == 0 {
         return 0
     }
+    s[0].drop.schema = sch4
     return 1
 }
 
@@ -3988,9 +4126,11 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         return 0
     }
     s[0].kind = ST_INSERT
-    if p_read_name(p, s[0].insert.table.b, 127) == 0 {
+    let mut isch: i32 = SCHEMA_ANY
+    if p_read_tblname(p, s[0].insert.table.b, 127, &isch) == 0 {
         return 0
     }
+    s[0].insert.schema = isch
     # optional explicit column list
     let mut ncols: i32 = 0
     if p_accept_op(p, "(") == 1 {

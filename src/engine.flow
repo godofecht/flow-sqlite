@@ -29,6 +29,7 @@ import sqlite.ast {
     NameBuf, Expr, CorrFrame, ColDef, CreateStmt, InsertStmt, SelectStmt,
     DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt,
     AlterStmt, TriggerStmt,
+    SCHEMA_ANY, SCHEMA_MAIN, SCHEMA_TEMP,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER, ST_CREATE_TRIGGER, ST_DROP_TRIGGER,
@@ -57,7 +58,9 @@ import sqlite.ast {
 import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free, parser_reset, p_parse_expr_export, p_row_width, p_err_num }
 import sqlite.dbtypes {
     Database, Row, Table, Index, View, Trigger, ResultBuf,
-    db_init, db_set_err, find_table, find_index, find_view, find_trigger,
+    db_init, db_set_err, find_table, find_table_sc, find_index, find_index_sc,
+    find_view, find_view_sc, find_trigger, find_trigger_sc,
+    temp_snap_take, temp_snap_discard, temp_snap_restore,
     to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
     expr_has_window, sel_has_window_deep, win_fnc_name,
     resolve_expr_cols, resolve_select, resolve_select_full, ord_target, order_is_aliased,
@@ -313,6 +316,9 @@ function schema_record(db: ptr<Database>, ti: i32, srec: ptr<u8>, cap: i32) -> i
 
 # the table's root page changed (root split): rewrite its catalog row
 function update_schema_rootpage(db: ptr<Database>, ti: i32) -> i32 {
+    if db[0].tables[ti].temp == 1 {
+        return 0   # temp tables have no catalog row
+    }
     let mut srec: array<u8, 4096> = []
     let sl: i32 = schema_record(db, ti, srec, 4096)
     if sl < 0 {
@@ -336,6 +342,7 @@ function load_index(db: ptr<Database>, vals: ptr<Value>, rid: i64) -> i32 {
     idxarr_grow(db, ii + 1)
     buf_copy(db[0].indexes[ii].name.b, 127, vals[1].txt, vals[1].tlen)
     buf_copy(db[0].indexes[ii].table.b, 127, vals[2].txt, vals[2].tlen)
+    db[0].indexes[ii].temp = 0   # catalog rows are main-schema only
     db[0].indexes[ii].rootpage = vals[3].i as i32
     db[0].indexes[ii].col_count = ncols
     i32arr_grow(&db[0].indexes[ii].cols, &db[0].indexes[ii].col_cap, ncols)
@@ -360,6 +367,7 @@ function load_table(db: ptr<Database>, vals: ptr<Value>, rid: i64) -> i32 {
     let ti: i32 = db[0].table_count
     tabarr_grow(db, ti + 1)
     buf_copy(db[0].tables[ti].name.b, 127, vals[1].txt, vals[1].tlen)
+    db[0].tables[ti].temp = 0   # catalog rows are main-schema only
     db[0].tables[ti].col_count = ncols
     coldefarr_grow(&db[0].tables[ti].cols, &db[0].tables[ti].col_cap, ncols)
     let mut j: i32 = 0
@@ -433,17 +441,26 @@ function load_table(db: ptr<Database>, vals: ptr<Value>, rid: i64) -> i32 {
 function exec_create(db: ptr<Database>, c: ptr<CreateStmt>) -> i32 {
     let mut smc: NameBuf = NameBuf { b: [] }
     buf_set_str(smc.b, 127, "sqlite_master")
-    if buf_eq_ci(c[0].table.b, smc.b) == 1 {
+    let mut stm: NameBuf = NameBuf { b: [] }
+    buf_set_str(stm.b, 127, "sqlite_temp_master")
+    if buf_eq_ci(c[0].table.b, smc.b) == 1 or buf_eq_ci(c[0].table.b, stm.b) == 1 {
         db_set_err(db, "table sqlite_master may not be created")
         return 1
     }
-    if find_table(db, c[0].table.b) >= 0 {
+    # existence is schema-scoped: main and temp can hold same-named tables,
+    # and IF NOT EXISTS only suppresses a conflict in the same schema
+    let is_temp: i32 = c[0].schema == SCHEMA_TEMP
+    if find_table_sc(db, c[0].table.b, c[0].schema) >= 0 {
+        if c[0].if_not_exists == 1 {
+            return 0
+        }
         db_set_err(db, "table already exists")
         return 1
     }
     let ti: i32 = db[0].table_count
     tabarr_grow(db, ti + 1)
     db[0].tables[ti].name = c[0].table
+    db[0].tables[ti].temp = is_temp
     db[0].tables[ti].col_count = c[0].col_count
     coldefarr_grow(&db[0].tables[ti].cols, &db[0].tables[ti].col_cap, c[0].col_count)
     let mut j: i32 = 0
@@ -486,22 +503,28 @@ function exec_create(db: ptr<Database>, c: ptr<CreateStmt>) -> i32 {
     db[0].tables[ti].rows = null
     db[0].tables[ti].row_cap = 0
     db[0].tables[ti].next_rowid = 1
-    # persist: allocate the table's root page and write its catalog row
-    let rp: i32 = pager_alloc(&db[0].file)
-    db[0].tables[ti].rootpage = rp
-    db[0].tables[ti].schema_rowid = db[0].seq
-    let mut srec: array<u8, 4096> = []
-    let sl: i32 = schema_record(db, ti, srec, 4096)
-    if sl < 0 {
-        db_set_err(db, "schema record too large")
-        return 1
+    # persist only for main-schema tables: temp tables are in-memory only (no
+    # b-tree root page, no page-1 catalog row) and vanish at connection close
+    if is_temp == 1 {
+        db[0].tables[ti].rootpage = 0
+        db[0].tables[ti].schema_rowid = 0
+    } else {
+        let rp: i32 = pager_alloc(&db[0].file)
+        db[0].tables[ti].rootpage = rp
+        db[0].tables[ti].schema_rowid = db[0].seq
+        let mut srec: array<u8, 4096> = []
+        let sl: i32 = schema_record(db, ti, srec, 4096)
+        if sl < 0 {
+            db_set_err(db, "schema record too large")
+            return 1
+        }
+        let sr: i32 = btree_insert(&db[0].file, 1, db[0].seq, srec, sl)
+        if sr < 0 {
+            db_set_err(db, "schema write failed")
+            return 1
+        }
+        db[0].seq = db[0].seq + 1
     }
-    let sr: i32 = btree_insert(&db[0].file, 1, db[0].seq, srec, sl)
-    if sr < 0 {
-        db_set_err(db, "schema write failed")
-        return 1
-    }
-    db[0].seq = db[0].seq + 1
     db[0].table_count = ti + 1
     # implicit unique indexes for UNIQUE / PRIMARY KEY constraints. sqlite
     # autoindex naming is not user-visible (constraint errors name the
@@ -637,11 +660,12 @@ function autoindex_name(tname: ptr<u8>, n: i32, dst: ptr<u8>) {
 }
 
 # create an implicit (sqlite_autoindex_*) unique index on resolved column
-# indices — shared by all of CREATE TABLE's constraint groups
+# indices — shared by all of CREATE TABLE's constraint groups. Temp tables
+# get temp (in-memory) indexes.
 function create_implicit_index(db: ptr<Database>, ti: i32, colmap: ptr<i32>, ncols: i32, unique: i32, seq: i32) -> i32 {
     let mut nm: NameBuf = NameBuf { b: [] }
     autoindex_name(db[0].tables[ti].name.b, seq, nm.b)
-    return index_create_resolved(db, nm, db[0].tables[ti].name, colmap, ncols, unique, ti)
+    return index_create_resolved(db, nm, db[0].tables[ti].name, colmap, ncols, unique, ti, db[0].tables[ti].temp)
 }
 
 # ============================================================================
@@ -714,10 +738,13 @@ function index_is_autoindex(db: ptr<Database>, ii: i32, tbl: ptr<u8>) -> i32 {
 }
 
 # remove index ii from the catalog: free its pages, delete its catalog row,
-# drop it from the in-memory list
+# drop it from the in-memory list. Temp indexes (rootpage 0) have no pages
+# or catalog row.
 function index_drop_at(db: ptr<Database>, ii: i32) {
-    idx_free_pages(&db[0].file, db[0].indexes[ii].rootpage)
-    btree_delete(&db[0].file, 1, db[0].indexes[ii].schema_rowid)
+    if db[0].indexes[ii].temp == 0 {
+        idx_free_pages(&db[0].file, db[0].indexes[ii].rootpage)
+        btree_delete(&db[0].file, 1, db[0].indexes[ii].schema_rowid)
+    }
     mem_free(db[0].indexes[ii].cols as ptr<void>)
     db[0].indexes[ii].cols = null
     db[0].indexes[ii].col_cap = 0
@@ -728,13 +755,13 @@ function index_drop_at(db: ptr<Database>, ii: i32) {
     }
     db[0].index_count = db[0].index_count - 1
     db[0].indexes[db[0].index_count] = Index {
-        name: NameBuf { b: [] }, table: NameBuf { b: [] }, col_count: 0,
+        name: NameBuf { b: [] }, table: NameBuf { b: [] }, temp: 0, col_count: 0,
         cols: null, col_cap: 0, unique: 0, rootpage: 0, schema_rowid: 0
     }
 }
 
 function exec_alter(db: ptr<Database>, a: ptr<AlterStmt>) -> i32 {
-    let ti: i32 = find_table(db, a[0].table.b)
+    let ti: i32 = find_table_sc(db, a[0].table.b, a[0].schema)
     if ti < 0 {
         let tnm: string = a[0].table.b
         db_set_err(db, "no such table: " + tnm)
@@ -754,9 +781,13 @@ function exec_alter(db: ptr<Database>, a: ptr<AlterStmt>) -> i32 {
 
 # ALTER TABLE name RENAME TO new
 function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i32 {
-    # target must be free (sqlite: "there is already another table or index
-    # with this name: <new>") — views included
-    if find_table(db, a[0].new_name.b) >= 0 or find_index(db, a[0].new_name.b) >= 0 or find_view(db, a[0].new_name.b) >= 0 {
+    # target must be free in the table's schema (sqlite: "there is already
+    # another table or index with this name: <new>") — views included
+    let mut tsch: i32 = SCHEMA_MAIN
+    if db[0].tables[ti].temp == 1 {
+        tsch = SCHEMA_TEMP
+    }
+    if find_table_sc(db, a[0].new_name.b, tsch) >= 0 or find_index_sc(db, a[0].new_name.b, tsch) >= 0 or find_view_sc(db, a[0].new_name.b, tsch) >= 0 {
         let nnm: string = a[0].new_name.b
         db_set_err(db, "there is already another table or index with this name: " + nnm)
         return 1
@@ -801,11 +832,14 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
                 let mut srec2: array<u8, 4096> = []
                 let sl2: i32 = record_encode(sv, 5, srec2, 4096)
                 mem_free(sv as ptr<void>)
-                if sl2 >= 0 {
+                # temp triggers have no catalog row to rewrite
+                if db[0].triggers[gi].temp == 0 and sl2 >= 0 {
                     btree_delete(&db[0].file, 1, db[0].triggers[gi].schema_rowid)
                     if btree_insert(&db[0].file, 1, db[0].triggers[gi].schema_rowid, srec2, sl2) >= 0 {
                         buf_set_str(db[0].triggers[gi].tbl_name.b, 127, a[0].new_name.b)
                     }
+                } else {
+                    buf_set_str(db[0].triggers[gi].tbl_name.b, 127, a[0].new_name.b)
                 }
             }
             stmt_free(&hs2)
@@ -851,20 +885,23 @@ function alter_add_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i32 
         db[0].tables[ti].check_count = db[0].tables[ti].check_count + 1
     }
     # backfill: each existing row gains the default value (or NULL); the
-    # row's record is rewritten in place (same rowid)
+    # row's record is rewritten in place (same rowid). Temp tables only keep
+    # the in-memory cells (no b-tree to rewrite).
     let mut r: i32 = 0
     while r < db[0].tables[ti].row_count {
         let mut row: Row = db[0].tables[ti].rows[r]
         row_ensure_cells(&row, ncols + 1)
         row.cells[ncols] = default_value(db, ti, ncols)
         db[0].tables[ti].rows[r] = row
-        let mut rec: array<u8, 4096> = []
-        let rl: i32 = record_encode(row.cells, ncols + 1, rec, 4096)
-        btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
-        let rr: i32 = btree_insert(&db[0].file, db[0].tables[ti].rootpage, row.rowid, rec, rl)
-        if rr < 0 {
-            db_set_err(db, "row rewrite failed")
-            return 1
+        if db[0].tables[ti].temp == 0 {
+            let mut rec: array<u8, 4096> = []
+            let rl: i32 = record_encode(row.cells, ncols + 1, rec, 4096)
+            btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
+            let rr: i32 = btree_insert(&db[0].file, db[0].tables[ti].rootpage, row.rowid, rec, rl)
+            if rr < 0 {
+                db_set_err(db, "row rewrite failed")
+                return 1
+            }
         }
         r = r + 1
     }
@@ -956,13 +993,15 @@ function alter_drop_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i32
             k = k + 1
         }
         row.cells[ncols - 1] = v_null()
-        let mut rec: array<u8, 4096> = []
-        let rl: i32 = record_encode(row.cells, ncols - 1, rec, 4096)
-        btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
-        let rr: i32 = btree_insert(&db[0].file, db[0].tables[ti].rootpage, row.rowid, rec, rl)
-        if rr < 0 {
-            db_set_err(db, "row rewrite failed")
-            return 1
+        if db[0].tables[ti].temp == 0 {
+            let mut rec: array<u8, 4096> = []
+            let rl: i32 = record_encode(row.cells, ncols - 1, rec, 4096)
+            btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
+            let rr: i32 = btree_insert(&db[0].file, db[0].tables[ti].rootpage, row.rowid, rec, rl)
+            if rr < 0 {
+                db_set_err(db, "row rewrite failed")
+                return 1
+            }
         }
         r = r + 1
     }
@@ -984,11 +1023,14 @@ function alter_drop_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i32
 # catalog row (type "view"), like sqlite_master.sql, and re-parsed lazily
 # when a query references the view (see sel_materialize's view expansion).
 function exec_create_view(db: ptr<Database>, v: ptr<CreateViewStmt>) -> i32 {
-    if find_table(db, v[0].name.b) >= 0 {
+    if find_table_sc(db, v[0].name.b, v[0].schema) >= 0 {
         db_set_err(db, "table already exists")
         return 1
     }
-    if find_view(db, v[0].name.b) >= 0 {
+    if find_view_sc(db, v[0].name.b, v[0].schema) >= 0 {
+        if v[0].if_not_exists == 1 {
+            return 0
+        }
         db_set_err(db, "view already exists")
         return 1
     }
@@ -996,31 +1038,35 @@ function exec_create_view(db: ptr<Database>, v: ptr<CreateViewStmt>) -> i32 {
         db_set_err(db, "view body too long")
         return 1
     }
-    # persist the catalog row ["view", name, sql]
-    let mut sv: ptr<Value> = valarr_alloc(3)
-    let mut vb: array<u8, 8> = []
-    buf_set_str(vb, 7, "view")
-    sv[0] = v_text(vb, 0, 4)
-    let nlen: i32 = buf_len(v[0].name.b)
-    sv[1] = v_text(v[0].name.b, 0, nlen)
-    sv[2] = v_text(v[0].sql, 0, v[0].sql_len)
-    let mut srec: array<u8, 4096> = []
-    let sl: i32 = record_encode(sv, 3, srec, 4096)
-    mem_free(sv as ptr<void>)
-    if sl < 0 {
-        db_set_err(db, "schema record too large")
-        return 1
+    let is_temp: i32 = v[0].schema == SCHEMA_TEMP
+    # persist the catalog row ["view", name, sql] for main views only
+    if is_temp == 0 {
+        let mut sv: ptr<Value> = valarr_alloc(3)
+        let mut vb: array<u8, 8> = []
+        buf_set_str(vb, 7, "view")
+        sv[0] = v_text(vb, 0, 4)
+        let nlen: i32 = buf_len(v[0].name.b)
+        sv[1] = v_text(v[0].name.b, 0, nlen)
+        sv[2] = v_text(v[0].sql, 0, v[0].sql_len)
+        let mut srec: array<u8, 4096> = []
+        let sl: i32 = record_encode(sv, 3, srec, 4096)
+        mem_free(sv as ptr<void>)
+        if sl < 0 {
+            db_set_err(db, "schema record too large")
+            return 1
+        }
+        let sr: i32 = btree_insert(&db[0].file, 1, db[0].seq, srec, sl)
+        if sr < 0 {
+            db_set_err(db, "schema write failed")
+            return 1
+        }
+        db[0].seq = db[0].seq + 1
     }
-    let sr: i32 = btree_insert(&db[0].file, 1, db[0].seq, srec, sl)
-    if sr < 0 {
-        db_set_err(db, "schema write failed")
-        return 1
-    }
-    db[0].seq = db[0].seq + 1
     # in-memory view entry (owns a copy of the sql buffer)
     viewarr_grow(db, db[0].view_count + 1)
     buf_set_str(db[0].views[db[0].view_count].name.b, 127, "")
     buf_copy(db[0].views[db[0].view_count].name.b, 127, v[0].name.b, 128)
+    db[0].views[db[0].view_count].temp = is_temp
     let vb2: ptr<u8> = malloc((v[0].sql_len + 1) as i64) as ptr<u8>
     let mut k: i32 = 0
     while k < v[0].sql_len {
@@ -1030,19 +1076,29 @@ function exec_create_view(db: ptr<Database>, v: ptr<CreateViewStmt>) -> i32 {
     vb2[v[0].sql_len] = 0
     db[0].views[db[0].view_count].sql = vb2
     db[0].views[db[0].view_count].sql_len = v[0].sql_len
-    db[0].views[db[0].view_count].schema_rowid = db[0].seq - 1
+    if is_temp == 0 {
+        db[0].views[db[0].view_count].schema_rowid = db[0].seq - 1
+    } else {
+        db[0].views[db[0].view_count].schema_rowid = 0
+    }
     db[0].view_count = db[0].view_count + 1
     return 0
 }
 
-# DROP VIEW name — removes the in-memory entry and its page-1 catalog row
+# DROP VIEW [IF EXISTS] [schema.]name — removes the in-memory entry and its
+# page-1 catalog row (temp views have no catalog row)
 function exec_drop_view(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
-    let vi: i32 = find_view(db, d[0].table.b)
+    let vi: i32 = find_view_sc(db, d[0].table.b, d[0].schema)
     if vi < 0 {
+        if d[0].if_not_exists == 1 {
+            return 0
+        }
         db_set_err(db, "no such view")
         return 1
     }
-    btree_delete(&db[0].file, 1, db[0].views[vi].schema_rowid)
+    if db[0].views[vi].temp == 0 {
+        btree_delete(&db[0].file, 1, db[0].views[vi].schema_rowid)
+    }
     mem_free(db[0].views[vi].sql as ptr<void>)
     db[0].views[vi].sql = null
     db[0].views[vi].sql_len = 0
@@ -1052,13 +1108,17 @@ function exec_drop_view(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         i = i + 1
     }
     db[0].view_count = db[0].view_count - 1
-    db[0].views[db[0].view_count] = View { name: NameBuf { b: [] }, sql_len: 0, sql: null, schema_rowid: 0 }
+    db[0].views[db[0].view_count] = View { name: NameBuf { b: [] }, temp: 0, sql_len: 0, sql: null, schema_rowid: 0 }
     return 0
 }
 
 # insert a row's record into table ti's b-tree, keeping the catalog in sync
-# when a root split moves the table's root page. Returns 0 on success.
+# when a root split moves the table's root page. Temp tables (rootpage 0)
+# store rows only in memory — nothing to persist. Returns 0 on success.
 function db_insert_row(db: ptr<Database>, ti: i32, rowid: i64, rec: ptr<u8>, rl: i32) -> i32 {
+    if db[0].tables[ti].temp == 1 {
+        return 0
+    }
     let oldroot: i32 = db[0].tables[ti].rootpage
     let nr: i32 = btree_insert(&db[0].file, oldroot, rowid, rec, rl)
     if nr < 0 {
@@ -1076,25 +1136,42 @@ function db_insert_row(db: ptr<Database>, ti: i32, rowid: i64, rec: ptr<u8>, rl:
     return 0
 }
 
+# delete a row's record from table ti's b-tree (no-op for temp tables)
+function db_delete_row(db: ptr<Database>, ti: i32, rowid: i64) -> i32 {
+    if db[0].tables[ti].temp == 1 {
+        return 0
+    }
+    return btree_delete(&db[0].file, db[0].tables[ti].rootpage, rowid)
+}
+
 function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
     let mut smd: NameBuf = NameBuf { b: [] }
     buf_set_str(smd.b, 127, "sqlite_master")
-    if buf_eq_ci(d[0].table.b, smd.b) == 1 {
+    let mut stm2: NameBuf = NameBuf { b: [] }
+    buf_set_str(stm2.b, 127, "sqlite_temp_master")
+    if buf_eq_ci(d[0].table.b, smd.b) == 1 or buf_eq_ci(d[0].table.b, stm2.b) == 1 {
         db_set_err(db, "table sqlite_master may not be dropped")
         return 1
     }
-    let ti: i32 = find_table(db, d[0].table.b)
+    let ti: i32 = find_table_sc(db, d[0].table.b, d[0].schema)
     if ti < 0 {
-        if find_view(db, d[0].table.b) >= 0 {
+        if d[0].if_not_exists == 1 {
+            return 0
+        }
+        if find_view_sc(db, d[0].table.b, d[0].schema) >= 0 {
             db_set_err(db, "use DROP VIEW to delete view")
         } else {
             db_set_err(db, "no such table")
         }
         return 1
     }
-    # free the table's b-tree pages and remove its catalog row
-    btree_free_pages(&db[0].file, db[0].tables[ti].rootpage)
-    btree_delete(&db[0].file, 1, db[0].tables[ti].schema_rowid)
+    let was_temp: i32 = db[0].tables[ti].temp
+    # free the table's b-tree pages and remove its catalog row (temp tables
+    # own neither)
+    if was_temp == 0 {
+        btree_free_pages(&db[0].file, db[0].tables[ti].rootpage)
+        btree_delete(&db[0].file, 1, db[0].tables[ti].schema_rowid)
+    }
     rowarr_free(db[0].tables[ti].rows, db[0].tables[ti].row_cap)
     db[0].tables[ti].rows = null
     db[0].tables[ti].row_cap = 0
@@ -1113,29 +1190,17 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
     # the trailing duplicate slot must be zeroed: a later CREATE TABLE would
     # otherwise reuse its stale rows/cols pointers (and col_cap) as-is
     db[0].tables[db[0].table_count] = Table {
-        name: NameBuf { b: [] }, col_count: 0, cols: null, col_cap: 0,
+        name: NameBuf { b: [] }, temp: 0, col_count: 0, cols: null, col_cap: 0,
         row_count: 0, rows: null, row_cap: 0, next_rowid: 0,
         rootpage: 0, schema_rowid: 0, check_count: 0, checks: null, checks_cap: 0
     }
     # SQLite drops a table's indexes with it: free their trees + catalog rows
+    # (temp indexes have neither)
     let mut ki: i32 = 0
     while ki < db[0].index_count {
-        if buf_eq_ci(db[0].indexes[ki].table.b, d[0].table.b) == 1 {
-            idx_free_pages(&db[0].file, db[0].indexes[ki].rootpage)
-            btree_delete(&db[0].file, 1, db[0].indexes[ki].schema_rowid)
-            mem_free(db[0].indexes[ki].cols as ptr<void>)
-            db[0].indexes[ki].cols = null
-            db[0].indexes[ki].col_cap = 0
-            let mut m: i32 = ki
-            while m < db[0].index_count - 1 {
-                db[0].indexes[m] = db[0].indexes[m + 1]
-                m = m + 1
-            }
-            db[0].index_count = db[0].index_count - 1
-            db[0].indexes[db[0].index_count] = Index {
-                name: NameBuf { b: [] }, table: NameBuf { b: [] }, col_count: 0,
-                cols: null, col_cap: 0, unique: 0, rootpage: 0, schema_rowid: 0
-            }
+        if buf_eq_ci(db[0].indexes[ki].table.b, d[0].table.b) == 1 and
+           db[0].indexes[ki].temp == was_temp {
+            index_drop_at(db, ki)
             ki = ki - 1
         }
         ki = ki + 1
@@ -1143,8 +1208,11 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
     # SQLite drops a table's triggers with it too
     let mut gi: i32 = 0
     while gi < db[0].trigger_count {
-        if buf_eq_ci(db[0].triggers[gi].tbl_name.b, d[0].table.b) == 1 {
-            btree_delete(&db[0].file, 1, db[0].triggers[gi].schema_rowid)
+        if buf_eq_ci(db[0].triggers[gi].tbl_name.b, d[0].table.b) == 1 and
+           db[0].triggers[gi].temp == was_temp {
+            if db[0].triggers[gi].temp == 0 {
+                btree_delete(&db[0].file, 1, db[0].triggers[gi].schema_rowid)
+            }
             mem_free(db[0].triggers[gi].sql as ptr<void>)
             db[0].triggers[gi].sql = null
             db[0].triggers[gi].sql_len = 0
@@ -1155,7 +1223,7 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
             }
             db[0].trigger_count = db[0].trigger_count - 1
             db[0].triggers[db[0].trigger_count] = Trigger {
-                name: NameBuf { b: [] }, tbl_name: NameBuf { b: [] },
+                name: NameBuf { b: [] }, tbl_name: NameBuf { b: [] }, temp: 0,
                 sql: null, sql_len: 0, schema_rowid: 0, running: 0
             }
             gi = gi - 1
@@ -1205,6 +1273,9 @@ function index_schema_record(db: ptr<Database>, ii: i32, srec: ptr<u8>, cap: i32
 
 # the index's root page changed (root split): rewrite its catalog row
 function update_index_rootpage(db: ptr<Database>, ii: i32) -> i32 {
+    if db[0].indexes[ii].temp == 1 {
+        return 0   # temp indexes have no catalog row
+    }
     let mut srec: array<u8, 4096> = []
     let sl: i32 = index_schema_record(db, ii, srec, 4096)
     if sl < 0 {
@@ -1270,6 +1341,11 @@ function idx_unique_err(db: ptr<Database>, ti: i32, ii: i32) {
 # maintain one index for an inserted row: unique check (if unique and no
 # NULL columns) then insert the entry. Returns 0 on success.
 function idx_maintain_insert(db: ptr<Database>, ti: i32, ii: i32, row: Row) -> i32 {
+    # temp indexes have no b-tree: uniqueness was already enforced by the
+    # linear-scan find_conflict at insert time, and there is no key storage
+    if db[0].indexes[ii].temp == 1 {
+        return 0
+    }
     let mut key: array<u8, 700> = []
     let klen: i32 = idx_entry_key(db, ii, row, key, 700)
     # unique constraint: no existing entry with the same index-column values
@@ -1303,27 +1379,41 @@ function idx_maintain_insert(db: ptr<Database>, ti: i32, ii: i32, row: Row) -> i
     return 0
 }
 
-# maintain one index for a deleted row: remove its entry (idempotent)
+# maintain one index for a deleted row: remove its entry (idempotent); temp
+# indexes have no entries to remove
 function idx_maintain_delete(db: ptr<Database>, ii: i32, row: Row) {
+    if db[0].indexes[ii].temp == 1 {
+        return
+    }
     let mut key: array<u8, 700> = []
     let klen: i32 = idx_entry_key(db, ii, row, key, 700)
     idx_delete(&db[0].file, db[0].indexes[ii].rootpage, key, klen)
 }
 
-# CREATE [UNIQUE] INDEX name ON table (col, ...)
+# CREATE [UNIQUE] [TEMP] INDEX [IF NOT EXISTS] name ON table (col, ...)
 function exec_create_index(db: ptr<Database>, c: ptr<CreateIndexStmt>) -> i32 {
     let ti: i32 = find_table(db, c[0].table.b)
     if ti < 0 {
         db_set_err(db, "no such table")
         return 1
     }
-    # the index name must not collide with a table or an existing index
-    if find_table(db, c[0].name.b) >= 0 {
+    # the index's schema: TEMP keyword / temp. prefix, or the ON table's
+    # schema when the table is temp (sqlite puts such indexes in temp)
+    let mut is_temp: i32 = c[0].schema == SCHEMA_TEMP
+    if db[0].tables[ti].temp == 1 {
+        is_temp = 1
+    }
+    # the index name must not collide with a table or an existing index in
+    # the index's schema (main and temp may hold same-named indexes)
+    if find_table_sc(db, c[0].name.b, c[0].schema) >= 0 {
         let nm1: string = c[0].name.b
         db_set_err(db, "there is already a table named " + nm1)
         return 1
     }
-    if find_index(db, c[0].name.b) >= 0 {
+    if find_index_sc(db, c[0].name.b, c[0].schema) >= 0 {
+        if c[0].if_not_exists == 1 {
+            return 0
+        }
         let nm2: string = c[0].name.b
         db_set_err(db, "index " + nm2 + " already exists")
         return 1
@@ -1351,7 +1441,7 @@ function exec_create_index(db: ptr<Database>, c: ptr<CreateIndexStmt>) -> i32 {
     # register the index, allocate its root page, persist the catalog row,
     # and backfill existing rows (a unique violation fails the whole CREATE
     # INDEX; the transaction machinery rolls it back)
-    let rc: i32 = index_create_resolved(db, c[0].name, c[0].table, colmap, c[0].col_count, c[0].unique, ti)
+    let rc: i32 = index_create_resolved(db, c[0].name, c[0].table, colmap, c[0].col_count, c[0].unique, ti, is_temp)
     mem_free(colmap as ptr<void>)
     return rc
 }
@@ -1359,11 +1449,14 @@ function exec_create_index(db: ptr<Database>, c: ptr<CreateIndexStmt>) -> i32 {
 # register an index on resolved column indices: allocate its root page,
 # persist its catalog row, and backfill existing rows. Shared by CREATE INDEX
 # and by CREATE TABLE's implicit UNIQUE/PRIMARY KEY constraint indexes.
-function index_create_resolved(db: ptr<Database>, name: NameBuf, table: NameBuf, colmap: ptr<i32>, ncols: i32, unique: i32, ti: i32) -> i32 {
+# Temp indexes (temp=1) are in-memory only: no root page, no catalog row,
+# uniqueness enforced by row scans.
+function index_create_resolved(db: ptr<Database>, name: NameBuf, table: NameBuf, colmap: ptr<i32>, ncols: i32, unique: i32, ti: i32, is_temp: i32) -> i32 {
     let ii: i32 = db[0].index_count
     idxarr_grow(db, ii + 1)
     db[0].indexes[ii].name = name
     db[0].indexes[ii].table = table
+    db[0].indexes[ii].temp = is_temp
     db[0].indexes[ii].col_count = ncols
     db[0].indexes[ii].unique = unique
     i32arr_grow(&db[0].indexes[ii].cols, &db[0].indexes[ii].col_cap, ncols)
@@ -1372,21 +1465,26 @@ function index_create_resolved(db: ptr<Database>, name: NameBuf, table: NameBuf,
         db[0].indexes[ii].cols[j2] = colmap[j2]
         j2 = j2 + 1
     }
-    let rp: i32 = pager_alloc(&db[0].file)
-    db[0].indexes[ii].rootpage = rp
-    db[0].indexes[ii].schema_rowid = db[0].seq
-    let mut srec: array<u8, 4096> = []
-    let sl: i32 = index_schema_record(db, ii, srec, 4096)
-    if sl < 0 {
-        db_set_err(db, "schema record too large")
-        return 1
+    if is_temp == 1 {
+        db[0].indexes[ii].rootpage = 0
+        db[0].indexes[ii].schema_rowid = 0
+    } else {
+        let rp: i32 = pager_alloc(&db[0].file)
+        db[0].indexes[ii].rootpage = rp
+        db[0].indexes[ii].schema_rowid = db[0].seq
+        let mut srec: array<u8, 4096> = []
+        let sl: i32 = index_schema_record(db, ii, srec, 4096)
+        if sl < 0 {
+            db_set_err(db, "schema record too large")
+            return 1
+        }
+        let sr: i32 = btree_insert(&db[0].file, 1, db[0].seq, srec, sl)
+        if sr < 0 {
+            db_set_err(db, "schema write failed")
+            return 1
+        }
+        db[0].seq = db[0].seq + 1
     }
-    let sr: i32 = btree_insert(&db[0].file, 1, db[0].seq, srec, sl)
-    if sr < 0 {
-        db_set_err(db, "schema write failed")
-        return 1
-    }
-    db[0].seq = db[0].seq + 1
     db[0].index_count = ii + 1
     # backfill every existing row
     let mut r: i32 = 0
@@ -1399,10 +1497,13 @@ function index_create_resolved(db: ptr<Database>, name: NameBuf, table: NameBuf,
     return 0
 }
 
-# DROP INDEX name
+# DROP INDEX [IF EXISTS] [schema.]name
 function exec_drop_index(db: ptr<Database>, d: ptr<DropIndexStmt>) -> i32 {
-    let ii: i32 = find_index(db, d[0].name.b)
+    let ii: i32 = find_index_sc(db, d[0].name.b, d[0].schema)
     if ii < 0 {
+        if d[0].if_not_exists == 1 {
+            return 0
+        }
         db_set_err(db, "no such index")
         return 1
     }
@@ -1615,7 +1716,7 @@ function conflict_target_invalid(db: ptr<Database>, ins: ptr<InsertStmt>, ti: i3
 # delete one row (btree, every index on the table, and the in-memory array)
 function row_delete_at(db: ptr<Database>, ti: i32, ridx: i32) -> i32 {
     let mut row: Row = db[0].tables[ti].rows[ridx]
-    let dr: i32 = btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
+    let dr: i32 = db_delete_row(db, ti, row.rowid)
     if dr != 0 {
         return 1
     }
@@ -1836,7 +1937,7 @@ function upsert_run_update(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStm
         mem_free(map as ptr<void>)
         return 1
     }
-    let dr: i32 = btree_delete(&db[0].file, db[0].tables[ti].rootpage, oldrow.rowid)
+    let dr: i32 = db_delete_row(db, ti, oldrow.rowid)
     if dr != 0 {
         db_set_err(db, "update failed")
         row_free(&newrow)
@@ -2075,7 +2176,7 @@ function ret_finish(db: ptr<Database>, p: ptr<Parser>, ti: i32, ret: RetClause, 
 }
 
 function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
-    let ti: i32 = find_table(db, ins[0].table.b)
+    let ti: i32 = find_table_sc(db, ins[0].table.b, ins[0].schema)
     if ti < 0 {
         # a write through a view requires an INSTEAD OF INSERT trigger
         if find_view(db, ins[0].table.b) >= 0 {
@@ -2307,7 +2408,11 @@ function select_out_width(db: ptr<Database>, sel: SelectStmt) -> i32 {
             let mut f: i32 = 0
             while f < sel.from_count {
                 if sel.cols[c].star_tab.b[0] == 0 or buf_eq_ci(sel.cols[c].star_tab.b, sel.from_tables[f].b) == 1 {
-                    let t: i32 = find_table(db, sel.from_tables[f].b)
+                    let mut fsch: i32 = SCHEMA_ANY
+                    if sel.from_schema != null {
+                        fsch = sel.from_schema[f]
+                    }
+                    let t: i32 = find_table_sc(db, sel.from_tables[f].b, fsch)
                     if t >= 0 {
                         w = w + db[0].tables[t].col_count
                     }
@@ -2656,7 +2761,7 @@ function update_from_match(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>
 }
 
 function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
-    let ti: i32 = find_table(db, u[0].table.b)
+    let ti: i32 = find_table_sc(db, u[0].table.b, u[0].schema)
     if ti < 0 {
         db_set_err(db, "no such table")
         return 1
@@ -2949,7 +3054,7 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
             db_set_err(db, "row too large")
             return 1
         }
-        let dr: i32 = btree_delete(&db[0].file, db[0].tables[ti].rootpage, oldrids[i])
+        let dr: i32 = db_delete_row(db, ti, oldrids[i])
         if dr != 0 {
             db_set_err(db, "update failed")
             return 1
@@ -3047,7 +3152,7 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
 
 # DELETE FROM table [WHERE expr]
 function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
-    let ti: i32 = find_table(db, d[0].table.b)
+    let ti: i32 = find_table_sc(db, d[0].table.b, d[0].schema)
     if ti < 0 {
         # a delete through a view requires an INSTEAD OF DELETE trigger
         if find_view(db, d[0].table.b) >= 0 {
@@ -3149,7 +3254,7 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
                 if btrc != 0 {
                     return btrc
                 }
-                let dr: i32 = btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
+                let dr: i32 = db_delete_row(db, ti, row.rowid)
                 if dr != 0 {
                     db_set_err(db, "delete failed")
                     return 1
@@ -3202,7 +3307,7 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
             if btrc != 0 {
                 return btrc
             }
-            let dr: i32 = btree_delete(&db[0].file, db[0].tables[ti].rootpage, row.rowid)
+            let dr: i32 = db_delete_row(db, ti, row.rowid)
             if dr != 0 {
                 db_set_err(db, "delete failed")
                 return 1
@@ -6714,6 +6819,12 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
     if ii < 0 {
         return
     }
+    # temp tables / temp indexes have no b-tree: fall back to the full scan
+    # (temp indexes still enforce uniqueness; they just cannot accelerate
+    # lookups, and a main index must never drive a same-named temp table)
+    if db[0].tables[ti].temp == 1 or db[0].indexes[ii].temp == 1 {
+        return
+    }
     # build the search prefix from the affinity-applied literal (the stored
     # values already went through apply_affinity on insert)
     let kv: Value = apply_affinity(lit, db[0].tables[ti].cols[ci].aff)
@@ -7704,7 +7815,7 @@ function run_trigger_body(db: ptr<Database>, ti: i32, trg: ptr<TriggerStmt>, has
 # like SQLite does at CREATE TRIGGER time.
 function validate_trigger_stmt(p: ptr<Parser>, db: ptr<Database>, s: ptr<Stmt>) -> i32 {
     if s[0].kind == ST_INSERT {
-        let ti: i32 = find_table(db, s[0].insert.table.b)
+        let ti: i32 = find_table_sc(db, s[0].insert.table.b, s[0].insert.schema)
         if ti < 0 {
             db_set_err(db, "no such table")
             return 1
@@ -7729,7 +7840,7 @@ function validate_trigger_stmt(p: ptr<Parser>, db: ptr<Database>, s: ptr<Stmt>) 
         return 0
     }
     if s[0].kind == ST_UPDATE {
-        let ti: i32 = find_table(db, s[0].update.table.b)
+        let ti: i32 = find_table_sc(db, s[0].update.table.b, s[0].update.schema)
         if ti < 0 {
             db_set_err(db, "no such table")
             return 1
@@ -7747,7 +7858,7 @@ function validate_trigger_stmt(p: ptr<Parser>, db: ptr<Database>, s: ptr<Stmt>) 
         return 0
     }
     if s[0].kind == ST_DELETE {
-        let ti: i32 = find_table(db, s[0].delete.table.b)
+        let ti: i32 = find_table_sc(db, s[0].delete.table.b, s[0].delete.schema)
         if ti < 0 {
             db_set_err(db, "no such table")
             return 1
@@ -7845,7 +7956,7 @@ function fire_triggers(db: ptr<Database>, ti: i32, event: i32, timing: i32, has_
 # body statement resolution), persist the catalog row ["trigger", name,
 # tbl_name, sql, body], and register the in-memory trigger.
 function exec_create_trigger(db: ptr<Database>, t: ptr<TriggerStmt>) -> i32 {
-    if find_trigger(db, t[0].name.b) >= 0 {
+    if find_trigger_sc(db, t[0].name.b, t[0].schema) >= 0 {
         if t[0].if_not_exists == 1 {
             return 0
         }
@@ -7922,36 +8033,48 @@ function exec_create_trigger(db: ptr<Database>, t: ptr<TriggerStmt>) -> i32 {
         }
         parser_free(&vp)
     }
-    # persist the catalog row ["trigger", name, tbl_name, sql, body]
-    let mut sv: ptr<Value> = valarr_alloc(5)
-    let mut tb: array<u8, 16> = []
-    buf_set_str(tb, 15, "trigger")
-    sv[0] = v_text(tb, 0, 7)
-    let nlen: i32 = buf_len(t[0].name.b)
-    sv[1] = v_text(t[0].name.b, 0, nlen)
-    let tlen: i32 = buf_len(t[0].table.b)
-    sv[2] = v_text(t[0].table.b, 0, tlen)
-    sv[3] = v_text(t[0].sql, 0, t[0].sql_len)
-    sv[4] = v_text(t[0].body, 0, t[0].body_len)
-    let mut srec: array<u8, 4096> = []
-    let sl: i32 = record_encode(sv, 5, srec, 4096)
-    mem_free(sv as ptr<void>)
-    if sl < 0 {
-        db_set_err(db, "schema record too large")
-        return 1
+    # a trigger's schema: TEMP keyword / temp. prefix, or the target table's
+    # schema (a trigger on a temp table is a temp trigger)
+    let mut is_temp: i32 = t[0].schema == SCHEMA_TEMP
+    if ti >= 0 and db[0].tables[ti].temp == 1 {
+        is_temp = 1
+    } elif is_view >= 0 and db[0].views[is_view].temp == 1 {
+        is_temp = 1
     }
-    let sr: i32 = btree_insert(&db[0].file, 1, db[0].seq, srec, sl)
-    if sr < 0 {
-        db_set_err(db, "schema write failed")
-        return 1
+    # persist the catalog row ["trigger", name, tbl_name, sql, body] for
+    # main triggers only
+    if is_temp == 0 {
+        let mut sv: ptr<Value> = valarr_alloc(5)
+        let mut tb: array<u8, 16> = []
+        buf_set_str(tb, 15, "trigger")
+        sv[0] = v_text(tb, 0, 7)
+        let nlen: i32 = buf_len(t[0].name.b)
+        sv[1] = v_text(t[0].name.b, 0, nlen)
+        let tlen: i32 = buf_len(t[0].table.b)
+        sv[2] = v_text(t[0].table.b, 0, tlen)
+        sv[3] = v_text(t[0].sql, 0, t[0].sql_len)
+        sv[4] = v_text(t[0].body, 0, t[0].body_len)
+        let mut srec: array<u8, 4096> = []
+        let sl: i32 = record_encode(sv, 5, srec, 4096)
+        mem_free(sv as ptr<void>)
+        if sl < 0 {
+            db_set_err(db, "schema record too large")
+            return 1
+        }
+        let sr: i32 = btree_insert(&db[0].file, 1, db[0].seq, srec, sl)
+        if sr < 0 {
+            db_set_err(db, "schema write failed")
+            return 1
+        }
+        db[0].seq = db[0].seq + 1
     }
-    db[0].seq = db[0].seq + 1
     # in-memory trigger entry (owns copies of the sql / body buffers)
     trigarr_grow(db, db[0].trigger_count + 1)
     buf_set_str(db[0].triggers[db[0].trigger_count].name.b, 127, "")
     buf_copy(db[0].triggers[db[0].trigger_count].name.b, 127, t[0].name.b, 128)
     buf_set_str(db[0].triggers[db[0].trigger_count].tbl_name.b, 127, "")
     buf_copy(db[0].triggers[db[0].trigger_count].tbl_name.b, 127, t[0].table.b, 128)
+    db[0].triggers[db[0].trigger_count].temp = is_temp
     let sb: ptr<u8> = malloc((t[0].sql_len + 1) as i64) as ptr<u8>
     let mut k: i32 = 0
     while k < t[0].sql_len {
@@ -7961,15 +8084,20 @@ function exec_create_trigger(db: ptr<Database>, t: ptr<TriggerStmt>) -> i32 {
     sb[t[0].sql_len] = 0
     db[0].triggers[db[0].trigger_count].sql = sb
     db[0].triggers[db[0].trigger_count].sql_len = t[0].sql_len
-    db[0].triggers[db[0].trigger_count].schema_rowid = db[0].seq - 1
+    if is_temp == 0 {
+        db[0].triggers[db[0].trigger_count].schema_rowid = db[0].seq - 1
+    } else {
+        db[0].triggers[db[0].trigger_count].schema_rowid = 0
+    }
     db[0].triggers[db[0].trigger_count].running = 0
     db[0].trigger_count = db[0].trigger_count + 1
     return 0
 }
 
-# DROP TRIGGER name — removes the in-memory entry and its page-1 catalog row
+# DROP TRIGGER [IF EXISTS] [schema.]name — removes the in-memory entry and
+# its page-1 catalog row (temp triggers have no catalog row)
 function exec_drop_trigger(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
-    let gi: i32 = find_trigger(db, d[0].table.b)
+    let gi: i32 = find_trigger_sc(db, d[0].table.b, d[0].schema)
     if gi < 0 {
         if d[0].if_not_exists == 1 {
             return 0
@@ -7977,7 +8105,9 @@ function exec_drop_trigger(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         db_set_err(db, "no such trigger")
         return 1
     }
-    btree_delete(&db[0].file, 1, db[0].triggers[gi].schema_rowid)
+    if db[0].triggers[gi].temp == 0 {
+        btree_delete(&db[0].file, 1, db[0].triggers[gi].schema_rowid)
+    }
     mem_free(db[0].triggers[gi].sql as ptr<void>)
     db[0].triggers[gi].sql = null
     db[0].triggers[gi].sql_len = 0
@@ -7987,7 +8117,7 @@ function exec_drop_trigger(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         i = i + 1
     }
     db[0].trigger_count = db[0].trigger_count - 1
-    db[0].triggers[db[0].trigger_count] = Trigger { name: NameBuf { b: [] }, tbl_name: NameBuf { b: [] }, sql: null, sql_len: 0, schema_rowid: 0, running: 0 }
+    db[0].triggers[db[0].trigger_count] = Trigger { name: NameBuf { b: [] }, tbl_name: NameBuf { b: [] }, temp: 0, sql: null, sql_len: 0, schema_rowid: 0, running: 0 }
     return 0
 }
 
@@ -8026,7 +8156,7 @@ function exec_insert_view(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt
     if materialize_view(db, p, ins[0].table.b) != 0 {
         return 1
     }
-    let ti: i32 = find_table(db, ins[0].table.b)
+    let ti: i32 = find_table_sc(db, ins[0].table.b, ins[0].schema)
     if ti < 0 {
         db_set_err(db, "no such table")
         return 1
@@ -8122,7 +8252,7 @@ function exec_update_view(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>)
     if materialize_view(db, p, u[0].table.b) != 0 {
         return 1
     }
-    let ti: i32 = find_table(db, u[0].table.b)
+    let ti: i32 = find_table_sc(db, u[0].table.b, u[0].schema)
     if ti < 0 {
         db_set_err(db, "no such table")
         return 1
@@ -8195,7 +8325,7 @@ function exec_delete_view(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>)
     if materialize_view(db, p, d[0].table.b) != 0 {
         return 1
     }
-    let ti: i32 = find_table(db, d[0].table.b)
+    let ti: i32 = find_table_sc(db, d[0].table.b, d[0].schema)
     if ti < 0 {
         db_set_err(db, "no such table")
         return 1
@@ -8578,22 +8708,34 @@ function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> 
     }
     let mut sm: NameBuf = NameBuf { b: [] }
     buf_set_str(sm.b, 127, "sqlite_master")
+    let mut stm: NameBuf = NameBuf { b: [] }
+    buf_set_str(stm.b, 127, "sqlite_temp_master")
     let mut f: i32 = 0
     while f < sel.from_count {
+        let mut fsch: i32 = SCHEMA_ANY
+        if sel.from_schema != null {
+            fsch = sel.from_schema[f]
+        }
         if sel.from_subq[f] >= 0 {
             if materialize_one(db, p, sel.from_tables[f].b, p[0].subs[sel.from_subq[f]], sel, 0 - 1) != 0 {
                 return 1
             }
-        } elif find_view(db, sel.from_tables[f].b) >= 0 {
+        } elif find_view_sc(db, sel.from_tables[f].b, fsch) >= 0 {
             # a plain FROM name that is a view: run it into a temp table so
             # resolution finds it (view-of-view chains recurse here)
             if materialize_view(db, p, sel.from_tables[f].b) != 0 {
                 return 1
             }
-        } elif find_table(db, sel.from_tables[f].b) < 0 and
+        } elif find_table_sc(db, sel.from_tables[f].b, fsch) < 0 and
               buf_eq_ci(sel.from_tables[f].b, sm.b) == 1 {
             # sqlite_master is a pseudo-table built from the catalog
-            if db_temp_make_schema(db, p) < 0 {
+            if db_temp_make_schema(db, p, 0) < 0 {
+                return 1
+            }
+        } elif find_table_sc(db, sel.from_tables[f].b, fsch) < 0 and
+              buf_eq_ci(sel.from_tables[f].b, stm.b) == 1 {
+            # sqlite_temp_master lists only connection TEMP objects
+            if db_temp_make_schema(db, p, 1) < 0 {
                 return 1
             }
         }
@@ -8639,6 +8781,9 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
             } else {
                 pager_begin_tx(&db[0].file)
                 db[0].txn = 1
+                # temp tables are in-memory, so the rollback journal cannot
+                # undo them — snapshot them for a full-transaction ROLLBACK
+                temp_snap_take(db, &db[0].tx_snap)
             }
         } elif s.kind == ST_COMMIT {
             if db[0].txn == 0 {
@@ -8647,6 +8792,8 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
             } else {
                 pager_commit(&db[0].file)
                 db[0].txn = 0
+                temp_snap_discard(db, &db[0].tx_snap)
+                temp_snap_discard(db, &db[0].stmt_snap)
             }
         } elif s.kind == ST_ROLLBACK {
             if db[0].txn == 0 {
@@ -8656,6 +8803,8 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 pager_rollback(&db[0].file)
                 db[0].txn = 0
                 db_reload(db)
+                temp_snap_restore(db, &db[0].tx_snap)
+                temp_snap_discard(db, &db[0].stmt_snap)
             }
         } else {
             # temp tables (CTE / FROM-subquery materializations) live only for
@@ -8671,35 +8820,47 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 # resolutions: rc 2 = OR FAIL (keep prior tuples of this
                 # statement), rc 3 = OR ROLLBACK (abort the whole tx).
                 let sp: i32 = pager_stmt_begin(&db[0].file)
+                temp_snap_take(db, &db[0].stmt_snap)
                 rc = exec_stmt(db, p, &s, res, nres, mode)
                 if rc == 3 {
                     pager_rollback(&db[0].file)
                     db[0].txn = 0
                     db_reload(db)
+                    temp_snap_restore(db, &db[0].tx_snap)
+                    temp_snap_discard(db, &db[0].stmt_snap)
                     rc = 1
                 } elif rc == 2 {
+                    temp_snap_discard(db, &db[0].stmt_snap)
                     rc = 1
                 } elif rc != 0 {
                     pager_stmt_rollback(&db[0].file, sp)
                     db_reload(db)
+                    temp_snap_restore(db, &db[0].stmt_snap)
+                } else {
+                    temp_snap_discard(db, &db[0].stmt_snap)
                 }
             } elif is_write == 1 {
                 # autocommit: an implicit transaction around the statement
                 pager_begin_tx(&db[0].file)
+                temp_snap_take(db, &db[0].stmt_snap)
                 rc = exec_stmt(db, p, &s, res, nres, mode)
                 if rc == 3 {
                     pager_rollback(&db[0].file)
                     db_reload(db)
+                    temp_snap_restore(db, &db[0].stmt_snap)
                     rc = 1
                 } elif rc == 2 {
                     # OR FAIL: commit the partial statement, report the error
                     pager_commit(&db[0].file)
+                    temp_snap_discard(db, &db[0].stmt_snap)
                     rc = 1
                 } elif rc != 0 {
                     pager_rollback(&db[0].file)
                     db_reload(db)
+                    temp_snap_restore(db, &db[0].stmt_snap)
                 } else {
                     pager_commit(&db[0].file)
+                    temp_snap_discard(db, &db[0].stmt_snap)
                 }
             } else {
                 # SELECT: never writes pages, no journaling needed
@@ -8864,6 +9025,9 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].select.from_tables as ptr<void>)
     s[0].select.from_tables = null
     s[0].select.from_cap = 0
+    mem_free(s[0].select.from_schema as ptr<void>)
+    s[0].select.from_schema = null
+    s[0].select.from_schema_cap = 0
     mem_free(s[0].select.group_exprs as ptr<void>)
     s[0].select.group_exprs = null
     s[0].select.group_cap = 0
@@ -8926,14 +9090,15 @@ export function zero_stmt() -> Stmt {
     return Stmt {
         kind: 0,
         create: CreateStmt {
-            table: NameBuf { b: [] }, col_count: 0, cols: null, col_cap: 0,
+            table: NameBuf { b: [] }, schema: SCHEMA_MAIN, if_not_exists: 0,
+            col_count: 0, cols: null, col_cap: 0,
             tbl_pk_count: 0, tbl_pk: null, tbl_pk_cap: 0,
             uq_count: 0, uq_flat: null, uq_flat_count: 0, uq_flat_cap: 0,
             uq_offs: null, uq_offs_cap: 0,
             check_count: 0, checks: null, checks_cap: 0
         },
         insert: InsertStmt {
-            table: NameBuf { b: [] }, col_count: 0, colnames: null, col_cap: 0,
+            table: NameBuf { b: [] }, schema: SCHEMA_ANY, col_count: 0, colnames: null, col_cap: 0,
             val_count: 0, vals: null, val_cap: 0,
             tuple_count: 0, tuple_offs: null, tuple_cap: 0,
             src_sub: 0 - 1, is_default_values: 0,
@@ -8950,6 +9115,7 @@ export function zero_stmt() -> Stmt {
         },
         select: SelectStmt {
             col_count: 0, cols: null, col_cap: 0, from_count: 0, from_tables: null, from_cap: 0,
+            from_schema: null, from_schema_cap: 0,
             from_subq: null, from_subq_cap: 0, has_from: 0, has_where: 0, where_expr: 0,
             has_group: 0, group_count: 0, group_exprs: null, group_cap: 0,
             has_having: 0, having_expr: 0,
@@ -8958,9 +9124,9 @@ export function zero_stmt() -> Stmt {
             cte_count: 0, cte_names: null, cte_subs: null, cte_cap: 0, cte_subs_cap: 0,
             set_count: 0, set_ops: null, set_ops_cap: 0, set_subs: null, set_subs_cap: 0
         },
-        drop: DropStmt { table: NameBuf { b: [] }, if_not_exists: 0 },
+        drop: DropStmt { table: NameBuf { b: [] }, schema: SCHEMA_ANY, if_not_exists: 0 },
         update: UpdateStmt {
-            table: NameBuf { b: [] }, col_count: 0, colnames: null, exprs: null, col_cap: 0,
+            table: NameBuf { b: [] }, schema: SCHEMA_ANY, col_count: 0, colnames: null, exprs: null, col_cap: 0,
             has_where: 0, where_expr: 0,
             ret: RetClause {
                 has: 0, star: 0, count: 0, exprs: null, alias: null, cap: 0,
@@ -8969,7 +9135,7 @@ export function zero_stmt() -> Stmt {
                 has_offset: 0, offset: 0
             }
         },
-        delete: DeleteStmt { table: NameBuf { b: [] }, has_where: 0, where_expr: 0,
+        delete: DeleteStmt { table: NameBuf { b: [] }, schema: SCHEMA_ANY, has_where: 0, where_expr: 0,
             ret: RetClause {
                 has: 0, star: 0, count: 0, exprs: null, alias: null, cap: 0,
                 has_order: 0, order_count: 0, order_exprs: null,
@@ -8978,13 +9144,14 @@ export function zero_stmt() -> Stmt {
             }
         },
         create_index: CreateIndexStmt {
-            name: NameBuf { b: [] }, table: NameBuf { b: [] },
+            name: NameBuf { b: [] }, schema: SCHEMA_MAIN, if_not_exists: 0,
+            table: NameBuf { b: [] },
             col_count: 0, cols: null, col_cap: 0, unique: 0
         },
-        drop_index: DropIndexStmt { name: NameBuf { b: [] } },
-        create_view: CreateViewStmt { name: NameBuf { b: [] }, sql_len: 0, sql: null },
+        drop_index: DropIndexStmt { name: NameBuf { b: [] }, schema: SCHEMA_ANY, if_not_exists: 0 },
+        create_view: CreateViewStmt { name: NameBuf { b: [] }, schema: SCHEMA_MAIN, if_not_exists: 0, sql_len: 0, sql: null },
         alter: AlterStmt {
-            table: NameBuf { b: [] }, op: 0,
+            table: NameBuf { b: [] }, schema: SCHEMA_ANY, op: 0,
             new_name: NameBuf { b: [] }, old_col: NameBuf { b: [] },
             col: ColDef {
                 name: NameBuf { b: [] }, aff: 0, pk: 0, notnull: 0,
@@ -8993,7 +9160,7 @@ export function zero_stmt() -> Stmt {
             chk: NameBuf { b: [] }
         },
         trigger: TriggerStmt {
-            name: NameBuf { b: [] }, table: NameBuf { b: [] },
+            name: NameBuf { b: [] }, schema: SCHEMA_MAIN, table: NameBuf { b: [] },
             timing: 0, event: 0, of_count: 0, of_cols: null, of_cap: 0,
             has_when: 0, when_expr: 0, if_not_exists: 0, sql: null, sql_len: 0,
             body: null, body_len: 0
