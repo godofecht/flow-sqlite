@@ -1527,6 +1527,43 @@ function corr_scope_lookup(p: ptr<Parser>, db: ptr<Database>, tabname: ptr<u8>, 
 
 export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, aliases: ptr<NameBuf>, eidx: i32) -> i32 {
     let e: Expr = p[0].arena[eidx]
+    # TRUE/FALSE weak keyword (op marker 1, colname = token text): an
+    # unqualified column with that name in scope wins over the literal 1/0,
+    # like SQLite's TK_TRUE/TK_FALSE resolution
+    if e.kind == EX_LITERAL and e.op == 1 {
+        if e.tabname.b[0] == 0 and e.colname.b[0] != 0 and ntis > 0 {
+            let mut matches: i32 = 0
+            let mut mt: i32 = 0 - 1
+            let mut mcol: i32 = 0 - 1
+            let mut ti2: i32 = 0
+            while ti2 < ntis {
+                let mut k2: i32 = 0
+                while k2 < db[0].tables[tis[ti2]].col_count {
+                    if buf_eq_ci(e.colname.b, db[0].tables[tis[ti2]].cols[k2].name.b) == 1 {
+                        matches = matches + 1
+                        mt = ti2
+                        mcol = k2
+                    }
+                    k2 = k2 + 1
+                }
+                ti2 = ti2 + 1
+            }
+            if matches == 1 {
+                p[0].arena[eidx].kind = EX_COLUMN
+                p[0].arena[eidx].col = bases[mt] + mcol
+                p[0].arena[eidx].op = db[0].tables[tis[mt]].cols[mcol].aff
+                p[0].arena[eidx].ti = 0
+                return 0
+            }
+            if matches > 1 {
+                db_set_err(db, "ambiguous column name")
+                return 1
+            }
+        }
+        # no in-scope column: keep the literal 1/0 and clear the marker
+        p[0].arena[eidx].op = 0
+        return 0
+    }
     if e.kind == EX_COLUMN {
         let mut t: i32 = 0 - 1
         let mut col: i32 = 0 - 1

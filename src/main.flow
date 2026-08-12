@@ -1970,6 +1970,71 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "SELECT v FILTER (WHERE v > 1) FROM m19", "filter on non-agg rejected")
 
+    # ---- milestone 20: UPSERT (ON CONFLICT) + INSERT ... SELECT ----
+    db_exec(dbp, "CREATE TABLE m20u(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "INSERT INTO m20u VALUES (1,'one'),(2,'two');")
+    db_exec(dbp, "INSERT INTO m20u VALUES (1,'uno') ON CONFLICT DO NOTHING;")
+    db_exec(dbp, "INSERT INTO m20u VALUES (1,'uno') ON CONFLICT(a) DO UPDATE SET b = excluded.b;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m20u", 2, "upsert do nothing + do update")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m20u WHERE a = 1", "uno", "upsert do update value")
+    # multi-tuple upsert: DO UPDATE on every conflicting tuple
+    db_exec(dbp, "CREATE TABLE m20t(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "INSERT INTO m20t VALUES (1,'one'),(2,'two');")
+    db_exec(dbp, "INSERT INTO m20t VALUES (1,'uno'),(2,'dos') ON CONFLICT DO UPDATE SET b = excluded.b WHERE excluded.b > 'one';")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m20t WHERE a = 1", "uno", "upsert multi-tuple update")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m20t WHERE a = 2", "two", "upsert multi-tuple gate skips")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m20u WHERE a = 2", "two", "upsert do nothing keeps row")
+    # WHERE references the old row; expressions over excluded
+    db_exec(dbp, "CREATE TABLE m20w(a INTEGER PRIMARY KEY, b INTEGER);")
+    db_exec(dbp, "INSERT INTO m20w VALUES (1,10);")
+    db_exec(dbp, "INSERT INTO m20w VALUES (1,99) ON CONFLICT(a) DO UPDATE SET b = 42 WHERE m20w.b = 10;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT b FROM m20w WHERE a = 1", 42, "upsert where old row")
+    db_exec(dbp, "CREATE TABLE m20e(a INTEGER PRIMARY KEY, b INTEGER);")
+    db_exec(dbp, "INSERT INTO m20e VALUES (1,5);")
+    db_exec(dbp, "INSERT INTO m20e VALUES (1,7) ON CONFLICT(a) DO UPDATE SET b = excluded.b + 100;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT b FROM m20e WHERE a = 1", 107, "upsert excluded expr")
+    # ON CONFLICT takes precedence over INSERT OR REPLACE
+    db_exec(dbp, "CREATE TABLE m20r(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "INSERT INTO m20r VALUES (1,'x');")
+    db_exec(dbp, "INSERT OR REPLACE INTO m20r VALUES (1,'y') ON CONFLICT(a) DO UPDATE SET b = 'z';")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m20r WHERE a = 1", "z", "upsert over or-replace")
+    # INSERT ... SELECT: plain, reordered columns, GROUP BY, + ON CONFLICT
+    db_exec(dbp, "CREATE TABLE m20s(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "INSERT INTO m20s VALUES (1,'x'),(2,'y');")
+    db_exec(dbp, "CREATE TABLE m20d(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "INSERT INTO m20d VALUES (2,'old');")
+    db_exec(dbp, "INSERT INTO m20d SELECT a, b FROM m20s WHERE true ON CONFLICT(a) DO UPDATE SET b = excluded.b;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m20d", 2, "insert-select upsert count")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m20d WHERE a = 2", "y", "insert-select upsert row updated")
+    db_exec(dbp, "CREATE TABLE m20g(a TEXT, n INTEGER);")
+    db_exec(dbp, "INSERT INTO m20g SELECT b, count(*) FROM m20s GROUP BY b;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m20g", 2, "insert-select group by")
+    # TRUE/FALSE weak keywords
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m20u WHERE true", 2, "true keyword where")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m20u WHERE false", 0, "false keyword where")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT true", 1, "true literal")
+    # upsert errors
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m20u VALUES (1,'x') ON CONFLICT(zzz) DO NOTHING", "no such column")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m20u SELECT * FROM m20u ON CONFLICT DO NOTHING", "bare-from quirk")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m20u(a) SELECT 1, 2", "wrong number of values")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

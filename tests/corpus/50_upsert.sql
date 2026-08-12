@@ -1,0 +1,96 @@
+-- UPSERT (milestone 20): ON CONFLICT DO NOTHING / DO UPDATE with conflict
+-- targets and the excluded. pseudo-table, INSERT ... SELECT sources, and
+-- SQLite's bare-FROM parse quirk — byte-for-byte vs sqlite3.
+CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO t1 VALUES (1,'one');
+-- DO NOTHING without a target
+INSERT INTO t1 VALUES (1,'uno') ON CONFLICT DO NOTHING;
+SELECT * FROM t1;
+-- DO UPDATE with a target, excluded.b reads the candidate
+INSERT INTO t1 VALUES (1,'uno') ON CONFLICT(a) DO UPDATE SET b = excluded.b;
+SELECT * FROM t1;
+-- multi-tuple upsert: each tuple folds its own excluded values
+CREATE TABLE t2(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO t2 VALUES (1,'one'),(2,'two');
+INSERT INTO t2 VALUES (1,'uno'),(2,'dos') ON CONFLICT DO UPDATE SET b = excluded.b WHERE excluded.b > 'one';
+SELECT * FROM t2;
+-- composite PK target; DO NOTHING on the second insert
+CREATE TABLE t3(a INTEGER, b INTEGER, c TEXT, PRIMARY KEY (a,b));
+INSERT INTO t3 VALUES (1,1,'x');
+INSERT INTO t3 VALUES (1,1,'y') ON CONFLICT(a,b) DO UPDATE SET c = excluded.c;
+INSERT INTO t3 VALUES (1,2,'z') ON CONFLICT(a,b) DO NOTHING;
+SELECT * FROM t3;
+-- a unique index as the conflict target
+CREATE TABLE t4(a INTEGER, b TEXT);
+CREATE UNIQUE INDEX t4_a ON t4(a);
+INSERT INTO t4 VALUES (1,'one');
+INSERT INTO t4 VALUES (1,'uno') ON CONFLICT(a) DO UPDATE SET b = excluded.b;
+SELECT * FROM t4;
+-- expressions over excluded; WHERE references the OLD row (t2.b)
+CREATE TABLE t5(a INTEGER PRIMARY KEY, b INTEGER);
+INSERT INTO t5 VALUES (1,10);
+INSERT INTO t5 VALUES (1,99) ON CONFLICT(a) DO UPDATE SET b = excluded.b + 100 WHERE t5.b = 10;
+SELECT * FROM t5;
+-- RETURNING reflects the UPDATED row
+CREATE TABLE t6(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO t6 VALUES (1,'x');
+INSERT INTO t6 VALUES (1,'y') ON CONFLICT(a) DO UPDATE SET b = excluded.b RETURNING a, b;
+SELECT * FROM t6;
+-- ON CONFLICT takes precedence over INSERT OR REPLACE / OR IGNORE
+CREATE TABLE t7(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO t7 VALUES (1,'x');
+INSERT OR REPLACE INTO t7 VALUES (1,'y') ON CONFLICT(a) DO UPDATE SET b = 'z';
+INSERT OR IGNORE INTO t7 VALUES (1,'w') ON CONFLICT(a) DO UPDATE SET b = 'q';
+SELECT * FROM t7;
+-- INSERT ... SELECT basics: star, reordered column list, WHERE, ORDER/LIMIT
+CREATE TABLE src(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO src VALUES (1,'x'),(2,'y'),(3,'z');
+CREATE TABLE dst(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO dst SELECT * FROM src;
+SELECT * FROM dst ORDER BY a;
+CREATE TABLE dst2(a INTEGER, b TEXT);
+INSERT INTO dst2(b, a) SELECT b, a FROM src WHERE a >= 2;
+SELECT * FROM dst2 ORDER BY a;
+CREATE TABLE dst5(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO dst5 SELECT a, b FROM src ORDER BY a DESC LIMIT 2;
+SELECT * FROM dst5 ORDER BY a;
+-- INSERT ... SELECT with GROUP BY + aggregate and with UNION
+CREATE TABLE dst6(a INTEGER, n INTEGER);
+INSERT INTO dst6 SELECT b, count(*) FROM src GROUP BY b;
+SELECT * FROM dst6 ORDER BY a;
+CREATE TABLE dst7(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO dst7 SELECT a, b FROM src UNION SELECT 10, 'ten';
+SELECT * FROM dst7 ORDER BY a;
+-- INSERT ... SELECT + ON CONFLICT: a WHERE clause disambiguates the parse
+CREATE TABLE dst3(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO dst3 VALUES (1,'keep');
+INSERT INTO dst3 SELECT * FROM src WHERE true ON CONFLICT DO NOTHING;
+SELECT * FROM dst3 ORDER BY a;
+INSERT INTO dst3 SELECT * FROM src WHERE true ON CONFLICT DO NOTHING;
+SELECT * FROM dst3 ORDER BY a;
+CREATE TABLE dst4(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO dst4 VALUES (2,'old');
+INSERT INTO dst4 SELECT a, b FROM src WHERE true ON CONFLICT(a) DO UPDATE SET b = excluded.b;
+SELECT * FROM dst4 ORDER BY a;
+-- parse errors: bare-FROM source + ON CONFLICT (SQLite's documented quirk),
+-- bad targets, DO UPDATE without any unique constraint
+INSERT INTO dst4 SELECT * FROM src ON CONFLICT DO NOTHING;
+INSERT INTO dst4 VALUES (1,'x') ON CONFLICT(zzz) DO NOTHING;
+CREATE TABLE nopk(x INTEGER);
+INSERT INTO nopk VALUES (1) ON CONFLICT DO UPDATE SET x = 2;
+-- width mismatches (both forms)
+CREATE TABLE w(a INTEGER, b TEXT);
+INSERT INTO w(a) SELECT 1, 'x';
+INSERT INTO w SELECT 1;
+-- unmatched target falls through to the constraint error
+CREATE TABLE t8(a INTEGER PRIMARY KEY, b TEXT UNIQUE);
+INSERT INTO t8 VALUES (1,'x');
+INSERT INTO t8 VALUES (1,'z') ON CONFLICT(b) DO NOTHING;
+INSERT INTO t8 VALUES (2,'x') ON CONFLICT(a) DO NOTHING;
+-- TRUE/FALSE weak keywords
+SELECT true, false;
+SELECT x FROM (SELECT true x) WHERE true;
+CREATE TABLE tf(y INTEGER);
+INSERT INTO tf VALUES (1);
+SELECT y FROM tf WHERE false;
+SELECT y FROM tf WHERE true;

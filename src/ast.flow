@@ -316,6 +316,8 @@ export struct InsertStmt {
     tuple_count: i32,      # number of VALUE tuples (0 for DEFAULT VALUES)
     tuple_offs: ptr<i32>,  # start offset of each tuple (tuple i spans
     tuple_cap: i32,        #   vals[offs[i] .. offs[i+1]) — one per tuple + 1)
+    src_sub: i32,          # INSERT ... SELECT: Parser.subs index of the source
+                           # SELECT (-1 = VALUES / DEFAULT VALUES source)
     is_default_values: i32, # INSERT ... DEFAULT VALUES
     or_clause: i32,         # OR_NONE / OR_REPLACE / OR_IGNORE / OR_ABORT /
                             # OR_FAIL / OR_ROLLBACK
@@ -387,6 +389,11 @@ export struct SelectStmt {
     set_ops_cap: i32,
     set_subs: ptr<i32>,     # Parser.subs indices of arms 1..set_count
     set_subs_cap: i32,
+    from_bare: i32          # 1 if this select's last clause was a bare FROM
+                            # (no WHERE/GROUP/HAVING/WINDOW/ORDER/LIMIT after
+                            # it). SQLite's ON CONFLICT parse quirk: an
+                            # INSERT ... SELECT whose source ends in a bare
+                            # FROM rejects ON CONFLICT with "near DO".
     win_count: i32,         # WINDOW name AS (spec) definitions of this select
     win_names: ptr<NameBuf>,
     win_specs: ptr<WinSpec>,

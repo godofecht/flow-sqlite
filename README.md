@@ -130,6 +130,22 @@ fixed: `WINDOW` was being consumed as a FROM alias (added to
 `p_peek_is_alias`'s exclusion list) and the named-window merge omitted the
 partition copy. The corpus gained `49_named_windows.sql`; self-checks grew
 to 616.
+Milestone 20 (this tag): **UPSERT and INSERT ... SELECT** — `ON CONFLICT
+[target] DO NOTHING / DO UPDATE SET ... [WHERE ...]` with the `excluded.`
+pseudo-table, conflict-target validation (a target must exactly match a PK
+or UNIQUE constraint, prepare-time), SQLite's precedence (ON CONFLICT beats
+`INSERT OR REPLACE`/`OR IGNORE`), and correct per-tuple `excluded.` folding
+(a shared-arena mutation bug surfaced here: the fold is now unwound before
+each conflicting tuple). **INSERT ... SELECT** (with or without a column
+list) runs the source through the full SELECT machinery — joins, GROUP BY,
+aggregates, ORDER BY/LIMIT, UNION, windows — with SQLite's exact width
+mismatch messages (`<w> values for <n> columns` vs `table <t> has <n>
+columns but <w> values were supplied`) and the documented bare-FROM parse
+quirk (`INSERT ... SELECT * FROM t ON CONFLICT` is a syntax error unless a
+WHERE/GROUP/ORDER/LIMIT clause disambiguates). Also landed: **`TRUE`/`FALSE`
+weak keywords** (literal 1/0 that a same-named in-scope column overrides,
+exactly like SQLite). The corpus gained `50_upsert.sql`; self-checks grew
+to 633.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
@@ -271,8 +287,8 @@ original CREATE text; this engine does not).
 | Piece | Status |
 |-------|--------|
 | SQL lexer (`src/tokenizer.flow`) | ✅ words, numbers, strings (`''` escapes), operators (`<>`), `--` and `/* */` comments |
-| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON` + `LEFT/RIGHT/FULL [OUTER] JOIN .. ON`; **RETURNING** (expressions, aliases, `*`, ORDER BY/LIMIT on UPDATE/DELETE); **`UPDATE ... FROM`** (comma / INNER-JOIN-shaped multi-table targets, aliases); **row values** `(a,b)` as IN probes / list elements / comparison operands, desugared to per-column chains with SQLite's prepare errors; **`ALTER TABLE`**: `RENAME TO`, `ADD [COLUMN]`, `RENAME [COLUMN]`, `DROP [COLUMN]`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)`; **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW`; **window functions**: `OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE] frame)`, aggregate + ranking (`row_number`/`rank`/`dense_rank`/`ntile`/`cume_dist`/`percent_rank`) + value (`lag`/`lead`/`first_value`/`last_value`/`nth_value`) families, `NULLS FIRST/LAST`, bare (`AS`-less) aliases, the `WINDOW name AS (...)` clause with `OVER name` override rules, and `FILTER (WHERE ...)` on window + plain aggregates |
-| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; **RETURNING** for INSERT/UPDATE/DELETE (select-then-write two-phase for UPDATE/DELETE, LIMIT restricts the DML, scan-order emission); **UPDATE ... FROM** (joined-row evaluation for SET/WHERE, last-match-wins odometer, RETURNING target-only); **row-value IN** executed column-wise in both the VDBE fold and the tree walker; **ALTER TABLE** rewrites catalog rows + row records on disk (with backfill, index retarget/rename, and rowid-safe delete+reinsert row rewrites); SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement); **compound SELECTs** merge arm results left-to-right with sqlite-matching semantics; **views** expand to temp tables on reference; **window functions** run as a post-scan pass (partition → sort → frame → compute) over the selected rows, with the VDBE path kept for window-free SELECTs; named windows resolve via base+override merge; FILTER skips excluded rows |
+| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON` + `LEFT/RIGHT/FULL [OUTER] JOIN .. ON`; **RETURNING** (expressions, aliases, `*`, ORDER BY/LIMIT on UPDATE/DELETE); **`UPDATE ... FROM`** (comma / INNER-JOIN-shaped multi-table targets, aliases); **row values** `(a,b)` as IN probes / list elements / comparison operands, desugared to per-column chains with SQLite's prepare errors; **`ALTER TABLE`**: `RENAME TO`, `ADD [COLUMN]`, `RENAME [COLUMN]`, `DROP [COLUMN]`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH name AS (SELECT ...)`; **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW`; **window functions**: `OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE] frame)`, aggregate + ranking (`row_number`/`rank`/`dense_rank`/`ntile`/`cume_dist`/`percent_rank`) + value (`lag`/`lead`/`first_value`/`last_value`/`nth_value`) families, `NULLS FIRST/LAST`, bare (`AS`-less) aliases, the `WINDOW name AS (...)` clause with `OVER name` override rules, and `FILTER (WHERE ...)` on window + plain aggregates; **UPSERT**: `ON CONFLICT [(target)] DO NOTHING / DO UPDATE SET ... [WHERE ...]` with `excluded.*`; **`INSERT ... SELECT`** (column lists, stars, ORDER/LIMIT, GROUP BY, UNION, joins); `TRUE`/`FALSE` weak keywords |
+| Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; **RETURNING** for INSERT/UPDATE/DELETE (select-then-write two-phase for UPDATE/DELETE, LIMIT restricts the DML, scan-order emission); **UPDATE ... FROM** (joined-row evaluation for SET/WHERE, last-match-wins odometer, RETURNING target-only); **row-value IN** executed column-wise in both the VDBE fold and the tree walker; **ALTER TABLE** rewrites catalog rows + row records on disk (with backfill, index retarget/rename, and rowid-safe delete+reinsert row rewrites); SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement); **compound SELECTs** merge arm results left-to-right with sqlite-matching semantics; **views** expand to temp tables on reference; **window functions** run as a post-scan pass (partition → sort → frame → compute) over the selected rows, with the VDBE path kept for window-free SELECTs; named windows resolve via base+override merge; FILTER skips excluded rows; **upsert** runs DO UPDATE on the conflicting row with `excluded.*` folded per tuple and ON CONFLICT taking precedence over OR clauses; INSERT ... SELECT executes the source through the full SELECT pipeline (width-checked against the column list like SQLite) |
 | Value system (`src/value.flow`) | ✅ 5 storage classes, type affinity, comparison rules |
 | Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor |
 | **VDBE (`src/vdbe.flow`)** | ✅ AST → bytecode compiler + stack VM (`OP_Column`, `OP_IfNot`, `OP_AggStep`, `OP_ResultRow`, …), prepared execution, result-buffer sorter |
@@ -504,16 +520,19 @@ entire enclosing transaction (rc 3 propagates up through `db_run`).
 
 The upsert form `INSERT ... ON CONFLICT [(col, ...)] DO NOTHING` / `DO
 UPDATE SET col = expr, ... [WHERE cond]` reuses the UPDATE SET grammar and
-its expression evaluator: inside the SET and WHERE expressions, a column
-reference resolves to the *new* (proposed) value, and `excluded.col` names
-the conflicting row's columns — both are folded into a synthetic row before
-evaluation, so `b = b || '!'` concatenates the old value. The optional
-conflict target must name a PRIMARY KEY or UNIQUE constraint exactly — same
-columns, same order, same count — validated before the first row is
-processed, so `ON CONFLICT (a, b)` against a single-column PK errors with
-"ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
-before any write, exactly like SQLite. `OR IGNORE` combined with `DO
-UPDATE` follows SQLite: the upsert's DO UPDATE wins over the OR clause.
+its expression evaluator: inside the SET and WHERE expressions, an
+unqualified column reference reads the *existing* row, and `excluded.col`
+names the proposed row's columns — `excluded.*` is folded into a literal
+per conflicting tuple (unwound between tuples, so multi-tuple upserts see
+fresh values), so `b = excluded.b || '!'` appends to the new value. The
+optional conflict target must name a PRIMARY KEY or UNIQUE constraint
+exactly — same columns, same order, same count — validated before the first
+row is processed, so `ON CONFLICT (a, b)` against a single-column PK errors
+with "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE
+constraint" before any write, exactly like SQLite. `OR IGNORE` / `OR
+REPLACE` combined with `DO UPDATE` follow SQLite: the upsert clause wins
+over the OR clause. INSERT ... SELECT (milestone 20) runs the source through
+the full SELECT machinery and accepts the same trailing ON CONFLICT forms.
 
 ### Correlated subqueries (milestone 14)
 

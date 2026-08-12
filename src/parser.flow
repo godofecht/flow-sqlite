@@ -81,6 +81,10 @@ export struct Parser {
                         # parse_select stops at the next UNION/INTERSECT/EXCEPT
                         # (the outer loop consumes it), keeping chains
                         # left-associative
+    in_insert_select: i32,  # 1 while parsing the source SELECT of an
+                            # INSERT ... SELECT: parse_select's tail check then
+                            # allows a trailing ON (the ON CONFLICT clause),
+                            # and the from_bare quirk check applies
     allow_raise: i32,   # 1 while parsing a trigger body (RAISE() allowed)
     raise_kind: i32,    # RAISE_* set when a trigger-body RAISE() evaluates
     raise_msg: array<u8, 128>,  # optional RAISE(..., 'message') text
@@ -104,7 +108,7 @@ extern {
 # ============================================================================
 
 export function new_parser() -> Parser {
-    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, wins: null, wins_cap: 0, nwins: 0, win_vals: null, win_slot: null, win_alloc: 0, win_n: 0, win_m: 0, win_row: 0, db: null, compound_arm: 0, allow_raise: 0, raise_kind: 0, raise_msg: [], corr: null, corr_depth: 0, corr_cap: 0 }
+    let mut p: Parser = Parser { toks: null, tok_cap: 0, ntok: 0, pos: 0, ok: 1, arena: null, arena_cap: 0, nexpr: 0, err: [], sql: "", subs: null, subs_cap: 0, nsubs: 0, wins: null, wins_cap: 0, nwins: 0, win_vals: null, win_slot: null, win_alloc: 0, win_n: 0, win_m: 0, win_row: 0, db: null, compound_arm: 0, in_insert_select: 0, allow_raise: 0, raise_kind: 0, raise_msg: [], corr: null, corr_depth: 0, corr_cap: 0 }
     tokarr_grow(&p.toks, &p.tok_cap, 64)
     exparr_grow(&p.arena, &p.arena_cap, 64)
     return p
@@ -177,7 +181,7 @@ function zero_sub() -> SelectStmt {
         has_limit: 0, limit: 0, has_offset: 0, offset: 0, is_agg: 0,
         is_distinct: 0, cte_count: 0, cte_names: null, cte_subs: null,
         cte_cap: 0, cte_subs_cap: 0, set_count: 0, set_ops: null,
-        set_ops_cap: 0, set_subs: null, set_subs_cap: 0,
+        set_ops_cap: 0, set_subs: null, set_subs_cap: 0, from_bare: 0,
         win_count: 0, win_names: null, win_specs: null, win_cap: 0,
         win_specs_cap: 0
     }
@@ -266,6 +270,7 @@ export function parser_reset(p: ptr<Parser>) {
     p[0].err[0] = 0
     p[0].sql = ""
     p[0].compound_arm = 0
+    p[0].in_insert_select = 0
     p[0].allow_raise = 0
     p[0].raise_kind = 0
     p[0].raise_msg[0] = 0
@@ -1288,6 +1293,25 @@ function p_parse_primary(p: ptr<Parser>) -> i32 {
         let node: i32 = p_new_expr(p)
         p[0].arena[node].kind = EX_LITERAL
         p[0].arena[node].lit = v_null()
+        p_advance(p)
+        return node
+    }
+    # TRUE / FALSE are SQLite weak keywords: literal 1 / 0 in expression
+    # position, but a same-named column wins when one is in scope (resolved
+    # later in resolve_expr_cols_multi). The marker lives in op; colname holds
+    # the token text for the column lookup.
+    if p_kw(p, "TRUE") == 1 or p_kw(p, "FALSE") == 1 {
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_LITERAL
+        if p_kw(p, "TRUE") == 1 {
+            p[0].arena[node].lit = v_int(1)
+        } else {
+            p[0].arena[node].lit = v_int(0)
+        }
+        let mut tb: array<u8, 128> = []
+        tok_raw_copy(p[0].toks, p[0].pos, tb, 127)
+        buf_copy(p[0].arena[node].colname.b, 127, tb, 127)
+        p[0].arena[node].op = 1
         p_advance(p)
         return node
     }
@@ -4000,17 +4024,14 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
         return 1
     }
-    if p_accept_kw(p, "VALUES") == 0 {
-        p_set_err(p, "expected VALUES")
-        return 0
-    }
-    # one or more tuples: VALUES (v, ...), (v, ...), ...
-    let mut nvals: i32 = 0
-    while true {
-        if p_accept_op(p, "(") == 0 {
-            p_set_err(p, "expected (")
-            return 0
-        }
+    if p_accept_kw(p, "VALUES") == 1 {
+        # one or more tuples: VALUES (v, ...), (v, ...), ...
+        let mut nvals: i32 = 0
+        while true {
+            if p_accept_op(p, "(") == 0 {
+                p_set_err(p, "expected (")
+                return 0
+            }
         i32arr_grow(&s[0].insert.tuple_offs, &s[0].insert.tuple_cap, s[0].insert.tuple_count + 2)
         s[0].insert.tuple_offs[s[0].insert.tuple_count] = nvals
         while true {
@@ -4048,9 +4069,35 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
         break
     }
-    s[0].insert.val_count = nvals
+        s[0].insert.val_count = nvals
+    } elif p_kw(p, "SELECT") == 1 or p_kw(p, "WITH") == 1 {
+        # INSERT INTO t [cols] SELECT ... — the source select is parsed as a
+        # subquery body (so its FROM subqueries / CTEs materialize like any
+        # SELECT). parse_select's tail check allows a trailing ON only while
+        # in_insert_select is set, so the ON CONFLICT clause below parses.
+        p[0].in_insert_select = 1
+        let sidx: i32 = p_subquery_body(p)
+        p[0].in_insert_select = 0
+        if sidx < 0 {
+            return 0
+        }
+        s[0].insert.src_sub = sidx
+        s[0].insert.val_count = 0
+        s[0].insert.tuple_count = 0
+    } else {
+        p_set_err(p, "expected VALUES")
+        return 0
+    }
     # INSERT ... ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE ...]
     if p_accept_kw(p, "ON") == 1 {
+        # SQLite parser quirk: an INSERT ... SELECT whose source ends in a
+        # bare FROM rejects ON CONFLICT ("near DO: syntax error") — a
+        # WHERE/GROUP/ORDER/LIMIT clause is required to disambiguate. We
+        # match it via the select's from_bare flag.
+        if s[0].insert.src_sub >= 0 and p[0].subs[s[0].insert.src_sub].from_bare == 1 {
+            p_set_err(p, "syntax error")
+            return 0
+        }
         if p_accept_kw(p, "CONFLICT") == 0 {
             p_set_err(p, "expected CONFLICT")
             return 0
@@ -4339,6 +4386,10 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             }
             break
         }
+        # a bare FROM clause with no terminating clause after it: the SQLite
+        # ON CONFLICT parse quirk (INSERT ... SELECT ... ON CONFLICT fails
+        # with "near DO" unless WHERE/GROUP/ORDER/LIMIT/etc. disambiguate)
+        s[0].select.from_bare = 1
     }
     # SELECT * without FROM has nothing to expand (sqlite3: syntax error)
     if saw_star == 1 and s[0].select.has_from == 0 {
@@ -4346,6 +4397,7 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         return 0
     }
     if p_accept_kw(p, "WHERE") == 1 {
+        s[0].select.from_bare = 0
         let w: i32 = p_parse_expr(p, 0)
         if p[0].ok == 0 {
             return 0
@@ -4366,6 +4418,7 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     }
     # GROUP BY expr [, expr ...] [HAVING expr]
     if p_accept_kw(p, "GROUP") == 1 {
+        s[0].select.from_bare = 0
         if p_accept_kw(p, "BY") == 0 {
             p_set_err(p, "expected BY")
             return 0
@@ -4396,11 +4449,13 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     # WINDOW name AS (window-spec) [, ...] — named window definitions scoped
     # to this SELECT (sqlite: between GROUP BY/HAVING and ORDER BY)
     if p_accept_kw(p, "WINDOW") == 1 {
+        s[0].select.from_bare = 0
         if p_parse_window_clause(p, s) == 0 {
             return 0
         }
     }
     if p_accept_kw(p, "ORDER") == 1 {
+        s[0].select.from_bare = 0
         if p_accept_kw(p, "BY") == 0 {
             p_set_err(p, "expected BY")
             return 0
@@ -4430,6 +4485,7 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         s[0].select.has_order = 1
     }
     if p_accept_kw(p, "LIMIT") == 1 {
+        s[0].select.from_bare = 0
         let t: Token = p_peek(p)
         if t.kind == TK_NUMBER {
             let pnum: ptr<u8> = t.raw
@@ -4523,6 +4579,12 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         s[0].select.set_subs[s[0].select.set_count] = sidx
         s[0].select.set_count = s[0].select.set_count + 1
     }
+    # the ON CONFLICT quirk keyed off the LAST arm's bare-FROM state (the
+    # recursive arm parses above each set their own from_bare)
+    if s[0].select.set_count > 0 {
+        let la: SelectStmt = p[0].subs[s[0].select.set_subs[s[0].select.set_count - 1]]
+        s[0].select.from_bare = la.from_bare
+    }
     # only the LAST arm of a compound may carry ORDER BY / LIMIT (SQLite:
     # "ORDER BY clause should come after UNION not before" on earlier arms)
     let mut ai: i32 = 0
@@ -4551,6 +4613,11 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         tail_ok = 1
     }
     if p[0].compound_arm == 1 and (p_kw(p, "UNION") == 1 or p_kw(p, "INTERSECT") == 1 or p_kw(p, "EXCEPT") == 1) {
+        tail_ok = 1
+    }
+    # an INSERT ... SELECT source may be followed by ON CONFLICT (parsed by
+    # parse_insert); anywhere else a trailing ON is a syntax error
+    if p[0].in_insert_select == 1 and p_kw(p, "ON") == 1 {
         tail_ok = 1
     }
     if tail_ok == 0 {

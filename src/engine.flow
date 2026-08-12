@@ -9,7 +9,7 @@ import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_eq_ci, buf_set_str, buf_len,
     buf_copy, apply_affinity, aff_dominate, col_affinity, v_compare,
     v_truth, v_format, v_like, v_glob, v_cast, v_scalar_apply,
-    v_scalar_concat, TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT,
+    v_scalar_concat, fmt_i64, TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT,
     AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT
 }
 import sqlite.pager {
@@ -1692,11 +1692,67 @@ function fold_excluded(p: ptr<Parser>, db: ptr<Database>, ti: i32, eidx: i32, ex
     }
 }
 
+# reverse of fold_excluded: restore nodes the previous tuple's fold turned
+# into EX_LITERAL (fold preserves tabname/colname, so a literal with an
+# "excluded" qualifier is uniquely a folded reference). Called at the start of
+# every upsert run so the shared arena trees are back to EX_COLUMN form and
+# the new excluded row can be folded in — the fold would otherwise see stale
+# literals from the previous conflicting tuple (multi-tuple upserts).
+function unfold_excluded(p: ptr<Parser>, eidx: i32) {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_LITERAL and e.tabname.b[0] != 0 {
+        p[0].arena[eidx].kind = EX_COLUMN
+        return
+    }
+    if e.kind == EX_BINARY or e.kind == EX_CAST {
+        unfold_excluded(p, e.left)
+        unfold_excluded(p, e.right)
+    } elif e.kind == EX_UNARY {
+        unfold_excluded(p, e.right)
+    } elif e.kind == EX_FUNC {
+        if e.right >= 0 {
+            unfold_excluded(p, e.right)
+        }
+        if e.col >= 0 {
+            unfold_excluded(p, e.col)
+        }
+        if e.left >= 0 {
+            unfold_excluded(p, e.left)
+        }
+    } elif e.kind == EX_CASE {
+        if e.left >= 0 {
+            unfold_excluded(p, e.left)
+        }
+        if e.right >= 0 {
+            unfold_excluded(p, e.right)
+        }
+        if e.col >= 0 {
+            unfold_excluded(p, e.col)
+        }
+    } elif e.kind == EX_WHEN {
+        if e.left >= 0 {
+            unfold_excluded(p, e.left)
+        }
+        unfold_excluded(p, e.right)
+        unfold_excluded(p, e.col)
+    }
+}
+
 # ON CONFLICT DO UPDATE: rewrite the conflicting row with the SET list;
 # `excluded.<col>` reads the candidate row. WHERE-not-matched leaves the row
 # untouched. Returns 0 on success (1 on error).
 function upsert_run_update(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, ti: i32, ridx: i32, excl: Row) -> i32 {
     let ncols: i32 = db[0].tables[ti].col_count
+    # restore the trees folded by the previous conflicting tuple (see
+    # unfold_excluded); no-op on the first call
+    let mut ui: i32 = 0
+    while ui < ins[0].upd_count {
+        unfold_excluded(p, ins[0].upd_exprs[ui])
+        ui = ui + 1
+    }
+    if ins[0].has_upd_where == 1 {
+        unfold_excluded(p, ins[0].upd_where)
+    }
     let mut i: i32 = 0
     while i < ins[0].upd_count {
         fold_excluded(p, db, ti, ins[0].upd_exprs[i], excl)
@@ -2028,22 +2084,6 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, re
         db_set_err(db, "no such table")
         return 1
     }
-    # ON CONFLICT DO UPDATE without a target on a table with no unique
-    # constraint is a prepare-time error in SQLite
-    if ins[0].on_conflict == CONFLICT_UPDATE and ins[0].conf_count == 0 {
-        let mut has_uq: i32 = 0
-        let mut ki: i32 = 0
-        while ki < db[0].index_count {
-            if buf_eq_ci(db[0].indexes[ki].table.b, ins[0].table.b) == 1 and db[0].indexes[ki].unique == 1 {
-                has_uq = 1
-            }
-            ki = ki + 1
-        }
-        if has_uq == 0 {
-            db_set_err(db, "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
-            return 1
-        }
-    }
     let ncols: i32 = db[0].tables[ti].col_count
     # resolve the destination column for each provided value
     let mut map: ptr<i32> = i32arr_alloc(ncols)
@@ -2121,217 +2161,122 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, re
     let mut rkeys: ptr<Row> = null
     let mut rkeys_cap: i32 = 0
     let mut nrret: i32 = 0
-    # one candidate row per tuple (DEFAULT VALUES = a single all-default row)
-    let mut ntup: i32 = ins[0].tuple_count
-    if ntup < 1 {
-        ntup = 1
+    # INSERT ... SELECT: the source's output width must match the insert
+    # column list before any row is touched (like SQLite's prepare-time
+    # check). Star projections are expanded against the schema (the source
+    # select's col_count still counts a star as one). The error message
+    # differs by form: with an explicit column list it is "<w> values for
+    # <n> columns"; without, "table <t> has <n> columns but <w> values were
+    # supplied".
+    let mut srcbuf: ResultBuf = rbuf_new()
+    let mut nsrc: i32 = 0
+    if ins[0].src_sub >= 0 {
+        let ssel: SelectStmt = p[0].subs[ins[0].src_sub]
+        let mut sw: i32 = select_out_width(db, ssel)
+        # a source that returned rows is authoritative; the schema estimate
+        # is only a fallback for empty results (a star over a FROM subquery
+        # has no table yet at estimate time)
+        if exec_select_stmt(db, p, ssel, &srcbuf, &nsrc) != 0 {
+            rbuf_free(&srcbuf)
+            mem_free(map as ptr<void>)
+            return 1
+        }
+        if nsrc > 0 and srcbuf.rows[0].cap > 0 {
+            sw = srcbuf.rows[0].cap
+        }
+        if sw != nprov {
+            let tnm: string = ins[0].table.b
+            # the "for N columns" form counts the PROVIDED column list (or the
+            # table's full width without one), matching SQLite's message
+            let mut nb: array<u8, 96> = []
+            fmt_i64(nb, 96, nprov as i64)
+            let mut wb: array<u8, 96> = []
+            fmt_i64(wb, 96, sw as i64)
+            let ncs: string = nb
+            let wcs: string = wb
+            if ins[0].col_count > 0 {
+                db_set_err(db, wcs + " values for " + ncs + " columns")
+            } else {
+                db_set_err(db, "table " + tnm + " has " + ncs + " columns but " + wcs + " values were supplied")
+            }
+            rbuf_free(&srcbuf)
+            mem_free(map as ptr<void>)
+            return 1
+        }
+    }
+    # one candidate row per VALUES tuple (DEFAULT VALUES = a single
+    # all-default row); INSERT ... SELECT iterates the source rows below
+    let mut ntup: i32 = 0
+    if ins[0].src_sub < 0 {
+        ntup = ins[0].tuple_count
+        if ntup < 1 {
+            ntup = 1
+        }
     }
     let mut t: i32 = 0
     while t < ntup {
-        let base: i32 = 0
+        # materialize this tuple's values into a scratch array
+        let mut vals: ptr<Value> = valarr_alloc(nprov + 1)
         if ins[0].is_default_values == 0 {
-            base = ins[0].tuple_offs[t]
+            let base: i32 = ins[0].tuple_offs[t]
             if ins[0].tuple_offs[t + 1] - base != nprov {
                 db_set_err(db, "wrong number of values")
+                mem_free(vals as ptr<void>)
                 mem_free(map as ptr<void>)
                 return 1
             }
-        }
-        # start from every column's DEFAULT, then overlay the provided values
-        let mut row: Row = row_alloc(ncols)
-        let mut c0: i32 = 0
-        while c0 < ncols {
-            row.cells[c0] = default_value(db, ti, c0)
-            c0 = c0 + 1
-        }
-        let mut j: i32 = 0
-        while j < nprov {
-            let ci: i32 = map[j]
-            let aff: i32 = db[0].tables[ti].cols[ci].aff
-            let mut vv: Value = ins[0].vals[base + j]
-            if ins[0].val_exprs[base + j] >= 0 {
-                let eidx: i32 = ins[0].val_exprs[base + j]
-                # column refs in VALUES are only legal inside trigger bodies
-                # (folded to literals before execution); elsewhere they are
-                # "no such column" like SQLite
-                if expr_has_col(p, eidx) == 1 {
-                    db_set_err(db, "no such column")
-                    row_free(&row)
-                    mem_free(map as ptr<void>)
-                    return 1
-                }
-                vv = eval_expr(p, row, eidx)
-            }
-            row.cells[ci] = apply_affinity(vv, aff)
-            j = j + 1
-        }
-        # rowid: the INTEGER PRIMARY KEY alias takes the pk value; a NULL pk
-        # auto-assigns (before the NOT NULL pass, like SQLite)
-        if pk_idx >= 0 {
-            if row.cells[pk_idx].t == TYPE_NULL {
-                row.cells[pk_idx] = v_int(db[0].tables[ti].next_rowid)
-            }
-            if row.cells[pk_idx].t != TYPE_INTEGER {
-                db_set_err(db, "datatype mismatch")
-                row_free(&row)
-                mem_free(map as ptr<void>)
-                return 1
-            }
-            row.rowid = row.cells[pk_idx].i
-        } else {
-            row.rowid = db[0].tables[ti].next_rowid
-        }
-        # NOT NULL constraints
-        let mut k2: i32 = 0
-        while k2 < ncols {
-            if db[0].tables[ti].cols[k2].notnull == 1 and row.cells[k2].t == TYPE_NULL {
-                let cnm: string = db[0].tables[ti].cols[k2].name.b
-                let tnm: string = db[0].tables[ti].name.b
-                db_set_err(db, "NOT NULL constraint failed: " + tnm + "." + cnm)
-                row_free(&row)
-                mem_free(map as ptr<void>)
-                return 1
-            }
-            k2 = k2 + 1
-        }
-        # CHECK constraints (evaluated against the candidate row)
-        if check_row(db, ti, row) != 0 {
-            row_free(&row)
-            mem_free(map as ptr<void>)
-            return 1
-        }
-        # BEFORE INSERT triggers (constraints already passed; the rowid is
-        # assigned). RAISE(IGNORE) skips this tuple — the write never happens
-        # and AFTER triggers do not fire.
-        let mut zrow: Row = Row { cells: null, cap: 0, rowid: 0 }
-        let btrc: i32 = fire_triggers(db, ti, TRG_EV_INSERT, TRG_BEFORE, 1, row, 0, zrow, null, 0)
-        if btrc == RAISE_IGNORE {
-            row_free(&row)
-            t = t + 1
-            continue
-        }
-        if btrc != 0 {
-            row_free(&row)
-            mem_free(map as ptr<void>)
-            return btrc
-        }
-        # conflict resolution: rowid collision or unique-index key match
-        let mut ckind: i32 = 0
-        let mut cii: i32 = 0
-        let mut cridx: i32 = find_conflict(db, ti, row, &ckind, &cii)
-        if cridx >= 0 {
-            if ins[0].or_clause == OR_REPLACE {
-                # delete every conflicting row, then insert normally
-                while cridx >= 0 {
-                    if row_delete_at(db, ti, cridx) != 0 {
-                        row_free(&row)
+            let mut j: i32 = 0
+            while j < nprov {
+                vals[j] = ins[0].vals[base + j]
+                if ins[0].val_exprs[base + j] >= 0 {
+                    let eidx: i32 = ins[0].val_exprs[base + j]
+                    # column refs in VALUES are only legal inside trigger
+                    # bodies (folded to literals before execution); elsewhere
+                    # they are "no such column" like SQLite
+                    if expr_has_col(p, eidx) == 1 {
+                        db_set_err(db, "no such column")
+                        mem_free(vals as ptr<void>)
                         mem_free(map as ptr<void>)
-                        db_set_err(db, "delete failed")
                         return 1
                     }
-                    cridx = find_conflict(db, ti, row, &ckind, &cii)
+                    let mut r0: Row = row_alloc(0)
+                    vals[j] = eval_expr(p, r0, eidx)
+                    row_free(&r0)
                 }
-            } elif ins[0].or_clause == OR_IGNORE {
-                row_free(&row)
-                t = t + 1
-                continue
-            } elif ins[0].on_conflict == CONFLICT_NOTHING and conflict_matches_target(db, ins, ti, pk_idx, ckind, cii) == 1 {
-                row_free(&row)
-                t = t + 1
-                continue
-            } elif ins[0].on_conflict == CONFLICT_UPDATE and conflict_matches_target(db, ins, ti, pk_idx, ckind, cii) == 1 {
-                if upsert_run_update(db, p, ins, ti, cridx, row) != 0 {
-                    row_free(&row)
-                    mem_free(map as ptr<void>)
-                    return 1
-                }
-                # RETURNING on an upsert reflects the UPDATED row
-                if ins[0].ret.has == 1 {
-                    ret_collect(db, p, ti, ins[0].ret, db[0].tables[ti].rows[cridx], &rrows, &rrows_cap, &rkeys, &rkeys_cap, &nrret)
-                }
-                row_free(&row)
-                t = t + 1
-                continue
-            } else {
-                # default ABORT: fail the statement (the transaction machinery
-                # rolls back all tuples of this statement). FAIL keeps prior
-                # tuples; ROLLBACK aborts the whole transaction.
-                if ckind == 0 {
-                    let cnm2: string = db[0].tables[ti].cols[pk_idx].name.b
-                    let tnm2: string = db[0].tables[ti].name.b
-                    db_set_err(db, "UNIQUE constraint failed: " + tnm2 + "." + cnm2)
-                } else {
-                    idx_unique_err(db, ti, cii)
-                }
-                row_free(&row)
-                mem_free(map as ptr<void>)
-                if ins[0].or_clause == OR_FAIL {
-                    return 2
-                }
-                if ins[0].or_clause == OR_ROLLBACK {
-                    return 3
-                }
-                return 1
+                j = j + 1
             }
         }
-        # rowid allocation skips explicit high values (SQLite: next = max+1)
-        if row.rowid >= db[0].tables[ti].next_rowid {
-            db[0].tables[ti].next_rowid = row.rowid + 1
-        }
-        # persist the row: record-encode the cells and insert into the b-tree
-        let mut rec: array<u8, 4096> = []
-        let rl: i32 = record_encode(row.cells, ncols, rec, 4096)
-        if rl < 0 {
-            db_set_err(db, "row too large")
-            row_free(&row)
+        let rc: i32 = insert_row_core(db, p, ins, ti, map, nprov, vals, pk_idx, &rrows, &rrows_cap, &rkeys, &rkeys_cap, &nrret)
+        mem_free(vals as ptr<void>)
+        if rc != 0 {
+            rbuf_free(&srcbuf)
             mem_free(map as ptr<void>)
-            return 1
-        }
-        if db_insert_row(db, ti, row.rowid, rec, rl) != 0 {
-            row_free(&row)
-            mem_free(map as ptr<void>)
-            return 1
-        }
-        # keep the in-memory rows sorted by rowid: SQLite scans the b-tree in
-        # rowid order, so SELECT * returns rowid order, not insertion order
-        let n: i32 = db[0].tables[ti].row_count
-        let mut pos: i32 = n
-        while pos > 0 and db[0].tables[ti].rows[pos - 1].rowid > row.rowid {
-            pos = pos - 1
-        }
-        rowarr_grow(&db[0].tables[ti].rows, &db[0].tables[ti].row_cap, n + 1)
-        let mut sh: i32 = n
-        while sh > pos {
-            db[0].tables[ti].rows[sh] = db[0].tables[ti].rows[sh - 1]
-            sh = sh - 1
-        }
-        db[0].tables[ti].rows[pos] = row
-        db[0].tables[ti].row_count = n + 1
-        # maintain every index on the table (a unique violation fails the
-        # INSERT; the transaction machinery rolls back the row too)
-        let mut ki: i32 = 0
-        while ki < db[0].index_count {
-            if buf_eq_ci(db[0].indexes[ki].table.b, ins[0].table.b) == 1 {
-                if idx_maintain_insert(db, ti, ki, row) != 0 {
-                    mem_free(map as ptr<void>)
-                    return 1
-                }
-            }
-            ki = ki + 1
-        }
-        # AFTER INSERT triggers (the row is on disk and in memory now).
-        # RAISE(IGNORE) here is a no-op for the write — the row stays.
-        let atrc: i32 = fire_triggers(db, ti, TRG_EV_INSERT, TRG_AFTER, 1, row, 0, zrow, null, 0)
-        if atrc != 0 and atrc != RAISE_IGNORE {
-            mem_free(map as ptr<void>)
-            return atrc
-        }
-        # RETURNING output is computed after AFTER triggers (like SQLite)
-        if ins[0].ret.has == 1 {
-            ret_collect(db, p, ti, ins[0].ret, row, &rrows, &rrows_cap, &rkeys, &rkeys_cap, &nrret)
+            return rc
         }
         t = t + 1
     }
+    # INSERT ... SELECT: one candidate row per source row
+    if ins[0].src_sub >= 0 {
+        let mut r: i32 = 0
+        while r < nsrc {
+            let mut vals: ptr<Value> = valarr_alloc(nprov + 1)
+            let mut j2: i32 = 0
+            while j2 < nprov {
+                vals[j2] = srcbuf.rows[r].cells[j2]
+                j2 = j2 + 1
+            }
+            let rc: i32 = insert_row_core(db, p, ins, ti, map, nprov, vals, pk_idx, &rrows, &rrows_cap, &rkeys, &rkeys_cap, &nrret)
+            mem_free(vals as ptr<void>)
+            if rc != 0 {
+                rbuf_free(&srcbuf)
+                mem_free(map as ptr<void>)
+                return rc
+            }
+            r = r + 1
+        }
+        rbuf_free(&srcbuf)
+    }
+
     mem_free(map as ptr<void>)
     if ins[0].ret.has == 1 {
         ret_finish(db, p, ti, ins[0].ret, rrows, rkeys, nrret, res, nres, mode)
@@ -2343,6 +2288,213 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, re
         }
     } else {
         nres[0] = 0
+    }
+    return 0
+}
+
+# the expanded output width of a SELECT source for INSERT ... SELECT: one
+# per projection expression, plus each FROM table's column count per star
+# (unqualified * covers every FROM table, t.* only the named one — mirroring
+# star_range). FROM subqueries have no table yet at prepare time, so they
+# contribute 0 here; an executed source's first row is authoritative instead.
+function select_out_width(db: ptr<Database>, sel: SelectStmt) -> i32 {
+    let mut w: i32 = 0
+    let mut c: i32 = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 0 {
+            w = w + 1
+        } else {
+            let mut f: i32 = 0
+            while f < sel.from_count {
+                if sel.cols[c].star_tab.b[0] == 0 or buf_eq_ci(sel.cols[c].star_tab.b, sel.from_tables[f].b) == 1 {
+                    let t: i32 = find_table(db, sel.from_tables[f].b)
+                    if t >= 0 {
+                        w = w + db[0].tables[t].col_count
+                    }
+                }
+                f = f + 1
+            }
+        }
+        c = c + 1
+    }
+    return w
+}
+
+# build + gate + persist ONE candidate insert row. vals[j] are the nprov raw
+# values (pre-affinity) mapped through map[] to table columns. Returns 0 when
+# the row was inserted OR skipped (DO NOTHING / OR IGNORE / RAISE(IGNORE) /
+# a DO UPDATE that ran); nonzero passes through to exec_insert's contract
+# (1 error with db.err set, 2 OR FAIL, 3 OR ROLLBACK, 4 RAISE(ABORT)).
+# Owns its own row allocations; the caller owns map/vals.
+function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, ti: i32, map: ptr<i32>, nprov: i32, vals: ptr<Value>, pk_idx: i32, rrows: ptr<ptr<Row> >, rrows_cap: ptr<i32>, rkeys: ptr<ptr<Row> >, rkeys_cap: ptr<i32>, nrret: ptr<i32>) -> i32 {
+    let ncols: i32 = db[0].tables[ti].col_count
+    # start from every column's DEFAULT, then overlay the provided values
+    let mut row: Row = row_alloc(ncols)
+    let mut c0: i32 = 0
+    while c0 < ncols {
+        row.cells[c0] = default_value(db, ti, c0)
+        c0 = c0 + 1
+    }
+    let mut j: i32 = 0
+    while j < nprov {
+        let ci: i32 = map[j]
+        let aff: i32 = db[0].tables[ti].cols[ci].aff
+        row.cells[ci] = apply_affinity(vals[j], aff)
+        j = j + 1
+    }
+    # rowid: the INTEGER PRIMARY KEY alias takes the pk value; a NULL pk
+    # auto-assigns (before the NOT NULL pass, like SQLite)
+    if pk_idx >= 0 {
+        if row.cells[pk_idx].t == TYPE_NULL {
+            row.cells[pk_idx] = v_int(db[0].tables[ti].next_rowid)
+        }
+        if row.cells[pk_idx].t != TYPE_INTEGER {
+            db_set_err(db, "datatype mismatch")
+            row_free(&row)
+            return 1
+        }
+        row.rowid = row.cells[pk_idx].i
+    } else {
+        row.rowid = db[0].tables[ti].next_rowid
+    }
+    # NOT NULL constraints
+    let mut k2: i32 = 0
+    while k2 < ncols {
+        if db[0].tables[ti].cols[k2].notnull == 1 and row.cells[k2].t == TYPE_NULL {
+            let cnm: string = db[0].tables[ti].cols[k2].name.b
+            let tnm: string = db[0].tables[ti].name.b
+            db_set_err(db, "NOT NULL constraint failed: " + tnm + "." + cnm)
+            row_free(&row)
+            return 1
+        }
+        k2 = k2 + 1
+    }
+    # CHECK constraints (evaluated against the candidate row)
+    if check_row(db, ti, row) != 0 {
+        row_free(&row)
+        return 1
+    }
+    # BEFORE INSERT triggers (constraints already passed; the rowid is
+    # assigned). RAISE(IGNORE) skips this row — the write never happens and
+    # AFTER triggers do not fire.
+    let mut zrow: Row = Row { cells: null, cap: 0, rowid: 0 }
+    let btrc: i32 = fire_triggers(db, ti, TRG_EV_INSERT, TRG_BEFORE, 1, row, 0, zrow, null, 0)
+    if btrc == RAISE_IGNORE {
+        row_free(&row)
+        return 0
+    }
+    if btrc != 0 {
+        row_free(&row)
+        return btrc
+    }
+    # conflict resolution: rowid collision or unique-index key match. The ON
+    # CONFLICT clause takes precedence over INSERT OR (SQLite: OR REPLACE /
+    # OR IGNORE only apply when no ON CONFLICT clause handles the row).
+    let mut ckind: i32 = 0
+    let mut cii: i32 = 0
+    let mut cridx: i32 = find_conflict(db, ti, row, &ckind, &cii)
+    if cridx >= 0 {
+        if ins[0].on_conflict == CONFLICT_NOTHING and conflict_matches_target(db, ins, ti, pk_idx, ckind, cii) == 1 {
+            row_free(&row)
+            return 0
+        }
+        if ins[0].on_conflict == CONFLICT_UPDATE and conflict_matches_target(db, ins, ti, pk_idx, ckind, cii) == 1 {
+            if upsert_run_update(db, p, ins, ti, cridx, row) != 0 {
+                row_free(&row)
+                return 1
+            }
+            # RETURNING on an upsert reflects the UPDATED row
+            if ins[0].ret.has == 1 {
+                ret_collect(db, p, ti, ins[0].ret, db[0].tables[ti].rows[cridx], rrows, rrows_cap, rkeys, rkeys_cap, nrret)
+            }
+            row_free(&row)
+            return 0
+        }
+        if ins[0].or_clause == OR_REPLACE {
+            # delete every conflicting row, then insert normally
+            while cridx >= 0 {
+                if row_delete_at(db, ti, cridx) != 0 {
+                    row_free(&row)
+                    db_set_err(db, "delete failed")
+                    return 1
+                }
+                cridx = find_conflict(db, ti, row, &ckind, &cii)
+            }
+        } elif ins[0].or_clause == OR_IGNORE {
+            row_free(&row)
+            return 0
+        } else {
+            # default ABORT: fail the statement (the transaction machinery
+            # rolls back all rows of this statement). FAIL keeps prior rows;
+            # ROLLBACK aborts the whole transaction.
+            if ckind == 0 {
+                let cnm2: string = db[0].tables[ti].cols[pk_idx].name.b
+                let tnm2: string = db[0].tables[ti].name.b
+                db_set_err(db, "UNIQUE constraint failed: " + tnm2 + "." + cnm2)
+            } else {
+                idx_unique_err(db, ti, cii)
+            }
+            row_free(&row)
+            if ins[0].or_clause == OR_FAIL {
+                return 2
+            }
+            if ins[0].or_clause == OR_ROLLBACK {
+                return 3
+            }
+            return 1
+        }
+    }
+    # rowid allocation skips explicit high values (SQLite: next = max+1)
+    if row.rowid >= db[0].tables[ti].next_rowid {
+        db[0].tables[ti].next_rowid = row.rowid + 1
+    }
+    # persist the row: record-encode the cells and insert into the b-tree
+    let mut rec: array<u8, 4096> = []
+    let rl: i32 = record_encode(row.cells, ncols, rec, 4096)
+    if rl < 0 {
+        db_set_err(db, "row too large")
+        row_free(&row)
+        return 1
+    }
+    if db_insert_row(db, ti, row.rowid, rec, rl) != 0 {
+        row_free(&row)
+        return 1
+    }
+    # keep the in-memory rows sorted by rowid: SQLite scans the b-tree in
+    # rowid order, so SELECT * returns rowid order, not insertion order
+    let n: i32 = db[0].tables[ti].row_count
+    let mut pos: i32 = n
+    while pos > 0 and db[0].tables[ti].rows[pos - 1].rowid > row.rowid {
+        pos = pos - 1
+    }
+    rowarr_grow(&db[0].tables[ti].rows, &db[0].tables[ti].row_cap, n + 1)
+    let mut sh: i32 = n
+    while sh > pos {
+        db[0].tables[ti].rows[sh] = db[0].tables[ti].rows[sh - 1]
+        sh = sh - 1
+    }
+    db[0].tables[ti].rows[pos] = row
+    db[0].tables[ti].row_count = n + 1
+    # maintain every index on the table (a unique violation fails the
+    # INSERT; the transaction machinery rolls back the row too)
+    let mut ki: i32 = 0
+    while ki < db[0].index_count {
+        if buf_eq_ci(db[0].indexes[ki].table.b, ins[0].table.b) == 1 {
+            if idx_maintain_insert(db, ti, ki, row) != 0 {
+                return 1
+            }
+        }
+        ki = ki + 1
+    }
+    # AFTER INSERT triggers (the row is on disk and in memory now).
+    # RAISE(IGNORE) here is a no-op for the write — the row stays.
+    let atrc: i32 = fire_triggers(db, ti, TRG_EV_INSERT, TRG_AFTER, 1, row, 0, zrow, null, 0)
+    if atrc != 0 and atrc != RAISE_IGNORE {
+        return atrc
+    }
+    # RETURNING output is computed after AFTER triggers (like SQLite)
+    if ins[0].ret.has == 1 {
+        ret_collect(db, p, ti, ins[0].ret, row, rrows, rrows_cap, rkeys, rkeys_cap, nrret)
     }
     return 0
 }
@@ -8515,7 +8667,8 @@ export function zero_stmt() -> Stmt {
         insert: InsertStmt {
             table: NameBuf { b: [] }, col_count: 0, colnames: null, col_cap: 0,
             val_count: 0, vals: null, val_cap: 0,
-            tuple_count: 0, tuple_offs: null, tuple_cap: 0, is_default_values: 0,
+            tuple_count: 0, tuple_offs: null, tuple_cap: 0,
+            src_sub: 0 - 1, is_default_values: 0,
             or_clause: OR_NONE, on_conflict: CONFLICT_NONE,
             conf_count: 0, conf_cols: null, conf_cap: 0,
             upd_count: 0, upd_cols: null, upd_exprs: null, upd_cap: 0,
