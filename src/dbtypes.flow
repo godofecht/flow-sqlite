@@ -1926,6 +1926,123 @@ export function sel_tree_has_subq(p: ptr<Parser>, sel: SelectStmt) -> i32 {
     return 0
 }
 
+# 1 if the expression tree at eidx references table name `name` inside any
+# nested subquery (a scalar / IN / EXISTS subquery in the projection, WHERE,
+# etc.). Mirrors expr_has_subq's traversal but, on EX_SUBQ, descends into the
+# subquery's SelectStmt to look for the name in ITS FROM list.
+export function expr_mentions_name(p: ptr<Parser>, eidx: i32, name: ptr<u8>) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_SUBQ {
+        if e.left >= 0 and expr_mentions_name(p, e.left, name) == 1 {
+            return 1
+        }
+        if e.col >= 0 and e.col < p[0].nsubs and sel_mentions_name(p, p[0].subs[e.col], name) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_FUNC or e.kind == EX_BINARY {
+        if e.left >= 0 and expr_mentions_name(p, e.left, name) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_mentions_name(p, e.right, name) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_mentions_name(p, e.col, name) == 1 {
+            return 1
+        }
+        if e.filter_expr >= 0 and expr_mentions_name(p, e.filter_expr, name) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_UNARY or e.kind == EX_CAST {
+        if e.right >= 0 {
+            return expr_mentions_name(p, e.right, name)
+        }
+        return 0
+    }
+    if e.kind == EX_CASE or e.kind == EX_WHEN {
+        if e.left >= 0 and expr_mentions_name(p, e.left, name) == 1 {
+            return 1
+        }
+        if e.right >= 0 and expr_mentions_name(p, e.right, name) == 1 {
+            return 1
+        }
+        if e.col >= 0 and expr_mentions_name(p, e.col, name) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if e.kind == EX_ROW {
+        let mut cn: i32 = eidx
+        while cn >= 0 {
+            if expr_mentions_name(p, p[0].arena[cn].left, name) == 1 {
+                return 1
+            }
+            cn = p[0].arena[cn].right
+        }
+        return 0
+    }
+    return 0
+}
+
+# 1 if `sel` references table name `name` as a FROM table anywhere — in its
+# own FROM list, inside a FROM subquery, inside a scalar / IN / EXISTS
+# subquery in any expression, or inside a compound (UNION/...) arm. Used to
+# compute which CTEs a query actually uses so unreferenced CTEs can be
+# skipped (SQLite materializes CTEs lazily, so an unused CTE whose body is
+# invalid never errors). Deliberately does NOT descend into sel.cte: the
+# caller walks the CTE list itself.
+export function sel_mentions_name(p: ptr<Parser>, sel: SelectStmt, name: ptr<u8>) -> i32 {
+    let mut f: i32 = 0
+    while f < sel.from_count {
+        if sel.from_subq != null and sel.from_subq[f] >= 0 {
+            if sel_mentions_name(p, p[0].subs[sel.from_subq[f]], name) == 1 {
+                return 1
+            }
+        } elif buf_eq_ci(sel.from_tables[f].b, name) == 1 {
+            return 1
+        }
+        f = f + 1
+    }
+    let mut c: i32 = 0
+    while c < sel.col_count {
+        if sel.cols[c].is_star == 0 and expr_mentions_name(p, sel.cols[c].expr, name) == 1 {
+            return 1
+        }
+        c = c + 1
+    }
+    if sel.has_where == 1 and expr_mentions_name(p, sel.where_expr, name) == 1 {
+        return 1
+    }
+    if sel.has_having == 1 and expr_mentions_name(p, sel.having_expr, name) == 1 {
+        return 1
+    }
+    let mut g: i32 = 0
+    while g < sel.group_count {
+        if expr_mentions_name(p, sel.group_exprs[g], name) == 1 {
+            return 1
+        }
+        g = g + 1
+    }
+    let mut o: i32 = 0
+    while o < sel.order_count {
+        if expr_mentions_name(p, sel.order_exprs[o], name) == 1 {
+            return 1
+        }
+        o = o + 1
+    }
+    let mut sa: i32 = 0
+    while sa < sel.set_count {
+        if sel_mentions_name(p, p[0].subs[sel.set_subs[sa]], name) == 1 {
+            return 1
+        }
+        sa = sa + 1
+    }
+    return 0
+}
+
 # "misuse of window function <name>()" — the resolve-time rejection message
 # for window functions in banned positions (WHERE / GROUP BY / HAVING / ON /
 # another window's OVER clause).

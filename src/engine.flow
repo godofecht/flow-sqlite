@@ -66,6 +66,7 @@ import sqlite.dbtypes {
     resolve_expr_cols, resolve_select, resolve_select_full, ord_target, order_is_aliased,
     star_range, limit_apply,
     sel_tree_has_join, sel_tree_has_subq, db_temp_make, db_temp_make_schema, db_drop_temps,
+    sel_mentions_name, expr_mentions_name,
     corrarr_grow, row_alloc, row_free, row_clone, row_ensure_cells,
     rowarr_grow, rowarr_free,
     rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow,
@@ -2359,7 +2360,7 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, re
     if ti < 0 {
         # a write through a view requires an INSTEAD OF INSERT trigger
         if find_view(db, ins[0].table.b) >= 0 {
-            if materialize_ctes(db, p, ins[0].cte) != 0 {
+            if materialize_insert_ctes(db, p, ins) != 0 {
                 return 1
             }
             return exec_insert_view(db, p, ins)
@@ -2370,7 +2371,7 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, re
     # WITH clause (3.35+): materialize CTEs after the target resolves, so a
     # missing target reports its error first (SQLite's prepare order) and a
     # same-named CTE shadows only the source, never the target.
-    if materialize_ctes(db, p, ins[0].cte) != 0 {
+    if materialize_insert_ctes(db, p, ins) != 0 {
         return 1
     }
     let ncols: i32 = db[0].tables[ti].col_count
@@ -2999,7 +3000,7 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
         return 1
     }
     # WITH clause (3.35+): materialize CTEs after the target resolves
-    if materialize_ctes(db, p, u[0].cte) != 0 {
+    if materialize_update_ctes(db, p, u) != 0 {
         return 1
     }
     let ncols: i32 = db[0].tables[ti].col_count
@@ -3392,7 +3393,7 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
     if ti < 0 {
         # a delete through a view requires an INSTEAD OF DELETE trigger
         if find_view(db, d[0].table.b) >= 0 {
-            if materialize_ctes(db, p, d[0].cte) != 0 {
+            if materialize_delete_ctes(db, p, d) != 0 {
                 return 1
             }
             return exec_delete_view(db, p, d)
@@ -3401,7 +3402,7 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
         return 1
     }
     # WITH clause (3.35+): materialize CTEs after the target resolves
-    if materialize_ctes(db, p, d[0].cte) != 0 {
+    if materialize_delete_ctes(db, p, d) != 0 {
         return 1
     }
     # resolve column references inside the WHERE clause
@@ -9018,15 +9019,119 @@ function cte_self_ref_arm(p: ptr<Parser>, sub: SelectStmt, name: ptr<u8>) -> i32
     return -1
 }
 
-# materialize every CTE (in order — later bodies may reference earlier ones)
-# into temp tables, so column resolution and the FROM lookup can find them.
-# A CTE whose last compound arm references its own name is recursive (WITH
-# RECURSIVE or not — SQLite recurses either way) and routes to
-# materialize_recursive. Shared by SELECT (sel_materialize) and the DML
-# executors (WITH ... INSERT / UPDATE / DELETE).
-function materialize_ctes(db: ptr<Database>, p: ptr<Parser>, cte: CteClause) -> i32 {
+# 1 if a DML RETURNING clause's projection / ORDER BY references table name
+# `name` inside a nested subquery.
+function ret_mentions_name(p: ptr<Parser>, ret: RetClause, name: ptr<u8>) -> i32 {
+    if ret.has == 0 {
+        return 0
+    }
     let mut i: i32 = 0
+    while i < ret.count {
+        if expr_mentions_name(p, ret.exprs[i], name) == 1 {
+            return 1
+        }
+        i = i + 1
+    }
+    let mut o: i32 = 0
+    while o < ret.order_count {
+        if expr_mentions_name(p, ret.order_exprs[o], name) == 1 {
+            return 1
+        }
+        o = o + 1
+    }
+    return 0
+}
+
+# 1 if an INSERT statement's body (source SELECT, VALUES expressions, ON
+# CONFLICT DO UPDATE SET/WHERE, RETURNING) references table name `name`.
+function insert_mentions_name(p: ptr<Parser>, ins: ptr<InsertStmt>, name: ptr<u8>) -> i32 {
+    if ins[0].src_sub >= 0 and sel_mentions_name(p, p[0].subs[ins[0].src_sub], name) == 1 {
+        return 1
+    }
+    let mut i: i32 = 0
+    while i < ins[0].val_count {
+        if ins[0].val_exprs != null and ins[0].val_exprs[i] >= 0 and
+           expr_mentions_name(p, ins[0].val_exprs[i], name) == 1 {
+            return 1
+        }
+        i = i + 1
+    }
+    let mut u: i32 = 0
+    while u < ins[0].upd_count {
+        if expr_mentions_name(p, ins[0].upd_exprs[u], name) == 1 {
+            return 1
+        }
+        u = u + 1
+    }
+    if ins[0].has_upd_where == 1 and expr_mentions_name(p, ins[0].upd_where, name) == 1 {
+        return 1
+    }
+    return ret_mentions_name(p, ins[0].ret, name)
+}
+
+# 1 if an UPDATE statement's body (SET expressions, WHERE, FROM list,
+# RETURNING) references table name `name`.
+function update_mentions_name(p: ptr<Parser>, u: ptr<UpdateStmt>, name: ptr<u8>) -> i32 {
+    let mut e: i32 = 0
+    while e < u[0].col_count {
+        if expr_mentions_name(p, u[0].exprs[e], name) == 1 {
+            return 1
+        }
+        e = e + 1
+    }
+    if u[0].has_where == 1 and expr_mentions_name(p, u[0].where_expr, name) == 1 {
+        return 1
+    }
+    let mut f: i32 = 0
+    while f < u[0].from_count {
+        if buf_eq_ci(u[0].from_tables[f].b, name) == 1 {
+            return 1
+        }
+        f = f + 1
+    }
+    return ret_mentions_name(p, u[0].ret, name)
+}
+
+# 1 if a DELETE statement's body (WHERE, RETURNING) references table name
+# `name`.
+function delete_mentions_name(p: ptr<Parser>, d: ptr<DeleteStmt>, name: ptr<u8>) -> i32 {
+    if d[0].has_where == 1 and expr_mentions_name(p, d[0].where_expr, name) == 1 {
+        return 1
+    }
+    return ret_mentions_name(p, d[0].ret, name)
+}
+
+# materialize the CTEs whose names are reachable from the statement body.
+# `needed` is a per-CTE mask (needed[i] = 1 means CTE i is referenced by the
+# root body). This walks the transitive closure (a needed CTE whose body
+# references another CTE makes that one needed too — SQLite's forward-only
+# reference rule means dependencies point backward, so one backward pass
+# suffices) and then materializes needed CTEs in declaration order. Unneeded
+# CTEs are skipped entirely, so an unused CTE whose body is invalid (or even
+# circular) never errors — matching SQLite's lazy CTE materialization.
+function materialize_ctes_needed(db: ptr<Database>, p: ptr<Parser>, cte: CteClause, needed: ptr<i32>) -> i32 {
+    # transitive closure: process i from last to first; when CTE i is needed,
+    # mark any earlier CTE its body references
+    let mut i: i32 = cte.cte_count - 1
+    while i >= 0 {
+        if needed[i] == 1 {
+            let mut k: i32 = 0
+            while k < i {
+                if needed[k] == 0 and
+                   sel_mentions_name(p, p[0].subs[cte.cte_subs[i]], cte.cte_names[k].b) == 1 {
+                    needed[k] = 1
+                }
+                k = k + 1
+            }
+        }
+        i = i - 1
+    }
+    i = 0
     while i < cte.cte_count {
+        if needed[i] == 0 {
+            i = i + 1
+            continue
+        }
         let ctenm: string = cte.cte_names[i].b
         let refarm: i32 = cte_self_ref_arm(p, p[0].subs[cte.cte_subs[i]], cte.cte_names[i].b)
         if refarm == 0 or (refarm > 0 and refarm != p[0].subs[cte.cte_subs[i]].set_count) {
@@ -9049,11 +9154,64 @@ function materialize_ctes(db: ptr<Database>, p: ptr<Parser>, cte: CteClause) -> 
     return 0
 }
 
+# materialize the WITH clause of an INSERT statement (SQLite 3.35+), skipping
+# CTEs the statement never references.
+function materialize_insert_ctes(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) -> i32 {
+    let needed: ptr<i32> = i32arr_alloc(ins[0].cte.cte_count)
+    let mut i: i32 = 0
+    while i < ins[0].cte.cte_count {
+        needed[i] = insert_mentions_name(p, ins, ins[0].cte.cte_names[i].b)
+        i = i + 1
+    }
+    let rc: i32 = materialize_ctes_needed(db, p, ins[0].cte, needed)
+    mem_free(needed as ptr<void>)
+    return rc
+}
+
+# materialize the WITH clause of an UPDATE statement, skipping unreferenced
+# CTEs.
+function materialize_update_ctes(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i32 {
+    let needed: ptr<i32> = i32arr_alloc(u[0].cte.cte_count)
+    let mut i: i32 = 0
+    while i < u[0].cte.cte_count {
+        needed[i] = update_mentions_name(p, u, u[0].cte.cte_names[i].b)
+        i = i + 1
+    }
+    let rc: i32 = materialize_ctes_needed(db, p, u[0].cte, needed)
+    mem_free(needed as ptr<void>)
+    return rc
+}
+
+# materialize the WITH clause of a DELETE statement, skipping unreferenced
+# CTEs.
+function materialize_delete_ctes(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i32 {
+    let needed: ptr<i32> = i32arr_alloc(d[0].cte.cte_count)
+    let mut i: i32 = 0
+    while i < d[0].cte.cte_count {
+        needed[i] = delete_mentions_name(p, d, d[0].cte.cte_names[i].b)
+        i = i + 1
+    }
+    let rc: i32 = materialize_ctes_needed(db, p, d[0].cte, needed)
+    mem_free(needed as ptr<void>)
+    return rc
+}
+
 # materialize a select's CTEs and FROM subqueries into temp tables, so column
 # resolution and the FROM lookup can find them. Recurses through the select's
 # own nested subqueries when they run.
 function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> i32 {
-    if materialize_ctes(db, p, sel.cte) != 0 {
+    # materialize only the CTEs the select actually references (SQLite's lazy
+    # CTE materialization: an unused CTE never runs, so an invalid body in an
+    # unused CTE does not error)
+    let needed: ptr<i32> = i32arr_alloc(sel.cte.cte_count)
+    let mut i: i32 = 0
+    while i < sel.cte.cte_count {
+        needed[i] = sel_mentions_name(p, sel, sel.cte.cte_names[i].b)
+        i = i + 1
+    }
+    let rc: i32 = materialize_ctes_needed(db, p, sel.cte, needed)
+    mem_free(needed as ptr<void>)
+    if rc != 0 {
         return 1
     }
     let mut sm: NameBuf = NameBuf { b: [] }

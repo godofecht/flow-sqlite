@@ -213,10 +213,9 @@ any other statement is a syntax error (`WITH c AS (...) CREATE TABLE ...`
 three DML statements. While implementing, this also fixed a latent parser
 gap: `INSERT ... SELECT ... RETURNING` (the RETURNING token was consumed
 as the source table's implicit alias, so the clause was rejected) — it now
-works, with or without a WITH prefix. Known divergence: CTE materialization
-is eager, so an *unused* CTE whose body has a resolution error still errors
-where SQLite (which materializes CTEs lazily) would not. The corpus gained
-`54_with_dml.sql`; self-checks grew to 695.
+works, with or without a WITH prefix. The corpus gained `54_with_dml.sql`;
+self-checks grew to 695. (CTE materialization was originally eager here;
+it is now lazy — see the next paragraph.)
 
 **CREATE TABLE ... AS SELECT (CTAS)**: `CREATE TABLE [IF NOT EXISTS] name
 [(col list)] AS <select>` runs the select, infers each result column's
@@ -234,6 +233,28 @@ FROM nope` on an existing `t` → `table t already exists`), ambiguous
 stars are reported at resolution, and a self-referencing select errors
 (`no such table`). The corpus gained `55_ctas.sql`; self-checks grew to
 711.
+
+**Lazy CTE materialization**: CTEs are now materialized only when the
+statement actually references them (directly, or transitively through
+another referenced CTE) — matching SQLite. An *unused* CTE never runs, so
+an invalid body (a missing table), a mismatched explicit column list, or
+even a circular self-reference no longer errors: `WITH unused AS (SELECT *
+FROM nope) SELECT 1` returns 1, while a used CTE whose body is invalid
+still errors (and a used circular reference still reports `circular
+reference: c`). Reachability is computed by a deep name scan of the
+statement body (FROM list, FROM subqueries, scalar/IN/EXISTS subqueries,
+compound arms, and for DML the source SELECT / SET / WHERE / FROM /
+RETURNING expressions), then a transitive closure over the CTE dependency
+graph; both the tree-walking and VDBE materializers honor the same mask.
+The corpus gained `56_lazy_cte.sql`; self-checks grew to 725.
+
+**Full-length text concatenation**: `||` previously rendered into a 127-byte
+scratch buffer, silently truncating text past that length — which also broke
+recursive text growth (`x || 'b'` stuck at 127 chars, so `length(x) < 200`
+looped forever). `v_scalar_concat` now renders into the full 511-char Value
+text capacity, so concatenated text reaches the same length as any other
+text value, like sqlite3. The corpus gained `57_concat_length.sql`;
+self-checks grew to 727.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
@@ -387,10 +408,10 @@ original CREATE text; this engine does not).
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **711/711 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **727/727 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
 | **Triggers (`src/engine.flow`)** | ✅ `CREATE/DROP TRIGGER`, BEFORE/AFTER/INSTEAD OF, `NEW`/`OLD`, `WHEN`, `UPDATE OF`, `RAISE(...)`, firing order, recursion limit, persistence |
-| **Differential tests (`tests/`)** | ✅ 55 SQL scripts — 51 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 57 SQL scripts — 53 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -456,7 +477,7 @@ src/
 │                  # pipeline (GROUP BY / aggregates / ORDER BY / projection)
 ├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
 │                  # stack VM (vdbe_run), accumulator slots, result-buffer sort
-├── main.flow      # self-testing demo (711 checks, incl. joins + RETURNING + CTAS)
+├── main.flow      # self-testing demo (727 checks, incl. joins + RETURNING + CTAS)
 ├── repl.flow      # persistent interactive shell
 ├── bench.flow     # VDBE vs tree-walker: result-diff harness + timing table
 ├── persist_write.flow / persist_read.flow  # cross-run persistence demo

@@ -1210,12 +1210,15 @@ export function v_scalar_concat(a: Value, b: Value) -> Value {
     if a.t == TYPE_NULL or b.t == TYPE_NULL {
         return v_null()
     }
-    let mut buf: array<u8, 128> = []
+    # render into the full Value text capacity (511 chars + NUL), not a
+    # 127-char scratch — text concatenation must be able to reach the same
+    # length as any other text Value, like sqlite3
+    let mut buf: array<u8, 512> = []
     let mut n: i32 = 0
     let mut ia: i32 = 0
     if a.t == TYPE_TEXT {
         let alen: i32 = a.tlen
-        while ia < alen and n < 127 {
+        while ia < alen and n < 511 {
             buf[n] = a.txt[ia]
             n = n + 1
             ia = ia + 1
@@ -1223,7 +1226,7 @@ export function v_scalar_concat(a: Value, b: Value) -> Value {
     } else {
         let mut ab: array<u8, 64> = []
         let an: i32 = v_format(a, ab, 63)
-        while ia < an and n < 127 {
+        while ia < an and n < 511 {
             buf[n] = ab[ia]
             n = n + 1
             ia = ia + 1
@@ -1232,7 +1235,7 @@ export function v_scalar_concat(a: Value, b: Value) -> Value {
     let mut ib: i32 = 0
     if b.t == TYPE_TEXT {
         let blen: i32 = b.tlen
-        while ib < blen and n < 127 {
+        while ib < blen and n < 511 {
             buf[n] = b.txt[ib]
             n = n + 1
             ib = ib + 1
@@ -1240,7 +1243,7 @@ export function v_scalar_concat(a: Value, b: Value) -> Value {
     } else {
         let mut bb: array<u8, 64> = []
         let bn: i32 = v_format(b, bb, 63)
-        while ib < bn and n < 127 {
+        while ib < bn and n < 511 {
             buf[n] = bb[ib]
             n = n + 1
             ib = ib + 1

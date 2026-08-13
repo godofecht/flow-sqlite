@@ -26,6 +26,7 @@ import sqlite.value {
 import sqlite.dbtypes {
     Database, Row, ResultBuf, to_number, to_sum_number, num_val, resolve_select,
     ord_target, order_is_aliased, db_set_err, find_table, db_temp_make,
+    sel_mentions_name,
     row_alloc, row_ensure_cells, rowarr_grow, rowarr_free,
     rbuf_new, rbuf_free, rbuf_put
 }
@@ -2080,16 +2081,44 @@ function materialize_one_v(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub
     return 0
 }
 
-# materialize every CTE (in order) and FROM subquery of one select into temp
-# tables (see engine.flow's sel_materialize — this is the VDBE-side twin)
+# materialize the CTEs a select references (and every FROM subquery) into
+# temp tables (see engine.flow's sel_materialize — this is the VDBE-side
+# twin). Lazily skips unreferenced CTEs like the tree-walker, so an unused
+# CTE whose body is invalid does not error here either.
 function sel_materialize_v(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> i32 {
+    let needed: ptr<i32> = i32arr_alloc(sel.cte.cte_count)
     let mut i: i32 = 0
     while i < sel.cte.cte_count {
-        if materialize_one_v(db, p, sel.cte.cte_names[i].b, p[0].subs[sel.cte.cte_subs[i]]) != 0 {
-            return 1
+        needed[i] = sel_mentions_name(p, sel, sel.cte.cte_names[i].b)
+        i = i + 1
+    }
+    # transitive closure: a needed CTE whose body references an earlier CTE
+    # makes that one needed too (dependencies point backward)
+    i = sel.cte.cte_count - 1
+    while i >= 0 {
+        if needed[i] == 1 {
+            let mut k: i32 = 0
+            while k < i {
+                if needed[k] == 0 and
+                   sel_mentions_name(p, p[0].subs[sel.cte.cte_subs[i]], sel.cte.cte_names[k].b) == 1 {
+                    needed[k] = 1
+                }
+                k = k + 1
+            }
+        }
+        i = i - 1
+    }
+    i = 0
+    while i < sel.cte.cte_count {
+        if needed[i] == 1 {
+            if materialize_one_v(db, p, sel.cte.cte_names[i].b, p[0].subs[sel.cte.cte_subs[i]]) != 0 {
+                mem_free(needed as ptr<void>)
+                return 1
+            }
         }
         i = i + 1
     }
+    mem_free(needed as ptr<void>)
     let mut f: i32 = 0
     while f < sel.from_count {
         if sel.from_subq[f] >= 0 and materialize_one_v(db, p, sel.from_tables[f].b, p[0].subs[sel.from_subq[f]]) != 0 {
