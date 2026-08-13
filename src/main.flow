@@ -2302,6 +2302,20 @@ function main() -> i32 {
     pass = pass + run_check_err(dbp, "WITH u AS (SELECT * FROM nope) INSERT INTO m24t SELECT * FROM u", "lazy used cte in insert errors")
     db_exec(dbp, "DROP TABLE m24t;")
 
+    # ---- constant folding: 0 AND x skips the folded-away subquery's CTE ----
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH c AS (SELECT * FROM nope) SELECT count(*) FROM (SELECT 1 WHERE 0 AND (SELECT count(*) FROM c))", 0, "0 AND (subquery) folds and skips the CTE")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH c AS (SELECT * FROM nope) SELECT count(*) FROM (SELECT 1 WHERE (SELECT count(*) FROM c) AND 0)", 0, "(subquery) AND 0 folds and skips the CTE")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH c AS (SELECT * FROM nope) SELECT 0 AND (SELECT count(*) FROM c)", 0, "fold in projection returns 0")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "WITH c AS (SELECT * FROM nope) SELECT 1 WHERE 1 OR (SELECT count(*) FROM c)", "1 OR (subquery) does not fold")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "WITH c AS (SELECT * FROM nope) SELECT 1 WHERE 0.0 AND (SELECT count(*) FROM c)", "0.0 AND (subquery) does not fold")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH c AS (SELECT 1 AS z) SELECT 1 WHERE 1 AND (SELECT count(*) FROM c) > 0", 1, "valid CTE still materializes when not folded")
+
     # ---- text concatenation grows past the old 127-byte cap ----
     total = total + 1
     pass = pass + run_check(dbp, "SELECT length('1234567890' || '1234567890' || '1234567890' || '1234567890')", 40, "concat length 40")

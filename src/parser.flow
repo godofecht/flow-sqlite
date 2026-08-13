@@ -7,7 +7,7 @@ import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_set_str, buf_copy, buf_len,
     buf_eq_ci, span_is_int, parse_i64_span, parse_f64_span, col_affinity,
     str_eq, fmt_i64, AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT, AFF_NUMERIC,
-    TYPE_NULL, TYPE_TEXT
+    TYPE_NULL, TYPE_INTEGER, TYPE_TEXT
 }
 import sqlite.tokenizer {
     Token, tokenize, tok_kind, tok_is_kw, tok_is_op, tok_raw_copy,
@@ -1003,10 +1003,30 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
                 }
             } else {
                 node = p_new_expr(p)
-                p[0].arena[node].kind = EX_BINARY
-                p[0].arena[node].op = op
-                p[0].arena[node].left = left
-                p[0].arena[node].right = right
+                # constant fold: `0 AND x` / `x AND 0` == 0 (SQLite's
+                # sqlite3ExprAnd). Drop the other operand so a subquery on
+                # that side is never materialized or run — this is what makes
+                # `WITH c AS (...) SELECT 1 WHERE 0 AND (SELECT ... FROM c)`
+                # skip the CTE. Only a literal integer 0 folds (a real 0.0,
+                # a computed 0, or FALSE do not), matching sqlite.
+                let mut fold0: i32 = 0
+                if op == OP_AND {
+                    let le2: Expr = p[0].arena[left]
+                    let re2: Expr = p[0].arena[right]
+                    if (le2.kind == EX_LITERAL and le2.lit.t == TYPE_INTEGER and le2.lit.i == 0) or
+                       (re2.kind == EX_LITERAL and re2.lit.t == TYPE_INTEGER and re2.lit.i == 0) {
+                        fold0 = 1
+                    }
+                }
+                if fold0 == 1 {
+                    # p_new_expr already returned an EX_LITERAL node; set 0
+                    p[0].arena[node].lit = v_int(0)
+                } else {
+                    p[0].arena[node].kind = EX_BINARY
+                    p[0].arena[node].op = op
+                    p[0].arena[node].left = left
+                    p[0].arena[node].right = right
+                }
             }
             # LIKE ... ESCAPE 'c' — store the escape char in the node's lit
             if op == OP_LIKE and p_kw(p, "ESCAPE") == 1 {
