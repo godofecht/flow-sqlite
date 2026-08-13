@@ -18,7 +18,7 @@ import sqlite.dynarr {
     tokarr_grow, exparr_grow, pair_i32_grow, name_i32_grow, mem_free, SZ_SELECT
 }
 import sqlite.ast {
-    NameBuf, Expr, CorrFrame, ColDef, SelCol, CreateStmt, InsertStmt,
+    NameBuf, Expr, CorrFrame, ColDef, SelCol, CteClause, CreateStmt, InsertStmt,
     SelectStmt, DropStmt, CreateIndexStmt, DropIndexStmt, Stmt, AlterStmt,
     SCHEMA_ANY, SCHEMA_MAIN, SCHEMA_TEMP,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
@@ -181,9 +181,10 @@ function zero_sub() -> SelectStmt {
         has_having: 0, having_expr: 0, has_order: 0, order_count: 0,
         order_exprs: null, order_descs: null, order_cap: 0, has_window: 0,
         has_limit: 0, limit: 0, has_offset: 0, offset: 0, is_agg: 0,
-        is_distinct: 0, cte_count: 0, cte_names: null, cte_subs: null,
-        cte_cap: 0, cte_subs_cap: 0, cte_cols: null, cte_cols_n: 0,
-        cte_cols_offs: null, cte_cols_offs_cap: 0, cte_cols_cap: 0,
+        is_distinct: 0,
+        cte: CteClause { cte_count: 0, cte_names: null, cte_subs: null,
+            cte_cap: 0, cte_subs_cap: 0, cte_cols: null, cte_cols_n: 0,
+            cte_cols_offs: null, cte_cols_offs_cap: 0, cte_cols_cap: 0 },
         set_count: 0, set_ops: null,
         set_ops_cap: 0, set_subs: null, set_subs_cap: 0, from_bare: 0,
         win_count: 0, win_names: null, win_specs: null, win_cap: 0,
@@ -204,10 +205,10 @@ function sub_free(s: SelectStmt) {
     mem_free(s.group_exprs as ptr<void>)
     mem_free(s.order_exprs as ptr<void>)
     mem_free(s.order_descs as ptr<void>)
-    mem_free(s.cte_names as ptr<void>)
-    mem_free(s.cte_subs as ptr<void>)
-    mem_free(s.cte_cols as ptr<void>)
-    mem_free(s.cte_cols_offs as ptr<void>)
+    mem_free(s.cte.cte_names as ptr<void>)
+    mem_free(s.cte.cte_subs as ptr<void>)
+    mem_free(s.cte.cte_cols as ptr<void>)
+    mem_free(s.cte.cte_cols_offs as ptr<void>)
     mem_free(s.set_ops as ptr<void>)
     mem_free(s.set_subs as ptr<void>)
     mem_free(s.win_names as ptr<void>)
@@ -631,6 +632,7 @@ function p_peek_is_alias(p: ptr<Parser>) -> i32 {
        tok_is_kw(p[0].toks, p[0].pos, "UNION") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "INTERSECT") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "EXCEPT") == 1 or
+       tok_is_kw(p[0].toks, p[0].pos, "RETURNING") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "AS") == 1 {
         return 0
     }
@@ -2947,7 +2949,44 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_kw(p, "INSERT") == 1 {
         return parse_insert(p, s)
     }
-    if p_kw(p, "SELECT") == 1 or p_kw(p, "WITH") == 1 {
+    if p_kw(p, "WITH") == 1 {
+        # WITH may precede SELECT or (3.35+) INSERT / UPDATE / DELETE. Parse
+        # the CTE list first, then route on the keyword that follows; anything
+        # else is a syntax error (SQLite: `near "CREATE": syntax error`).
+        let mut cte: CteClause = CteClause {
+            cte_count: 0, cte_names: null, cte_subs: null,
+            cte_cap: 0, cte_subs_cap: 0, cte_cols: null, cte_cols_n: 0,
+            cte_cols_offs: null, cte_cols_offs_cap: 0, cte_cols_cap: 0
+        }
+        if p_parse_with_clause(p, &cte) == 0 {
+            # the CTE arrays were allocated into the local before the parse
+            # failed; the statement never took ownership, so release them
+            mem_free(cte.cte_names as ptr<void>)
+            mem_free(cte.cte_subs as ptr<void>)
+            mem_free(cte.cte_cols as ptr<void>)
+            mem_free(cte.cte_cols_offs as ptr<void>)
+            return 0
+        }
+        if p_kw(p, "SELECT") == 1 {
+            s[0].select.cte = cte
+            return parse_select(p, s)
+        }
+        if p_kw(p, "INSERT") == 1 {
+            s[0].insert.cte = cte
+            return parse_insert(p, s)
+        }
+        if p_kw(p, "UPDATE") == 1 {
+            s[0].update.cte = cte
+            return parse_update(p, s)
+        }
+        if p_kw(p, "DELETE") == 1 {
+            s[0].delete.cte = cte
+            return parse_delete(p, s)
+        }
+        p_set_err(p, "syntax error")
+        return 0
+    }
+    if p_kw(p, "SELECT") == 1 {
         return parse_select(p, s)
     }
     if p_kw(p, "UPDATE") == 1 {
@@ -3097,6 +3136,24 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     }
     if sch != SCHEMA_ANY {
         s[0].create.schema = sch
+    }
+    # CREATE TABLE name AS select-stmt (CTAS): the SELECT body becomes the
+    # table's column list (names + affinities inferred from its result) and
+    # its rows are copied in at exec time. SQLite rejects a parenthesized
+    # body (`AS (SELECT ...)`) with `near "("`, so only a bare SELECT/WITH
+    # is accepted here.
+    if p_accept_kw(p, "AS") == 1 {
+        if p_kw(p, "SELECT") == 0 and p_kw(p, "WITH") == 0 {
+            p_set_err(p, "expected SELECT")
+            return 0
+        }
+        let sidx: i32 = p_subquery_body(p)
+        if sidx < 0 {
+            return 0
+        }
+        s[0].create.src_sub = sidx
+        s[0].create.col_count = 0
+        return 1
     }
     if p_accept_op(p, "(") == 0 {
         p_set_err(p, "expected (")
@@ -4317,58 +4374,70 @@ function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     return 1
 }
 
+# parse `WITH [RECURSIVE] name [(col, ...)] AS (subquery) [, ...]`. On entry
+# the token is at WITH; on exit it is at the statement keyword that follows
+# (SELECT / INSERT / UPDATE / DELETE). The CTE list is written into *cte.
+# Returns 1 ok, 0 with p.ok cleared.
+function p_parse_with_clause(p: ptr<Parser>, cte: ptr<CteClause>) -> i32 {
+    p_advance(p)   # WITH
+    p_accept_kw(p, "RECURSIVE")
+    let mut ncte: i32 = 0
+    while true {
+        namearr_grow(&cte[0].cte_names, &cte[0].cte_cap, ncte + 1)
+        i32arr_grow(&cte[0].cte_subs, &cte[0].cte_subs_cap, ncte + 1)
+        i32arr_grow(&cte[0].cte_cols_offs, &cte[0].cte_cols_offs_cap, ncte + 2)
+        if p_read_name(p, cte[0].cte_names[ncte].b, 127) == 0 {
+            return 0
+        }
+        # optional explicit column list: WITH c(a, b) AS (...)
+        cte[0].cte_cols_offs[ncte] = cte[0].cte_cols_n
+        if p_accept_op(p, "(") == 1 {
+            while true {
+                namearr_grow(&cte[0].cte_cols, &cte[0].cte_cols_cap, cte[0].cte_cols_n + 1)
+                if p_read_name(p, cte[0].cte_cols[cte[0].cte_cols_n].b, 127) == 0 {
+                    return 0
+                }
+                cte[0].cte_cols_n = cte[0].cte_cols_n + 1
+                if p_accept_op(p, ",") == 1 {
+                    continue
+                }
+                break
+            }
+            if p_accept_op(p, ")") == 0 {
+                p_set_err(p, "expected )")
+                return 0
+            }
+        }
+        cte[0].cte_cols_offs[ncte + 1] = cte[0].cte_cols_n
+        if p_accept_kw(p, "AS") == 0 {
+            p_set_err(p, "expected AS")
+            return 0
+        }
+        let sidx: i32 = p_parse_subquery(p)
+        if sidx < 0 {
+            return 0
+        }
+        cte[0].cte_subs[ncte] = sidx
+        ncte = ncte + 1
+        if p_accept_op(p, ",") == 1 {
+            continue
+        }
+        break
+    }
+    cte[0].cte_count = ncte
+    return 1
+}
+
 function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     s[0].kind = ST_SELECT
     # WITH [RECURSIVE] name [(col, ...)] AS (subquery) [, ...] — CTEs
     # materialize into temp tables before the main SELECT runs. A CTE whose
     # body references its own name (in the last compound arm) is recursive
     # and materialized by materialize_recursive.
-    if p_accept_kw(p, "WITH") == 1 {
-        p_accept_kw(p, "RECURSIVE")
-        let mut ncte: i32 = 0
-        while true {
-            namearr_grow(&s[0].select.cte_names, &s[0].select.cte_cap, ncte + 1)
-            i32arr_grow(&s[0].select.cte_subs, &s[0].select.cte_subs_cap, ncte + 1)
-            i32arr_grow(&s[0].select.cte_cols_offs, &s[0].select.cte_cols_offs_cap, ncte + 2)
-            if p_read_name(p, s[0].select.cte_names[ncte].b, 127) == 0 {
-                return 0
-            }
-            # optional explicit column list: WITH c(a, b) AS (...)
-            s[0].select.cte_cols_offs[ncte] = s[0].select.cte_cols_n
-            if p_accept_op(p, "(") == 1 {
-                while true {
-                    namearr_grow(&s[0].select.cte_cols, &s[0].select.cte_cols_cap, s[0].select.cte_cols_n + 1)
-                    if p_read_name(p, s[0].select.cte_cols[s[0].select.cte_cols_n].b, 127) == 0 {
-                        return 0
-                    }
-                    s[0].select.cte_cols_n = s[0].select.cte_cols_n + 1
-                    if p_accept_op(p, ",") == 1 {
-                        continue
-                    }
-                    break
-                }
-                if p_accept_op(p, ")") == 0 {
-                    p_set_err(p, "expected )")
-                    return 0
-                }
-            }
-            s[0].select.cte_cols_offs[ncte + 1] = s[0].select.cte_cols_n
-            if p_accept_kw(p, "AS") == 0 {
-                p_set_err(p, "expected AS")
-                return 0
-            }
-            let sidx: i32 = p_parse_subquery(p)
-            if sidx < 0 {
-                return 0
-            }
-            s[0].select.cte_subs[ncte] = sidx
-            ncte = ncte + 1
-            if p_accept_op(p, ",") == 1 {
-                continue
-            }
-            break
+    if p_kw(p, "WITH") == 1 {
+        if p_parse_with_clause(p, &s[0].select.cte) == 0 {
+            return 0
         }
-        s[0].select.cte_count = ncte
         if p_kw(p, "SELECT") == 0 {
             p_set_err(p, "expected SELECT after WITH")
             return 0
@@ -4795,9 +4864,10 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p[0].compound_arm == 1 and (p_kw(p, "UNION") == 1 or p_kw(p, "INTERSECT") == 1 or p_kw(p, "EXCEPT") == 1) {
         tail_ok = 1
     }
-    # an INSERT ... SELECT source may be followed by ON CONFLICT (parsed by
-    # parse_insert); anywhere else a trailing ON is a syntax error
-    if p[0].in_insert_select == 1 and p_kw(p, "ON") == 1 {
+    # an INSERT ... SELECT source may be followed by ON CONFLICT or RETURNING
+    # (both parsed by parse_insert); anywhere else a trailing ON/RETURNING is
+    # a syntax error
+    if p[0].in_insert_select == 1 and (p_kw(p, "ON") == 1 or p_kw(p, "RETURNING") == 1) {
         tail_ok = 1
     }
     if tail_ok == 0 {

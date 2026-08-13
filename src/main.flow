@@ -2188,6 +2188,87 @@ function main() -> i32 {
     pass = pass + run_check_err(dbp, "SELECT * FROM m22h, m22h HAVING 1", "ambiguous column")
     db_exec(dbp, "DROP TABLE m22h;")
 
+    # ---- WITH before INSERT / UPDATE / DELETE (3.35+) ----
+    db_exec(dbp, "CREATE TABLE m22w(a INTEGER, b INTEGER);")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "WITH c(x) AS (SELECT 2) INSERT INTO m22w SELECT x, x*5 FROM c", "with-insert-select")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22w", 1, "with-insert row landed")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "WITH c(x) AS (SELECT 42) UPDATE m22w SET a = (SELECT x FROM c) WHERE a = 2", "with-update scalar subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT a FROM m22w", 42, "with-update applied")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "WITH c(x) AS (SELECT 42) DELETE FROM m22w WHERE a IN (SELECT x FROM c)", "with-delete subquery")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22w", 0, "with-delete removed")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4) INSERT INTO m22w SELECT x, x FROM c", "with-recursive-insert")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22w", 4, "with-recursive rows")
+    # a CTE shadowing the target: source reads the CTE, target is the real table
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "WITH m22w AS (SELECT 100 AS a, 200 AS b) INSERT INTO m22w SELECT * FROM m22w", "with-cte shadows target")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT a FROM m22w WHERE a=100", 100, "shadow insert hit real table")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "WITH c AS (SELECT 9 AS a, 8 AS b) INSERT INTO m22w SELECT * FROM c RETURNING a", "with-insert-returning")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m22w WHERE a=9", 1, "returning insert landed")
+    # WITH before a non-DML statement is a syntax error
+    total = total + 1
+    pass = pass + run_check_err(dbp, "WITH c AS (SELECT 1) CREATE TABLE m22bad(a)", "with-create syntax error")
+    # a missing DML target reports before an invalid CTE body (prepare order)
+    total = total + 1
+    pass = pass + run_check_err(dbp, "WITH c AS (SELECT * FROM nope) INSERT INTO m22missing VALUES (1)", "with target error first")
+    db_exec(dbp, "DROP TABLE m22w;")
+
+    # ---- CREATE TABLE ... AS SELECT (CTAS) ----
+    db_exec(dbp, "CREATE TABLE m23src(a INTEGER, b TEXT, c REAL, d);")
+    db_exec(dbp, "INSERT INTO m23src VALUES (1, 'x', 1.5, 'keep');")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m23c AS SELECT a, b, c, d FROM m23src", "ctas create")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m23c", 1, "ctas row copied")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(a) FROM m23c", "integer", "ctas int affinity")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(b) FROM m23c", "text", "ctas text affinity")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(c) FROM m23c", "real", "ctas real affinity")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(d) FROM m23c", "text", "ctas none affinity")
+    # literals/expressions are BLOB/NONE: no coercion on later inserts
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m23c2 AS SELECT 1 AS x, 'hi' AS s FROM m23src", "ctas literal cols")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO m23c2 VALUES ('hello', 5)", "ctas none affinity insert")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(x) FROM m23c2 ORDER BY x DESC LIMIT 1", "text", "ctas literal stays text")
+    # CAST gives the cast target's affinity
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE m23c3 AS SELECT CAST(a AS TEXT) AS t FROM m23src", "ctas cast")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(t) FROM m23c3", "text", "ctas cast text")
+    # error order: existing name wins, ambiguity, self-reference
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE m23c AS SELECT * FROM nope", "ctas existing name wins")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE m23amb AS SELECT * FROM m23src, m23src", "ctas ambiguous star")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE m23self AS SELECT * FROM m23self", "ctas self ref missing")
+    # persistence: the CTAS table and its affinities survive a reopen
+    db_close(dbp)
+    let m23rc: i32 = db_open(dbp, "flow_test.db", 0)
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m23c", 1, "ctas persist rows")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(a) FROM m23c", "integer", "ctas persist affinity")
+    db_exec(dbp, "DROP TABLE m23c;")
+    db_exec(dbp, "DROP TABLE m23c2;")
+    db_exec(dbp, "DROP TABLE m23c3;")
+    db_exec(dbp, "DROP TABLE m23src;")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

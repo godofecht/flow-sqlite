@@ -1797,8 +1797,8 @@ export function sel_has_window_deep(p: ptr<Parser>, sel: SelectStmt) -> i32 {
         f = f + 1
     }
     let mut ct: i32 = 0
-    while ct < sel.cte_count {
-        if sel_has_window_deep(p, p[0].subs[sel.cte_subs[ct]]) == 1 {
+    while ct < sel.cte.cte_count {
+        if sel_has_window_deep(p, p[0].subs[sel.cte.cte_subs[ct]]) == 1 {
             return 1
         }
         ct = ct + 1
@@ -1910,8 +1910,8 @@ export function sel_tree_has_subq(p: ptr<Parser>, sel: SelectStmt) -> i32 {
         f = f + 1
     }
     let mut ct: i32 = 0
-    while ct < sel.cte_count {
-        if sel_tree_has_subq(p, p[0].subs[sel.cte_subs[ct]]) == 1 {
+    while ct < sel.cte.cte_count {
+        if sel_tree_has_subq(p, p[0].subs[sel.cte.cte_subs[ct]]) == 1 {
             return 1
         }
         ct = ct + 1
@@ -2640,8 +2640,8 @@ export function sel_tree_has_join(p: ptr<Parser>, sel: SelectStmt) -> i32 {
         vf = vf + 1
     }
     let mut c: i32 = 0
-    while c < sel.cte_count {
-        if sel_tree_has_join(p, p[0].subs[sel.cte_subs[c]]) == 1 {
+    while c < sel.cte.cte_count {
+        if sel_tree_has_join(p, p[0].subs[sel.cte.cte_subs[c]]) == 1 {
             return 1
         }
         c = c + 1

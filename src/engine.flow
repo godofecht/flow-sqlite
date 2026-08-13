@@ -26,7 +26,7 @@ import sqlite.tokenizer {
     TK_EOF, TK_NUMBER, TK_STRING
 }
 import sqlite.ast {
-    NameBuf, Expr, CorrFrame, ColDef, CreateStmt, InsertStmt, SelectStmt,
+    NameBuf, Expr, CorrFrame, ColDef, CteClause, CreateStmt, InsertStmt, SelectStmt,
     DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt,
     AlterStmt, TriggerStmt,
     SCHEMA_ANY, SCHEMA_MAIN, SCHEMA_TEMP,
@@ -624,6 +624,184 @@ function exec_create(db: ptr<Database>, c: ptr<CreateStmt>) -> i32 {
         ai = ai + 1
         g = g + 1
     }
+    return 0
+}
+
+# the declared type / affinity a CREATE TABLE ... AS SELECT column inherits
+# from its SELECT expression (SQLite's rule): a bare column reference takes
+# the source column's affinity, CAST(x AS T) takes T's affinity, everything
+# else (literals, operators, functions, aggregates) is BLOB/NONE. resolve_*_full
+# already stashed the resolved column's affinity in EX_COLUMN.op (and the
+# parser stashed the cast target in EX_CAST.op).
+function expr_ctas_aff(p: ptr<Parser>, e: i32) -> i32 {
+    if p[0].arena[e].kind == EX_COLUMN or p[0].arena[e].kind == EX_CAST {
+        return p[0].arena[e].op
+    }
+    return AFF_NONE
+}
+
+# CREATE TABLE name AS select-stmt (CTAS): run the source SELECT, infer the
+# table's columns from its result (names come from the result-column headers;
+# affinities follow SQLite — source-column affinity for bare references,
+# CAST target affinity for CAST, else NONE), create a persistent table with
+# those columns, and copy the rows in. The SELECT runs BEFORE the table
+# exists (a self-referencing body sees "no such table", like SQLite) and the
+# name/existence checks run before it (so a pre-existing name wins).
+function exec_create_as(db: ptr<Database>, p: ptr<Parser>, c: ptr<CreateStmt>) -> i32 {
+    let mut smc: NameBuf = NameBuf { b: [] }
+    buf_set_str(smc.b, 127, "sqlite_master")
+    let mut stm: NameBuf = NameBuf { b: [] }
+    buf_set_str(stm.b, 127, "sqlite_temp_master")
+    if buf_eq_ci(c[0].table.b, smc.b) == 1 or buf_eq_ci(c[0].table.b, stm.b) == 1 {
+        db_set_err(db, "table sqlite_master may not be created")
+        return 1
+    }
+    if find_table_sc(db, c[0].table.b, c[0].schema) >= 0 {
+        if c[0].if_not_exists == 1 {
+            return 0
+        }
+        db_set_err(db, "table already exists")
+        return 1
+    }
+    let sel: SelectStmt = p[0].subs[c[0].src_sub]
+    # materialize + resolve so the projection's column refs carry their source
+    # affinities (EX_COLUMN.op) and stars expand against the FROM tables
+    if sel_materialize(db, p, sel) != 0 {
+        return 1
+    }
+    let mut tis: ptr<i32> = i32arr_alloc(sel.from_count + 1)
+    let mut bases: ptr<i32> = i32arr_alloc(sel.from_count + 1)
+    let mut ntis: i32 = 0
+    let mut tio: i32 = 0 - 1
+    if resolve_select_full(db, p, sel, &tio, tis, &ntis, bases) != 0 {
+        mem_free(tis as ptr<void>)
+        mem_free(bases as ptr<void>)
+        return 1
+    }
+    # first pass: count the output columns (a star expands to its FROM
+    # tables' columns, exactly like db_temp_make)
+    let mut ncols: i32 = 0
+    let mut c0: i32 = 0
+    while c0 < sel.col_count {
+        if sel.cols[c0].is_star == 1 and ntis > 0 {
+            let mut st0: i32 = 0
+            let mut st1: i32 = 0
+            if star_range(db, sel, c0, tis, ntis, &st0, &st1) != 0 {
+                mem_free(tis as ptr<void>)
+                mem_free(bases as ptr<void>)
+                return 1
+            }
+            let mut tt: i32 = st0
+            while tt < st1 {
+                ncols = ncols + db[0].tables[tis[tt]].col_count
+                tt = tt + 1
+            }
+        } else {
+            ncols = ncols + 1
+        }
+        c0 = c0 + 1
+    }
+    if ncols < 1 {
+        db_set_err(db, "SELECT has no columns")
+        mem_free(tis as ptr<void>)
+        mem_free(bases as ptr<void>)
+        return 1
+    }
+    # second pass: fill each column's name + affinity
+    let mut cols: ptr<ColDef> = null
+    let mut col_cap: i32 = 0
+    coldefarr_grow(&cols, &col_cap, ncols)
+    let mut ci: i32 = 0
+    c0 = 0
+    while c0 < sel.col_count {
+        if sel.cols[c0].is_star == 1 and ntis > 0 {
+            let mut st0: i32 = 0
+            let mut st1: i32 = 0
+            star_range(db, sel, c0, tis, ntis, &st0, &st1)
+            let mut tt: i32 = st0
+            while tt < st1 {
+                let mut k: i32 = 0
+                while k < db[0].tables[tis[tt]].col_count {
+                    buf_set_str(cols[ci].name.b, 127, "")
+                    buf_copy(cols[ci].name.b, 127, db[0].tables[tis[tt]].cols[k].name.b, 128)
+                    cols[ci].aff = db[0].tables[tis[tt]].cols[k].aff
+                    ci = ci + 1
+                    k = k + 1
+                }
+                tt = tt + 1
+            }
+        } else {
+            buf_set_str(cols[ci].name.b, 127, "")
+            buf_copy(cols[ci].name.b, 127, sel.cols[c0].out.b, 128)
+            cols[ci].aff = expr_ctas_aff(p, sel.cols[c0].expr)
+            ci = ci + 1
+        }
+        c0 = c0 + 1
+    }
+    mem_free(tis as ptr<void>)
+    mem_free(bases as ptr<void>)
+    # run the SELECT now (the new table does not exist yet, so a
+    # self-referencing body reports "no such table" like SQLite)
+    let mut sb: ResultBuf = rbuf_new()
+    let mut nsb: i32 = 0
+    if exec_select_stmt(db, p, sel, &sb, &nsb) != 0 {
+        mem_free(cols as ptr<void>)
+        rbuf_free(&sb)
+        return 1
+    }
+    # create the table with the inferred columns (persists the catalog row +
+    # b-tree root page for main-schema tables), reusing exec_create
+    let mut newc: CreateStmt = CreateStmt {
+        table: c[0].table, schema: c[0].schema, if_not_exists: 0,
+        col_count: ncols, cols: cols, col_cap: ncols,
+        tbl_pk_count: 0, tbl_pk: null, tbl_pk_cap: 0,
+        uq_count: 0, uq_flat: null, uq_flat_count: 0, uq_flat_cap: 0,
+        uq_offs: null, uq_offs_cap: 0,
+        check_count: 0, checks: null, checks_cap: 0,
+        src_sub: 0 - 1
+    }
+    if exec_create(db, &newc) != 0 {
+        mem_free(cols as ptr<void>)
+        rbuf_free(&sb)
+        return 1
+    }
+    mem_free(cols as ptr<void>)
+    let ti: i32 = find_table_sc(db, c[0].table.b, c[0].schema)
+    if ti < 0 {
+        rbuf_free(&sb)
+        return 1
+    }
+    # copy the rows in (rowids 1..n in result order, column affinity applied
+    # like any INSERT). CTAS tables carry no constraints/indexes/triggers.
+    let mut r: i32 = 0
+    while r < nsb {
+        let mut row: Row = row_alloc(ncols)
+        let mut cc: i32 = 0
+        while cc < ncols {
+            row.cells[cc] = apply_affinity(sb.rows[r].cells[cc], db[0].tables[ti].cols[cc].aff)
+            cc = cc + 1
+        }
+        row.rowid = (r + 1) as i64
+        let mut rec: array<u8, 4096> = []
+        let rl: i32 = record_encode(row.cells, ncols, rec, 4096)
+        if rl < 0 {
+            db_set_err(db, "row too large")
+            row_free(&row)
+            rbuf_free(&sb)
+            return 1
+        }
+        if db_insert_row(db, ti, row.rowid, rec, rl) != 0 {
+            row_free(&row)
+            rbuf_free(&sb)
+            return 1
+        }
+        rowarr_grow(&db[0].tables[ti].rows, &db[0].tables[ti].row_cap, r + 1)
+        db[0].tables[ti].rows[r] = row
+        db[0].tables[ti].row_count = r + 1
+        db[0].tables[ti].next_rowid = (r + 2) as i64
+        r = r + 1
+    }
+    rbuf_free(&sb)
     return 0
 }
 
@@ -2181,9 +2359,18 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, re
     if ti < 0 {
         # a write through a view requires an INSTEAD OF INSERT trigger
         if find_view(db, ins[0].table.b) >= 0 {
+            if materialize_ctes(db, p, ins[0].cte) != 0 {
+                return 1
+            }
             return exec_insert_view(db, p, ins)
         }
         db_set_err(db, "no such table")
+        return 1
+    }
+    # WITH clause (3.35+): materialize CTEs after the target resolves, so a
+    # missing target reports its error first (SQLite's prepare order) and a
+    # same-named CTE shadows only the source, never the target.
+    if materialize_ctes(db, p, ins[0].cte) != 0 {
         return 1
     }
     let ncols: i32 = db[0].tables[ti].col_count
@@ -2811,6 +2998,10 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
         db_set_err(db, "no such table")
         return 1
     }
+    # WITH clause (3.35+): materialize CTEs after the target resolves
+    if materialize_ctes(db, p, u[0].cte) != 0 {
+        return 1
+    }
     let ncols: i32 = db[0].tables[ti].col_count
     # resolve destination columns
     let mut map: ptr<i32> = i32arr_alloc(u[0].col_count)
@@ -3201,9 +3392,16 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
     if ti < 0 {
         # a delete through a view requires an INSTEAD OF DELETE trigger
         if find_view(db, d[0].table.b) >= 0 {
+            if materialize_ctes(db, p, d[0].cte) != 0 {
+                return 1
+            }
             return exec_delete_view(db, p, d)
         }
         db_set_err(db, "no such table")
+        return 1
+    }
+    # WITH clause (3.35+): materialize CTEs after the target resolves
+    if materialize_ctes(db, p, d[0].cte) != 0 {
         return 1
     }
     # resolve column references inside the WHERE clause
@@ -6954,6 +7152,10 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
 function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     p[0].db = db as ptr<void>
     if s[0].kind == ST_CREATE {
+        if s[0].create.src_sub >= 0 {
+            # CREATE TABLE ... AS SELECT (CTAS)
+            return exec_create_as(db, p, &s[0].create)
+        }
         return exec_create(db, &s[0].create)
     }
     if s[0].kind == ST_CREATE_INDEX {
@@ -8475,13 +8677,13 @@ function materialize_view(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>) -> i
 # CTE index ctei's seed). The list length must exactly match the table's
 # width, like SQLite ("table c has 2 values for 1 columns"); a missing list
 # leaves the seed's projection names. ctei < 0 means no explicit list.
-function cte_apply_colnames(db: ptr<Database>, t: i32, sel: SelectStmt, ctei: i32) -> i32 {
+function cte_apply_colnames(db: ptr<Database>, t: i32, cte: CteClause, ctei: i32) -> i32 {
     if ctei < 0 {
         return 0
     }
     let w: i32 = db[0].tables[t].col_count
-    let off: i32 = sel.cte_cols_offs[ctei]
-    let offn: i32 = sel.cte_cols_offs[ctei + 1] - off
+    let off: i32 = cte.cte_cols_offs[ctei]
+    let offn: i32 = cte.cte_cols_offs[ctei + 1] - off
     if offn > 0 and offn != w {
         let mut vb: array<u8, 96> = []
         let mut cb: array<u8, 96> = []
@@ -8496,7 +8698,7 @@ function cte_apply_colnames(db: ptr<Database>, t: i32, sel: SelectStmt, ctei: i3
     let mut ci: i32 = 0
     while ci < offn {
         buf_set_str(db[0].tables[t].cols[ci].name.b, 127, "")
-        buf_copy(db[0].tables[t].cols[ci].name.b, 127, sel.cte_cols[off + ci].b, 128)
+        buf_copy(db[0].tables[t].cols[ci].name.b, 127, cte.cte_cols[off + ci].b, 128)
         ci = ci + 1
     }
     return 0
@@ -8505,7 +8707,7 @@ function cte_apply_colnames(db: ptr<Database>, t: i32, sel: SelectStmt, ctei: i3
 # materialize a CTE body / FROM subquery into a temp table named `name`.
 # ctei >= 0 means this is CTE index ctei of sel (whose explicit column list,
 # if any, renames the temp table's columns); ctei < 0 is a FROM subquery.
-function materialize_one(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: SelectStmt, sel: SelectStmt, ctei: i32) -> i32 {
+function materialize_one(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: SelectStmt, cte: CteClause, ctei: i32) -> i32 {
     # already materialized this statement? (a same-named temp table means a
     # caller already created it; real tables are shadowed, not reused)
     let ex: i32 = find_table(db, name)
@@ -8523,7 +8725,7 @@ function materialize_one(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: 
     if t < 0 {
         return 1
     }
-    return cte_apply_colnames(db, t, sel, ctei)
+    return cte_apply_colnames(db, t, cte, ctei)
 }
 
 # replace a temp table's in-memory rows with a deep copy of src[0..n)
@@ -8551,7 +8753,7 @@ function temp_set_rows(db: ptr<Database>, t: i32, src: ptr<Row>, n: i32, w: i32)
 # semantics), appending its output (deduplicated for UNION) until it yields
 # nothing. The explicit column list, when present, names the CTE columns;
 # otherwise the seed's projection aliases do.
-function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: SelectStmt, ctei: i32, sel: SelectStmt) -> i32 {
+function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub: SelectStmt, ctei: i32, cte: CteClause) -> i32 {
     let armidx: i32 = sub.set_count - 1
     let lastarm: SelectStmt = p[0].subs[sub.set_subs[armidx]]
     # aggregates / windows in the recursive term are not supported (SQLite:
@@ -8572,8 +8774,8 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
     # subqueries; when even it cannot know the width (a star over a missing
     # table) it returns 0 and normal resolution surfaces the real error.
     if ctei >= 0 {
-        let off0: i32 = sel.cte_cols_offs[ctei]
-        let offn0: i32 = sel.cte_cols_offs[ctei + 1] - off0
+        let off0: i32 = cte.cte_cols_offs[ctei]
+        let offn0: i32 = cte.cte_cols_offs[ctei + 1] - off0
         if offn0 > 0 {
             let mut sw0: i32 = select_out_width_deep(db, p, sub)
             if sw0 > 0 and sw0 != offn0 {
@@ -8637,7 +8839,7 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
         db_set_err(db, "recursive CTE has no columns")
         return 1
     }
-    if cte_apply_colnames(db, t, sel, ctei) != 0 {
+    if cte_apply_colnames(db, t, cte, ctei) != 0 {
         return 1
     }
     # accumulated result + current delta both start as the seed's output
@@ -8817,32 +9019,42 @@ function cte_self_ref_arm(p: ptr<Parser>, sub: SelectStmt, name: ptr<u8>) -> i32
 }
 
 # materialize every CTE (in order — later bodies may reference earlier ones)
-# and FROM subquery of one select into temp tables, so column resolution and
-# the FROM lookup can find them. Recurses through the select's own nested
-# subqueries when they run. A CTE whose last compound arm references its own
-# name is recursive (WITH RECURSIVE or not — SQLite recurses either way) and
-# routes to materialize_recursive.
-function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> i32 {
+# into temp tables, so column resolution and the FROM lookup can find them.
+# A CTE whose last compound arm references its own name is recursive (WITH
+# RECURSIVE or not — SQLite recurses either way) and routes to
+# materialize_recursive. Shared by SELECT (sel_materialize) and the DML
+# executors (WITH ... INSERT / UPDATE / DELETE).
+function materialize_ctes(db: ptr<Database>, p: ptr<Parser>, cte: CteClause) -> i32 {
     let mut i: i32 = 0
-    while i < sel.cte_count {
-        let ctenm: string = sel.cte_names[i].b
-        let refarm: i32 = cte_self_ref_arm(p, p[0].subs[sel.cte_subs[i]], sel.cte_names[i].b)
-        if refarm == 0 or (refarm > 0 and refarm != p[0].subs[sel.cte_subs[i]].set_count) {
+    while i < cte.cte_count {
+        let ctenm: string = cte.cte_names[i].b
+        let refarm: i32 = cte_self_ref_arm(p, p[0].subs[cte.cte_subs[i]], cte.cte_names[i].b)
+        if refarm == 0 or (refarm > 0 and refarm != p[0].subs[cte.cte_subs[i]].set_count) {
             # self-reference in the seed arm or in any non-last arm: SQLite
             # rejects it at prepare with "circular reference"
             db_set_err(db, "circular reference: " + ctenm)
             return 1
         }
         if refarm > 0 {
-            if materialize_recursive(db, p, sel.cte_names[i].b, p[0].subs[sel.cte_subs[i]], i, sel) != 0 {
+            if materialize_recursive(db, p, cte.cte_names[i].b, p[0].subs[cte.cte_subs[i]], i, cte) != 0 {
                 return 1
             }
         } else {
-            if materialize_one(db, p, sel.cte_names[i].b, p[0].subs[sel.cte_subs[i]], sel, i) != 0 {
+            if materialize_one(db, p, cte.cte_names[i].b, p[0].subs[cte.cte_subs[i]], cte, i) != 0 {
                 return 1
             }
         }
         i = i + 1
+    }
+    return 0
+}
+
+# materialize a select's CTEs and FROM subqueries into temp tables, so column
+# resolution and the FROM lookup can find them. Recurses through the select's
+# own nested subqueries when they run.
+function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> i32 {
+    if materialize_ctes(db, p, sel.cte) != 0 {
+        return 1
     }
     let mut sm: NameBuf = NameBuf { b: [] }
     buf_set_str(sm.b, 127, "sqlite_master")
@@ -8855,7 +9067,7 @@ function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> 
             fsch = sel.from_schema[f]
         }
         if sel.from_subq[f] >= 0 {
-            if materialize_one(db, p, sel.from_tables[f].b, p[0].subs[sel.from_subq[f]], sel, 0 - 1) != 0 {
+            if materialize_one(db, p, sel.from_tables[f].b, p[0].subs[sel.from_subq[f]], sel.cte, 0 - 1) != 0 {
                 return 1
             }
         } elif find_view_sc(db, sel.from_tables[f].b, fsch) >= 0 {
@@ -9092,6 +9304,25 @@ export function db_query_str(db: ptr<Database>, sql: string, out: ptr<u8>, cap: 
     return 0
 }
 
+# free one WITH clause's heap arrays (null-safe). Shared by SELECT and the
+# DML statements (WITH ... INSERT / UPDATE / DELETE).
+function cte_free(cte: ptr<CteClause>) {
+    mem_free(cte[0].cte_names as ptr<void>)
+    cte[0].cte_names = null
+    mem_free(cte[0].cte_subs as ptr<void>)
+    cte[0].cte_subs = null
+    cte[0].cte_cap = 0
+    cte[0].cte_subs_cap = 0
+    mem_free(cte[0].cte_cols as ptr<void>)
+    cte[0].cte_cols = null
+    cte[0].cte_cols_cap = 0
+    mem_free(cte[0].cte_cols_offs as ptr<void>)
+    cte[0].cte_cols_offs = null
+    cte[0].cte_cols_offs_cap = 0
+    cte[0].cte_count = 0
+    cte[0].cte_cols_n = 0
+}
+
 # free the heap arrays the parser allocated for one statement (null-safe;
 # called after the statement executes, before the parser moves on)
 export function stmt_free(s: ptr<Stmt>) {
@@ -9182,17 +9413,10 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].select.from_on as ptr<void>)
     s[0].select.from_on = null
     s[0].select.from_on_cap = 0
-    mem_free(s[0].select.cte_names as ptr<void>)
-    s[0].select.cte_names = null
-    mem_free(s[0].select.cte_subs as ptr<void>)
-    s[0].select.cte_subs = null
-    s[0].select.cte_cap = 0
-    mem_free(s[0].select.cte_cols as ptr<void>)
-    s[0].select.cte_cols = null
-    s[0].select.cte_cols_cap = 0
-    mem_free(s[0].select.cte_cols_offs as ptr<void>)
-    s[0].select.cte_cols_offs = null
-    s[0].select.cte_cols_offs_cap = 0
+    cte_free(&s[0].select.cte)
+    cte_free(&s[0].insert.cte)
+    cte_free(&s[0].update.cte)
+    cte_free(&s[0].delete.cte)
     mem_free(s[0].update.colnames as ptr<void>)
     s[0].update.colnames = null
     mem_free(s[0].update.exprs as ptr<void>)
@@ -9233,7 +9457,8 @@ export function zero_stmt() -> Stmt {
             tbl_pk_count: 0, tbl_pk: null, tbl_pk_cap: 0,
             uq_count: 0, uq_flat: null, uq_flat_count: 0, uq_flat_cap: 0,
             uq_offs: null, uq_offs_cap: 0,
-            check_count: 0, checks: null, checks_cap: 0
+            check_count: 0, checks: null, checks_cap: 0,
+            src_sub: 0 - 1
         },
         insert: InsertStmt {
             table: NameBuf { b: [] }, schema: SCHEMA_ANY, col_count: 0, colnames: null, col_cap: 0,
@@ -9259,7 +9484,6 @@ export function zero_stmt() -> Stmt {
             has_having: 0, having_expr: 0,
             has_order: 0, order_count: 0, order_exprs: null, order_descs: null, order_cap: 0,
             has_limit: 0, limit: 0, is_agg: 0, is_distinct: 0,
-            cte_count: 0, cte_names: null, cte_subs: null, cte_cap: 0, cte_subs_cap: 0,
             set_count: 0, set_ops: null, set_ops_cap: 0, set_subs: null, set_subs_cap: 0
         },
         drop: DropStmt { table: NameBuf { b: [] }, schema: SCHEMA_ANY, if_not_exists: 0 },

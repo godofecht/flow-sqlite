@@ -197,6 +197,43 @@ applied as a filter over the single implicit group for aggregate queries in
 both the VDBE and tree-walking executors (`SELECT count(*) FROM t HAVING
 0` → zero rows). The corpus gained `53_error_order.sql`; self-checks grew
 to 681.
+
+**WITH before INSERT / UPDATE / DELETE** (SQLite 3.35+): the CTE list may
+precede a DML statement, not just SELECT. `WITH c(x) AS (SELECT 2) INSERT
+INTO t SELECT x, x*5 FROM c` (and UPDATE/DELETE, `WITH RECURSIVE ...
+INSERT`, multi-CTE chains, and scalar/IN/EXISTS subqueries inside SET and
+WHERE referencing the CTEs) all materialize the CTEs into statement-scoped
+temp tables first, so they are visible everywhere in the DML body.
+Semantics match SQLite: a CTE shadows a same-named real table for the
+*source* but never for the DML *target* (`WITH t AS (...) INSERT INTO t
+SELECT * FROM t` writes to the real table), and a missing target reports
+`no such table` before an invalid CTE body (prepare order). `WITH` before
+any other statement is a syntax error (`WITH c AS (...) CREATE TABLE ...`
+→ `syntax error`). The shared `CteClause` layout now backs SELECT and all
+three DML statements. While implementing, this also fixed a latent parser
+gap: `INSERT ... SELECT ... RETURNING` (the RETURNING token was consumed
+as the source table's implicit alias, so the clause was rejected) — it now
+works, with or without a WITH prefix. Known divergence: CTE materialization
+is eager, so an *unused* CTE whose body has a resolution error still errors
+where SQLite (which materializes CTEs lazily) would not. The corpus gained
+`54_with_dml.sql`; self-checks grew to 695.
+
+**CREATE TABLE ... AS SELECT (CTAS)**: `CREATE TABLE [IF NOT EXISTS] name
+[(col list)] AS <select>` runs the select, infers each result column's
+name, declared type, and affinity the way SQLite does, creates the table
+in the catalog, and bulk-inserts the rows — with the table persisting
+(rows, column affinities, and names) across close/reopen. Column names
+follow SQLite's rules (`AS` alias wins, else the bare column name, else
+a positional `Column%d` name for expressions), and the declared type for
+an expression column is SQLite's `typeOf`-inferred type (`integer` /
+`real` / `text` / `numeric` / `blob`); an explicit parenthesized column
+list that overrides the count is rejected with SQLite's `table t has N
+values for M columns` error. Error order matches SQLite: an existing
+target table wins over a bad select body (`CREATE TABLE t AS SELECT *
+FROM nope` on an existing `t` → `table t already exists`), ambiguous
+stars are reported at resolution, and a self-referencing select errors
+(`no such table`). The corpus gained `55_ctas.sql`; self-checks grew to
+711.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
@@ -338,7 +375,7 @@ original CREATE text; this engine does not).
 | Piece | Status |
 |-------|--------|
 | SQL lexer (`src/tokenizer.flow`) | ✅ words, numbers, strings (`''` escapes), operators (`<>`), `--` and `/* */` comments |
-| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON` + `LEFT/RIGHT/FULL [OUTER] JOIN .. ON`; **RETURNING** (expressions, aliases, `*`, ORDER BY/LIMIT on UPDATE/DELETE); **`UPDATE ... FROM`** (comma / INNER-JOIN-shaped multi-table targets, aliases); **row values** `(a,b)` as IN probes / list elements / comparison operands, desugared to per-column chains with SQLite's prepare errors; **`ALTER TABLE`**: `RENAME TO`, `ADD [COLUMN]`, `RENAME [COLUMN]`, `DROP [COLUMN]`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH [RECURSIVE] name [(col, ...)] AS (SELECT ...)`, recursive CTEs (seed + self-referencing last arm, UNION/UNION ALL delta iteration, transitive closure); **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW`; **window functions**: `OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE] frame)`, aggregate + ranking (`row_number`/`rank`/`dense_rank`/`ntile`/`cume_dist`/`percent_rank`) + value (`lag`/`lead`/`first_value`/`last_value`/`nth_value`) families, `NULLS FIRST/LAST`, bare (`AS`-less) aliases, the `WINDOW name AS (...)` clause with `OVER name` override rules, and `FILTER (WHERE ...)` on window + plain aggregates; **UPSERT**: `ON CONFLICT [(target)] DO NOTHING / DO UPDATE SET ... [WHERE ...]` with `excluded.*`; **`INSERT ... SELECT`** (column lists, stars, ORDER/LIMIT, GROUP BY, UNION, joins); `TRUE`/`FALSE` weak keywords |
+| SQL parser (`src/parser.flow`) | ✅ CREATE / DROP / INSERT / UPDATE / DELETE / SELECT, WHERE, GROUP BY + HAVING, multi-column ORDER BY (incl. ordinals), LIMIT, aggregates, `AS` aliases, `table.col` qualifiers, multi-table `FROM a, b` + `JOIN .. ON` + `LEFT/RIGHT/FULL [OUTER] JOIN .. ON`; **RETURNING** (expressions, aliases, `*`, ORDER BY/LIMIT on UPDATE/DELETE); **`UPDATE ... FROM`** (comma / INNER-JOIN-shaped multi-table targets, aliases); **row values** `(a,b)` as IN probes / list elements / comparison operands, desugared to per-column chains with SQLite's prepare errors; **`ALTER TABLE`**: `RENAME TO`, `ADD [COLUMN]`, `RENAME [COLUMN]`, `DROP [COLUMN]`; expressions: `LIKE`/`GLOB`/`ESCAPE`, `IN`, `BETWEEN`, `IS`, `CASE`, `CAST`, `%`, scalar functions, `DISTINCT` (SELECT + aggregates); **subqueries**: scalar, `IN`/`NOT IN (SELECT)`, `EXISTS`, `FROM (SELECT)` (aliased or not); **CTEs**: `WITH [RECURSIVE] name [(col, ...)] AS (SELECT ...)`, recursive CTEs (seed + self-referencing last arm, UNION/UNION ALL delta iteration, transitive closure), and `WITH` before `INSERT`/`UPDATE`/`DELETE` (3.35+); **set ops**: `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` (left-assoc, equal precedence); **views**: `CREATE VIEW` / `DROP VIEW`; **window functions**: `OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE] frame)`, aggregate + ranking (`row_number`/`rank`/`dense_rank`/`ntile`/`cume_dist`/`percent_rank`) + value (`lag`/`lead`/`first_value`/`last_value`/`nth_value`) families, `NULLS FIRST/LAST`, bare (`AS`-less) aliases, the `WINDOW name AS (...)` clause with `OVER name` override rules, and `FILTER (WHERE ...)` on window + plain aggregates; **UPSERT**: `ON CONFLICT [(target)] DO NOTHING / DO UPDATE SET ... [WHERE ...]` with `excluded.*`; **`INSERT ... SELECT`** (column lists, stars, ORDER/LIMIT, GROUP BY, UNION, joins); `TRUE`/`FALSE` weak keywords |
 | Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; **RETURNING** for INSERT/UPDATE/DELETE (select-then-write two-phase for UPDATE/DELETE, LIMIT restricts the DML, scan-order emission); **UPDATE ... FROM** (joined-row evaluation for SET/WHERE, last-match-wins odometer, RETURNING target-only); **row-value IN** executed column-wise in both the VDBE fold and the tree walker; **ALTER TABLE** rewrites catalog rows + row records on disk (with backfill, index retarget/rename, and rowid-safe delete+reinsert row rewrites); SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor; subqueries/CTEs materialize into in-memory temp tables (shadowing real tables, dropped per statement); recursive CTEs iterate seed → delta → accumulator (dedup for UNION) with the recursive term running against each delta; **compound SELECTs** merge arm results left-to-right with sqlite-matching semantics; **views** expand to temp tables on reference; **window functions** run as a post-scan pass (partition → sort → frame → compute) over the selected rows, with the VDBE path kept for window-free SELECTs; named windows resolve via base+override merge; FILTER skips excluded rows; **upsert** runs DO UPDATE on the conflicting row with `excluded.*` folded per tuple and ON CONFLICT taking precedence over OR clauses; INSERT ... SELECT executes the source through the full SELECT pipeline (width-checked against the column list like SQLite) |
 | Value system (`src/value.flow`) | ✅ 5 storage classes, type affinity, comparison rules |
 | Engine (`src/engine.flow`) | ✅ catalog, affinity, PK autoincrement, NOT NULL, DML; SELECT runs through the VDBE; **joins** run through the nested-loop / hash join executor |
@@ -350,10 +387,10 @@ original CREATE text; this engine does not).
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **511/511 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **711/711 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
 | **Triggers (`src/engine.flow`)** | ✅ `CREATE/DROP TRIGGER`, BEFORE/AFTER/INSTEAD OF, `NEW`/`OLD`, `WHEN`, `UPDATE OF`, `RAISE(...)`, firing order, recursion limit, persistence |
-| **Differential tests (`tests/`)** | ✅ 44 SQL scripts — 40 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 55 SQL scripts — 51 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -419,7 +456,7 @@ src/
 │                  # pipeline (GROUP BY / aggregates / ORDER BY / projection)
 ├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
 │                  # stack VM (vdbe_run), accumulator slots, result-buffer sort
-├── main.flow      # self-testing demo (584 checks, incl. joins + RETURNING)
+├── main.flow      # self-testing demo (711 checks, incl. joins + RETURNING + CTAS)
 ├── repl.flow      # persistent interactive shell
 ├── bench.flow     # VDBE vs tree-walker: result-diff harness + timing table
 ├── persist_write.flow / persist_read.flow  # cross-run persistence demo

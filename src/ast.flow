@@ -309,7 +309,27 @@ export struct CreateStmt {
     # table-level CHECK constraints (raw SQL text of each expression)
     check_count: i32,
     checks: ptr<NameBuf>,
-    checks_cap: i32
+    checks_cap: i32,
+    # CREATE TABLE ... AS SELECT (CTAS): Parser.subs index of the source
+    # SELECT body (-1 = a normal column-list CREATE TABLE). The columns are
+    # inferred from the SELECT's result, then the rows are copied in.
+    src_sub: i32
+}
+
+# WITH name AS (subquery) list attached to a statement (SELECT or a DML
+# statement — SQLite 3.35+ allows WITH before INSERT/UPDATE/DELETE). The
+# shared layout lets the parser and the materializer treat them uniformly.
+export struct CteClause {
+    cte_count: i32,
+    cte_names: ptr<NameBuf>,
+    cte_subs: ptr<i32>,     # Parser.subs indices of the CTE bodies
+    cte_cap: i32,
+    cte_subs_cap: i32,
+    cte_cols: ptr<NameBuf>, # per-CTE explicit column list name(col, ...) — the
+    cte_cols_n: i32,        #   i-th CTE's list starts at cols[cte_cols_offs[i]]
+    cte_cols_offs: ptr<i32>,
+    cte_cols_offs_cap: i32,
+    cte_cols_cap: i32
 }
 
 export struct InsertStmt {
@@ -343,7 +363,8 @@ export struct InsertStmt {
     upd_cap: i32,
     has_upd_where: i32,
     upd_where: i32,         # DO UPDATE WHERE expression arena index
-    ret: RetClause
+    ret: RetClause,
+    cte: CteClause          # WITH clause preceding the INSERT (3.35+)
 }
 
 export struct SelectStmt {
@@ -394,16 +415,7 @@ export struct SelectStmt {
     offset: i64,
     is_agg: i32,
     is_distinct: i32,
-    cte_count: i32,         # WITH name AS (subquery) list attached to this SELECT
-    cte_names: ptr<NameBuf>,
-    cte_subs: ptr<i32>,     # Parser.subs indices of the CTE bodies
-    cte_cap: i32,
-    cte_subs_cap: i32,
-    cte_cols: ptr<NameBuf>, # per-CTE explicit column list name(col, ...) — the
-    cte_cols_n: i32,        #   i-th CTE's list starts at cols[cte_cols_offs[i]]
-    cte_cols_offs: ptr<i32>,
-    cte_cols_offs_cap: i32,
-    cte_cols_cap: i32,
+    cte: CteClause,         # WITH name AS (subquery) list attached to this SELECT
     set_count: i32,         # compound arms beyond arm 0 (0 = plain select)
     set_ops: ptr<i32>,      # set operator joining arm i to arm i+1 (SET_*)
     set_ops_cap: i32,
@@ -491,7 +503,8 @@ export struct UpdateStmt {
     from_alias_cap: i32,
     has_where: i32,
     where_expr: i32,
-    ret: RetClause
+    ret: RetClause,
+    cte: CteClause          # WITH clause preceding the UPDATE (3.35+)
 }
 
 export struct DeleteStmt {
@@ -499,7 +512,8 @@ export struct DeleteStmt {
     schema: i32,        # SCHEMA_ANY / SCHEMA_MAIN / SCHEMA_TEMP
     has_where: i32,
     where_expr: i32,
-    ret: RetClause
+    ret: RetClause,
+    cte: CteClause          # WITH clause preceding the DELETE (3.35+)
 }
 
 # A statement is a tagged union by value (all variants nested).

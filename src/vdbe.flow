@@ -2084,8 +2084,8 @@ function materialize_one_v(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, sub
 # tables (see engine.flow's sel_materialize — this is the VDBE-side twin)
 function sel_materialize_v(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> i32 {
     let mut i: i32 = 0
-    while i < sel.cte_count {
-        if materialize_one_v(db, p, sel.cte_names[i].b, p[0].subs[sel.cte_subs[i]]) != 0 {
+    while i < sel.cte.cte_count {
+        if materialize_one_v(db, p, sel.cte.cte_names[i].b, p[0].subs[sel.cte.cte_subs[i]]) != 0 {
             return 1
         }
         i = i + 1
