@@ -6371,6 +6371,99 @@ function value_bucket(v: Value) -> i32 {
     return 0
 }
 
+# ---- full-width row hashing for recursive-CTE UNION dedup ----
+# The old dedup rescanned every accumulated row per new row (O(n^2)). The
+# hash table needs a hash with enough entropy to keep buckets balanced as
+# the result grows: a per-cell value_bucket collapses each cell to 8 bits, so
+# it degenerates once nbuckets exceeds 256. These helpers hash each cell to
+# ~31 bits and combine them, all consistent with v_compare equality (equal
+# rows hash identically). Numerics collapse to their f64 form so INT 42 and
+# REAL 42.0 (equal per v_compare) share a hash; NULL and BLOB hash to fixed
+# constants; text hashes its bytes. The 2^31-1 modulus keeps every step in
+# i64 range, so wide rows cannot overflow.
+function f64_bits_hash(d: f64) -> i64 {
+    let mut dd: f64 = d
+    if dd == 0.0 {
+        dd = 0.0   # -0.0 == +0.0 per v_compare
+    }
+    let p: ptr<u8> = &dd
+    let mut h: i64 = 0
+    let mut i: i32 = 0
+    while i < 8 {
+        h = ((h * 33) + (p[i] as i64) + 1) % 2147483647
+        i = i + 1
+    }
+    return h
+}
+
+function cell_hash(v: Value) -> i64 {
+    if v.t == TYPE_NULL {
+        return 1000003
+    }
+    if v.t == TYPE_INTEGER {
+        return f64_bits_hash(v.i as f64)
+    }
+    if v.t == TYPE_REAL {
+        return f64_bits_hash(v.r)
+    }
+    if v.t == TYPE_TEXT {
+        let mut h: i64 = 0
+        let mut i: i32 = 0
+        while i < v.tlen {
+            h = ((h * 33) + (v.txt[i] as i64) + 1) % 2147483647
+            i = i + 1
+        }
+        return h
+    }
+    return 517447907   # BLOB
+}
+
+function row_hash(r: Row, w: i32) -> i64 {
+    let mut h: i64 = 0
+    let mut k: i32 = 0
+    while k < w {
+        h = ((h * 33) + cell_hash(r.cells[k]) + 1) % 2147483647
+        k = k + 1
+    }
+    return h
+}
+
+# 0..nbuckets-1 bucket for a whole row. Deterministic, so equal rows
+# (row_eq) always share a bucket; collisions are harmless because every
+# candidate is re-verified with row_eq.
+function row_bucket(r: Row, w: i32, nbuckets: i32) -> i32 {
+    let mut m: i64 = row_hash(r, w) % (nbuckets as i64)
+    if m < 0 {
+        m = m + (nbuckets as i64)
+    }
+    return m as i32
+}
+
+# Grow the dedup hash table's bucket array (2x) and re-link every existing
+# entry into the new buckets. Called when nent reaches nbuckets, keeping the
+# average chain length O(1) so UNION recursion stays linear in the result
+# size instead of the old O(n^2) full-rescan. Each entry's bucket is
+# recomputed from the stored row (hrow[e] indexes acc).
+function dedup_rehash(head: ptr<ptr<i32> >, nbuckets: ptr<i32>, chain: ptr<i32>, hrow: ptr<i32>, nent: i32, acc: ptr<Row>, w: i32) {
+    let newn: i32 = nbuckets[0] * 2
+    let nh: ptr<i32> = i32arr_alloc(newn)
+    let mut i: i32 = 0
+    while i < newn {
+        nh[i] = 0 - 1
+        i = i + 1
+    }
+    let mut e: i32 = 0
+    while e < nent {
+        let b: i32 = row_bucket(acc[hrow[e]], w, newn)
+        chain[e] = nh[b]
+        nh[b] = e
+        e = e + 1
+    }
+    mem_free(head[0] as ptr<void>)
+    head[0] = nh
+    nbuckets[0] = newn
+}
+
 # append a fresh joined row to the selected set after re-verifying the full
 # WHERE clause against it (the same check the nested loop performs). Takes
 # ownership: the set stores the row on success, frees its cells on reject.
@@ -8844,24 +8937,68 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
         return 1
     }
     # accumulated result + current delta both start as the seed's output
-    # (the temp table already holds those rows — db_temp_make cloned them)
+    # (the temp table already holds those rows — db_temp_make cloned them).
+    # For UNION the seed is a set: duplicate seed rows are dropped here and
+    # indexed into a hash table so later iterations dedup in O(1) instead of
+    # rescanning every accumulated row (the old O(n^2) loop). UNION ALL skips
+    # all of this and keeps every seed row.
+    let is_union: i32 = sub.set_ops[armidx] == SET_UNION
     let mut acc: ResultBuf = rbuf_new()
     let mut nacc: i32 = 0
-    let mut ri: i32 = 0
-    while ri < nseed {
-        rbuf_put(&acc, nacc, db[0].tables[t].rows[ri], w)
-        nacc = nacc + 1
-        ri = ri + 1
-    }
     let mut deltab: ResultBuf = rbuf_new()
     let mut ndelta: i32 = 0
-    ri = 0
+    # hash table over acc rows: chained buckets (grown by dedup_rehash as
+    # entries accumulate). head[b] = entry index; hrow[e] = the acc-row index
+    # stored at entry e; chain[e] = next entry in the same bucket (-1 = end).
+    let mut nbuckets: i32 = 256
+    let mut head: ptr<i32> = null
+    let mut chain: ptr<i32> = null
+    let mut chain_cap: i32 = 0
+    let mut hrow: ptr<i32> = null
+    let mut hrow_cap: i32 = 0
+    let mut nent: i32 = 0
+    if is_union == 1 {
+        head = i32arr_alloc(nbuckets)
+        let mut bi: i32 = 0
+        while bi < nbuckets {
+            head[bi] = 0 - 1
+            bi = bi + 1
+        }
+    }
+    let mut ri: i32 = 0
     while ri < nseed {
-        rbuf_put(&deltab, ndelta, db[0].tables[t].rows[ri], w)
-        ndelta = ndelta + 1
+        let srow: Row = db[0].tables[t].rows[ri]
+        let mut dup: i32 = 0
+        if is_union == 1 {
+            if nent >= nbuckets {
+                dedup_rehash(&head, &nbuckets, chain, hrow, nent, acc.rows, w)
+            }
+            let b: i32 = row_bucket(srow, w, nbuckets)
+            let mut e: i32 = head[b]
+            while e >= 0 {
+                if row_eq(acc.rows[hrow[e]], srow, w) == 1 {
+                    dup = 1
+                    break
+                }
+                e = chain[e]
+            }
+            if dup == 0 {
+                i32arr_grow(&chain, &chain_cap, nent + 1)
+                i32arr_grow(&hrow, &hrow_cap, nent + 1)
+                hrow[nent] = nacc
+                chain[nent] = head[b]
+                head[b] = nent
+                nent = nent + 1
+            }
+        }
+        if dup == 0 {
+            rbuf_put(&acc, nacc, srow, w)
+            nacc = nacc + 1
+            rbuf_put(&deltab, ndelta, srow, w)
+            ndelta = ndelta + 1
+        }
         ri = ri + 1
     }
-    let is_union: i32 = sub.set_ops[armidx] == SET_UNION
     # ---- VDBE fast path ----
     # When the recursive term is a plain single-table scan (no joins, no
     # windows, no subqueries in its expressions), compile it to bytecode ONCE
@@ -8919,6 +9056,9 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
             rbuf_free(&newb)
             rbuf_free(&acc)
             rbuf_free(&deltab)
+            mem_free(head as ptr<void>)
+            mem_free(chain as ptr<void>)
+            mem_free(hrow as ptr<void>)
             if use_vdbe == 1 {
                 program_free(&prog)
                 vm_free(&vmv)
@@ -8939,26 +9079,44 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
             rbuf_free(&newb)
             rbuf_free(&acc)
             rbuf_free(&deltab)
+            mem_free(head as ptr<void>)
+            mem_free(chain as ptr<void>)
+            mem_free(hrow as ptr<void>)
             if use_vdbe == 1 {
                 program_free(&prog)
                 vm_free(&vmv)
             }
             return 1
         }
-        # next delta: this iteration's output, deduplicated against every
-        # accumulated row for UNION (new rows also append to the result)
+        # next delta: this iteration's output, deduplicated against the
+        # accumulated rows for UNION via the hash table (O(1) amortized — the
+        # old loop rescanned all of acc per row, which was O(n^2)). New rows
+        # also append to the result.
         let mut nextb: ResultBuf = rbuf_new()
         let mut nnext: i32 = 0
         let mut j: i32 = 0
         while j < nnew {
             let mut dup: i32 = 0
             if is_union == 1 {
-                let mut a2: i32 = 0
-                while a2 < nacc {
-                    if row_eq(newb.rows[j], acc.rows[a2], w) == 1 {
+                if nent >= nbuckets {
+                    dedup_rehash(&head, &nbuckets, chain, hrow, nent, acc.rows, w)
+                }
+                let b: i32 = row_bucket(newb.rows[j], w, nbuckets)
+                let mut e: i32 = head[b]
+                while e >= 0 {
+                    if row_eq(acc.rows[hrow[e]], newb.rows[j], w) == 1 {
                         dup = 1
+                        break
                     }
-                    a2 = a2 + 1
+                    e = chain[e]
+                }
+                if dup == 0 {
+                    i32arr_grow(&chain, &chain_cap, nent + 1)
+                    i32arr_grow(&hrow, &hrow_cap, nent + 1)
+                    hrow[nent] = nacc
+                    chain[nent] = head[b]
+                    head[b] = nent
+                    nent = nent + 1
                 }
             }
             if dup == 0 {
@@ -8987,6 +9145,9 @@ function materialize_recursive(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>,
     }
     rbuf_free(&acc)
     rbuf_free(&deltab)
+    mem_free(head as ptr<void>)
+    mem_free(chain as ptr<void>)
+    mem_free(hrow as ptr<void>)
     return 0
 }
 

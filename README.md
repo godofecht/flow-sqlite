@@ -255,6 +255,17 @@ looped forever). `v_scalar_concat` now renders into the full 511-char Value
 text capacity, so concatenated text reaches the same length as any other
 text value, like sqlite3. The corpus gained `57_concat_length.sql`;
 self-checks grew to 727.
+
+**O(n) recursive-CTE UNION dedup**: the UNION accumulator was a full
+linear rescan of every accumulated row per new row (O(n^2)), which made
+deduplicated recursion unusable past a few thousand rows (2.8 s for 20k
+iterations). It now keeps a growable chained hash table (full-width cell
+hashing, doubled buckets on growth), so dedup is O(1) amortized: 20k
+iterations dropped to ~17 ms, and 1M iterations run in ~1.1 s. The same
+change fixed a real semantic bug — duplicate *seed* rows were never
+deduplicated, so `SELECT x FROM t UNION …` over a table with duplicate rows
+returned spurious extra rows; the seed is now a set too, matching sqlite.
+The corpus gained `58_recursive_dedup.sql`; self-checks grew to 732.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
@@ -408,10 +419,10 @@ original CREATE text; this engine does not).
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **727/727 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **732/732 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
 | **Triggers (`src/engine.flow`)** | ✅ `CREATE/DROP TRIGGER`, BEFORE/AFTER/INSTEAD OF, `NEW`/`OLD`, `WHEN`, `UPDATE OF`, `RAISE(...)`, firing order, recursion limit, persistence |
-| **Differential tests (`tests/`)** | ✅ 57 SQL scripts — 53 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 58 SQL scripts — 54 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -477,7 +488,7 @@ src/
 │                  # pipeline (GROUP BY / aggregates / ORDER BY / projection)
 ├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
 │                  # stack VM (vdbe_run), accumulator slots, result-buffer sort
-├── main.flow      # self-testing demo (727 checks, incl. joins + RETURNING + CTAS)
+├── main.flow      # self-testing demo (732 checks, incl. joins + RETURNING + CTAS)
 ├── repl.flow      # persistent interactive shell
 ├── bench.flow     # VDBE vs tree-walker: result-diff harness + timing table
 ├── persist_write.flow / persist_read.flow  # cross-run persistence demo

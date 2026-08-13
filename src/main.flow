@@ -2308,6 +2308,23 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 'a' UNION ALL SELECT x || 'b' FROM c WHERE length(x) < 200) SELECT max(length(x)) FROM c", 200, "concat recursive growth past 127")
 
+    # ---- recursive-CTE UNION dedup is a set (O(n) hash table, not O(n^2)) ----
+    db_exec(dbp, "CREATE TABLE m25t(x INTEGER);")
+    db_exec(dbp, "INSERT INTO m25t VALUES (1);")
+    db_exec(dbp, "INSERT INTO m25t VALUES (1);")
+    db_exec(dbp, "INSERT INTO m25t VALUES (2);")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT x FROM m25t UNION SELECT x+1 FROM c WHERE x < 3) SELECT count(*) FROM c", 3, "union dedup drops duplicate seed rows")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION SELECT 1.0 UNION SELECT x+1 FROM c WHERE x < 2) SELECT count(*) FROM c", 2, "union dedup merges INT 1 and REAL 1.0")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT NULL UNION SELECT x FROM c) SELECT count(*) FROM c", 1, "union dedup merges NULLs")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION SELECT x+1 FROM c WHERE x < 1000) SELECT count(*) FROM c", 1000, "union dedup scales past 256 buckets")
+    total = total + 1
+    pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT 1 UNION ALL SELECT x FROM c WHERE x < 1) SELECT count(*) FROM c", 2, "union all keeps duplicates")
+    db_exec(dbp, "DROP TABLE m25t;")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0
