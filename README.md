@@ -275,6 +275,14 @@ matching sqlite's cursor-open-level laziness:
 returns empty instead of erroring. Only a literal integer 0 folds (a real
 0.0, a computed 0, or FALSE do not) and OR never folds this way, matching
 sqlite exactly. The corpus gained `59_cte_fold.sql`; self-checks grew to 738.
+
+**Compound UNION type coercion**: when `UNION` dedups rows that compare equal
+but carry different storage classes, the surviving value is the **rightmost
+arm's** — `SELECT 1 UNION SELECT 1.0` now renders `1.0` (and `typeof()`
+reports `real`), matching SQLite's sorter, which emits the last of each equal
+run rather than the first. `INTERSECT`/`EXCEPT` keep the left operand's
+value, and `UNION ALL` never merges. The corpus gained
+`60_union_coercion.sql`; self-checks grew to 743.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
@@ -428,10 +436,10 @@ original CREATE text; this engine does not).
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **738/738 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **743/743 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
 | **Triggers (`src/engine.flow`)** | ✅ `CREATE/DROP TRIGGER`, BEFORE/AFTER/INSTEAD OF, `NEW`/`OLD`, `WHEN`, `UPDATE OF`, `RAISE(...)`, firing order, recursion limit, persistence |
-| **Differential tests (`tests/`)** | ✅ 59 SQL scripts — 55 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 60 SQL scripts — 56 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
@@ -497,7 +505,7 @@ src/
 │                  # pipeline (GROUP BY / aggregates / ORDER BY / projection)
 ├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
 │                  # stack VM (vdbe_run), accumulator slots, result-buffer sort
-├── main.flow      # self-testing demo (738 checks, incl. joins + RETURNING + CTAS)
+├── main.flow      # self-testing demo (743 checks, incl. joins + RETURNING + CTAS)
 ├── repl.flow      # persistent interactive shell
 ├── bench.flow     # VDBE vs tree-walker: result-diff harness + timing table
 ├── persist_write.flow / persist_read.flow  # cross-run persistence demo
@@ -615,7 +623,11 @@ arms — and the results then fold strictly left-to-right. Real SQLite gives
 this deviates from the SQL standard, which binds INTERSECT tighter — the
 engine matches SQLite, not the standard). `UNION`/`INTERSECT`/`EXCEPT`
 deduplicate row-wise (NULL == NULL); `ALL` variants keep duplicates via
-per-distinct-row multiplicities. The last arm's `ORDER BY` (ordinals or
+per-distinct-row multiplicities. When `UNION` dedups numerically-equal rows
+of different storage classes the **rightmost arm's value survives**
+(`SELECT 1 UNION SELECT 1.0` → `1.0`, matching SQLite's sorter, which emits
+the last of each equal run); `INTERSECT`/`EXCEPT` keep the left operand's
+value, and `UNION ALL` never merges. The last arm's `ORDER BY` (ordinals or
 leftmost-arm output column names) and `LIMIT` apply to the merged result;
 per-arm width mismatches raise sqlite's exact "SELECTs to the left and right
 of UNION..." error; `ORDER BY`/`LIMIT` before the final arm are parse

@@ -7428,9 +7428,12 @@ function setop_emit_dedup(out: ptr<ResultBuf>, out_n: ptr<i32>, rows: ptr<Row>, 
         }
         a = a + 1
     }
+    # SQLite's UNION dedup keeps the LAST row of each equal run: the sort is
+    # stable, so that is the rightmost arm's value (e.g. SELECT 1 UNION
+    # SELECT 1.0 yields REAL 1.0, not INTEGER 1). Emit the run's tail.
     let mut k: i32 = 0
     while k < n {
-        if k == 0 or row_eq(rows[order[k]], rows[order[k - 1]], w) == 0 {
+        if k == n - 1 or row_eq(rows[order[k]], rows[order[k + 1]], w) == 0 {
             rbuf_put(out, out_n[0], rows[order[k]], w)
             out_n[0] = out_n[0] + 1
         }

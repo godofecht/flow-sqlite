@@ -1082,6 +1082,16 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT n FROM m8a UNION SELECT v FROM m8a)", 6, "UNION int with text")
     total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(c) FROM (SELECT 1 AS c UNION SELECT 1.0)", "real", "UNION dedup keeps rightmost (REAL) survivor")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(c) FROM (SELECT 1.0 AS c UNION SELECT 1)", "integer", "UNION dedup keeps rightmost (INTEGER) survivor")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(c) FROM (SELECT 1 AS c INTERSECT SELECT 1.0)", "integer", "INTERSECT keeps left operand value")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(c) FROM (SELECT 1.0 AS c INTERSECT SELECT 1)", "real", "INTERSECT keeps left operand value 2")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(c) FROM (SELECT 1 AS c UNION SELECT 1.0 UNION SELECT 1)", "integer", "left-assoc fold survivor tracks rightmost row")
+    total = total + 1
     pass = pass + run_check(dbp, "SELECT (SELECT a FROM (SELECT 1 AS a UNION SELECT 2 ORDER BY 1 DESC LIMIT 1))", 2, "compound ORDER BY ordinal")
     total = total + 1
     pass = pass + run_check(dbp, "SELECT (SELECT a FROM (SELECT 1 AS a UNION SELECT 2 AS b ORDER BY a DESC LIMIT 1))", 2, "compound ORDER BY name")

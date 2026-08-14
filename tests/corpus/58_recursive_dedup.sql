@@ -12,8 +12,8 @@ INSERT INTO dsrc VALUES (3);
 -- duplicate seed rows collapse before the first recursive step
 WITH RECURSIVE c(x) AS (SELECT x FROM dsrc UNION SELECT x+1 FROM c WHERE x < 3) SELECT * FROM c ORDER BY x;
 WITH RECURSIVE c(x) AS (SELECT x FROM dsrc UNION SELECT x+1 FROM c WHERE x < 3) SELECT count(*) FROM c;
--- INT vs REAL cross-type dedup (1 and 1.0 are the same set element); count
--- avoids the compound-UNION coercion display divergence (1.0 vs 1)
+-- INT vs REAL cross-type dedup (1 and 1.0 are the same set element);
+-- count keeps the check stable regardless of which value survives the merge
 WITH RECURSIVE c(x) AS (SELECT 1 UNION SELECT 1.0 UNION SELECT x+1 FROM c WHERE x < 2) SELECT count(*) FROM c;
 -- NULL dedup: the NULL row is produced once, then recursion stops
 WITH RECURSIVE c(x) AS (SELECT NULL UNION SELECT x FROM c) SELECT count(*) FROM c;
