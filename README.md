@@ -283,6 +283,14 @@ reports `real`), matching SQLite's sorter, which emits the last of each equal
 run rather than the first. `INTERSECT`/`EXCEPT` keep the left operand's
 value, and `UNION ALL` never merges. The corpus gained
 `60_union_coercion.sql`; self-checks grew to 743.
+
+**Constant-fold audit**: a sweep of sqlite3ExprAnd / sqlite3ExprOr / CASE
+found that `0 AND x` / `x AND 0 -> 0` is the *only* prepare-time fold that
+drops a subquery. `1 AND x` and `0 OR x` are not identity-folded (`1 AND 5`
+stays `1`, not `5`), `1 OR x` never folds, NULL operands never fold, and
+CASE resolves every branch even with a constant guard — all verified
+byte-for-byte. The corpus gained `61_const_fold_audit.sql`; self-checks
+unchanged at 743.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
@@ -439,7 +447,7 @@ original CREATE text; this engine does not).
 | Self-test demo (`src/main.flow`) | ✅ **743/743 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
 | **Triggers (`src/engine.flow`)** | ✅ `CREATE/DROP TRIGGER`, BEFORE/AFTER/INSTEAD OF, `NEW`/`OLD`, `WHEN`, `UPDATE OF`, `RAISE(...)`, firing order, recursion limit, persistence |
-| **Differential tests (`tests/`)** | ✅ 60 SQL scripts — 56 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 61 SQL scripts — 57 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 
