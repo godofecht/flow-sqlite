@@ -4,14 +4,14 @@
 # ORDER BY, LIMIT, aggregate functions, arithmetic expressions).
 
 import sqlite.value {
-    Value, v_null, v_int, v_real, v_text, buf_set_str, buf_copy, buf_len,
-    buf_eq_ci, span_is_int, parse_i64_span, parse_f64_span, col_affinity,
-    str_eq, fmt_i64, AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT, AFF_NUMERIC,
-    TYPE_NULL, TYPE_INTEGER, TYPE_TEXT
+    Value, v_null, v_int, v_real, v_text, v_blob, buf_set_str, buf_copy,
+    buf_len, buf_eq_ci, span_is_int, parse_i64_span, parse_f64_span,
+    col_affinity, str_eq, fmt_i64, AFF_NONE, AFF_INTEGER, AFF_REAL,
+    AFF_TEXT, AFF_NUMERIC, TYPE_NULL, TYPE_INTEGER, TYPE_TEXT, TYPE_BLOB
 }
 import sqlite.tokenizer {
     Token, tokenize, tok_kind, tok_is_kw, tok_is_op, tok_raw_copy,
-    TK_EOF, TK_WORD, TK_NUMBER, TK_STRING, TK_OPERATOR
+    TK_EOF, TK_WORD, TK_NUMBER, TK_STRING, TK_OPERATOR, TK_BLOB
 }
 import sqlite.dynarr {
     i32arr_grow, valarr_grow, coldefarr_grow, namearr_grow, selarr_grow,
@@ -36,10 +36,13 @@ import sqlite.ast {
     WF_OFFSET_FOLLOWING, WF_UNBOUNDED_FOLLOWING,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
     OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT, OP_CONCAT,
-    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
+    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX, FN_GROUP_CONCAT,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
     FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    FN_DATE, FN_TIME, FN_DATETIME, FN_JULIANDAY, FN_UNIXEPOCH, FN_STRFTIME, FN_TIMEDIFF,
+    FN_PRINTF, FN_FORMAT, FN_QUOTE, FN_CHAR, FN_UNICODE, FN_RANDOM,
+    FN_SQLITE_VERSION, FN_LAST_INSERT_ROWID, FN_CHANGES, FN_TOTAL_CHANGES,
     FN_ROW_NUMBER, FN_RANK, FN_DENSE_RANK, FN_NTILE, FN_LAG, FN_LEAD,
     FN_FIRST_VALUE, FN_LAST_VALUE, FN_NTH_VALUE, FN_CUME_DIST, FN_PERCENT_RANK,
     TRG_BEFORE, TRG_AFTER, TRG_INSTEAD, TRG_EV_INSERT, TRG_EV_UPDATE, TRG_EV_DELETE,
@@ -428,7 +431,7 @@ function p_new_expr(p: ptr<Parser>) -> i32 {
     p[0].arena[idx] = Expr {
         kind: EX_LITERAL, op: 0, fnc: 0, col: 0 - 1,
         colname: NameBuf { b: [] }, tabname: NameBuf { b: [] }, lit: v_null(),
-        left: 0 - 1, right: 0 - 1, ti: 0, filter_expr: 0 - 1
+        left: 0 - 1, right: 0 - 1, ti: 0, filter_expr: 0 - 1, more: 0 - 1
     }
     return idx
 }
@@ -1346,6 +1349,13 @@ function p_parse_primary(p: ptr<Parser>) -> i32 {
         p_advance(p)
         return node
     }
+    if t.kind == TK_BLOB {
+        let node: i32 = p_new_expr(p)
+        p[0].arena[node].kind = EX_LITERAL
+        p[0].arena[node].lit = blob_literal_value(p, &t)
+        p_advance(p)
+        return node
+    }
     if p_kw(p, "NULL") {
         let node: i32 = p_new_expr(p)
         p[0].arena[node].kind = EX_LITERAL
@@ -1661,6 +1671,60 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     if str_eq(fname, "NONE") == 1 and p_kw(p, "RAISE") {
         fname = "RAISE"
     }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "DATE") {
+        fname = "DATE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "TIME") {
+        fname = "TIME"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "DATETIME") {
+        fname = "DATETIME"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "JULIANDAY") {
+        fname = "JULIANDAY"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "UNIXEPOCH") {
+        fname = "UNIXEPOCH"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "STRFTIME") {
+        fname = "STRFTIME"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "TIMEDIFF") {
+        fname = "TIMEDIFF"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "PRINTF") {
+        fname = "PRINTF"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "FORMAT") {
+        fname = "FORMAT"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "QUOTE") {
+        fname = "QUOTE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "CHAR") {
+        fname = "CHAR"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "UNICODE") {
+        fname = "UNICODE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "RANDOM") {
+        fname = "RANDOM"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SQLITE_VERSION") {
+        fname = "SQLITE_VERSION"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LAST_INSERT_ROWID") {
+        fname = "LAST_INSERT_ROWID"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "CHANGES") {
+        fname = "CHANGES"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "TOTAL_CHANGES") {
+        fname = "TOTAL_CHANGES"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "GROUP_CONCAT") {
+        fname = "GROUP_CONCAT"
+    }
     if str_eq(fname, "NONE") == 1 and p_kw(p, "ROW_NUMBER") {
         fname = "ROW_NUMBER"
     }
@@ -1768,6 +1832,60 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     if str_eq(fname, "HEX") {
         fnc = FN_HEX
     }
+    if str_eq(fname, "GROUP_CONCAT") {
+        fnc = FN_GROUP_CONCAT
+    }
+    if str_eq(fname, "DATE") {
+        fnc = FN_DATE
+    }
+    if str_eq(fname, "TIME") {
+        fnc = FN_TIME
+    }
+    if str_eq(fname, "DATETIME") {
+        fnc = FN_DATETIME
+    }
+    if str_eq(fname, "JULIANDAY") {
+        fnc = FN_JULIANDAY
+    }
+    if str_eq(fname, "UNIXEPOCH") {
+        fnc = FN_UNIXEPOCH
+    }
+    if str_eq(fname, "STRFTIME") {
+        fnc = FN_STRFTIME
+    }
+    if str_eq(fname, "TIMEDIFF") {
+        fnc = FN_TIMEDIFF
+    }
+    if str_eq(fname, "PRINTF") {
+        fnc = FN_PRINTF
+    }
+    if str_eq(fname, "FORMAT") {
+        fnc = FN_FORMAT
+    }
+    if str_eq(fname, "QUOTE") {
+        fnc = FN_QUOTE
+    }
+    if str_eq(fname, "CHAR") {
+        fnc = FN_CHAR
+    }
+    if str_eq(fname, "UNICODE") {
+        fnc = FN_UNICODE
+    }
+    if str_eq(fname, "RANDOM") {
+        fnc = FN_RANDOM
+    }
+    if str_eq(fname, "SQLITE_VERSION") {
+        fnc = FN_SQLITE_VERSION
+    }
+    if str_eq(fname, "LAST_INSERT_ROWID") {
+        fnc = FN_LAST_INSERT_ROWID
+    }
+    if str_eq(fname, "CHANGES") {
+        fnc = FN_CHANGES
+    }
+    if str_eq(fname, "TOTAL_CHANGES") {
+        fnc = FN_TOTAL_CHANGES
+    }
     if str_eq(fname, "RAISE") {
         fnc = FN_RAISE
     }
@@ -1866,7 +1984,7 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
         p_advance(p)
     } elif p_kw(p, "DISTINCT") == 1 {
         p_advance(p)   # DISTINCT
-        if fnc < FN_COUNT or fnc > FN_MAX {
+        if fnc != FN_GROUP_CONCAT and (fnc < FN_COUNT or fnc > FN_MAX) {
             p_set_err(p, "DISTINCT is not allowed in a non-aggregate function")
             return 0
         }
@@ -1905,6 +2023,40 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
                 nargs = 3
             }
         }
+        # SQLite allows any function up to 127 arguments; extra arguments
+        # beyond the three inline slots hang off an EX_ROW chain in Expr.more
+        # (head's left = 4th arg, col = extra count, right = next node)
+        while p_accept_op(p, ",") == 1 {
+            if nargs >= 127 {
+                p_set_err(p, p_err_two(p_err_two("too many arguments on function ", fname_lower(fnc)), "()"))
+                return 0
+            }
+            let ae: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            if p[0].arena[node].more < 0 {
+                let hrow: i32 = p_new_expr(p)
+                p[0].arena[hrow].kind = EX_ROW
+                p[0].arena[hrow].left = ae
+                p[0].arena[hrow].right = 0 - 1
+                p[0].arena[hrow].col = 1
+                p[0].arena[node].more = hrow
+            } else {
+                let nx: i32 = p_new_expr(p)
+                p[0].arena[nx].kind = EX_ROW
+                p[0].arena[nx].left = ae
+                p[0].arena[nx].right = 0 - 1
+                # append to the chain tail
+                let mut tail: i32 = p[0].arena[node].more
+                while p[0].arena[tail].right >= 0 {
+                    tail = p[0].arena[tail].right
+                }
+                p[0].arena[tail].right = nx
+                p[0].arena[p[0].arena[node].more].col = p[0].arena[p[0].arena[node].more].col + 1
+            }
+            nargs = nargs + 1
+        }
     }
     # (zero-argument calls: the closing paren is consumed below)
     # MIN/MAX with 2+ args are the scalar min()/max() functions
@@ -1914,6 +2066,70 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
         } else {
             p[0].arena[node].fnc = FN_MAX2
         }
+    }
+    # fixed-arity functions report sqlite's arity error; variadic functions
+    # (coalesce, char, printf, min/max scalar, date-family) accept any count
+    let mut armin: i32 = -1
+    let mut armax: i32 = -1
+    if fnc == FN_COUNT {
+        armin = 0
+        armax = 1
+    }
+    if fnc == FN_SUM or fnc == FN_AVG {
+        armin = 1
+        armax = 1
+    }
+    if fnc == FN_MIN or fnc == FN_MAX {
+        armin = 1   # 1 arg = aggregate; 2+ = scalar min()/max() (FN_MIN2)
+    }
+    if fnc == FN_GROUP_CONCAT {
+        armin = 1
+        armax = 2
+    }
+    if fnc == FN_LENGTH or fnc == FN_UPPER or fnc == FN_LOWER or fnc == FN_ABS
+        or fnc == FN_TYPEOF or fnc == FN_HEX or fnc == FN_QUOTE or fnc == FN_UNICODE {
+        armin = 1
+        armax = 1
+    }
+    if fnc == FN_ROUND {
+        armin = 1
+        armax = 2
+    }
+    if fnc == FN_COALESCE {
+        armin = 2
+    }
+    if fnc == FN_IFNULL or fnc == FN_NULLIF {
+        armin = 2
+        armax = 2
+    }
+    if fnc == FN_SUBSTR {
+        armin = 2
+        armax = 3
+    }
+    if fnc == FN_INSTR {
+        armin = 2
+        armax = 2
+    }
+    if fnc == FN_REPLACE {
+        armin = 3
+        armax = 3
+    }
+    if fnc == FN_TRIM or fnc == FN_LTRIM or fnc == FN_RTRIM {
+        armin = 1
+        armax = 2
+    }
+    if fnc == FN_RANDOM or fnc == FN_SQLITE_VERSION or fnc == FN_LAST_INSERT_ROWID
+        or fnc == FN_CHANGES or fnc == FN_TOTAL_CHANGES {
+        armin = 0
+        armax = 0
+    }
+    if fnc == FN_TIMEDIFF {
+        armin = 2
+        armax = 2
+    }
+    if armin >= 0 and (nargs < armin or (armax >= 0 and nargs > armax)) {
+        p_set_err(p, p_err_two(p_err_two("wrong number of arguments to function ", fname_lower(fnc)), "()"))
+        return 0
     }
     if p_accept_op(p, ")") == 0 {
         p_set_err(p, "expected )")
@@ -1947,7 +2163,7 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
             p_set_err(p, "FILTER clause may only be used with aggregate window functions")
             return 0
         }
-        if fnc < FN_COUNT or fnc > FN_MAX {
+        if fnc != FN_GROUP_CONCAT and (fnc < FN_COUNT or fnc > FN_MAX) {
             p_set_err(p, p_err_two(p_err_two("FILTER may not be used with non-aggregate ", fname_lower(fnc)), "()"))
             return 0
         }
@@ -2104,6 +2320,75 @@ function fname_lower(fnc: i32) -> string {
     }
     if fnc == FN_HEX {
         return "hex"
+    }
+    if fnc == FN_COUNT {
+        return "count"
+    }
+    if fnc == FN_SUM {
+        return "sum"
+    }
+    if fnc == FN_AVG {
+        return "avg"
+    }
+    if fnc == FN_MIN {
+        return "min"
+    }
+    if fnc == FN_MAX {
+        return "max"
+    }
+    if fnc == FN_MIN2 or fnc == FN_MAX2 {
+        return "min"
+    }
+    if fnc == FN_GROUP_CONCAT {
+        return "group_concat"
+    }
+    if fnc == FN_DATE {
+        return "date"
+    }
+    if fnc == FN_TIME {
+        return "time"
+    }
+    if fnc == FN_DATETIME {
+        return "datetime"
+    }
+    if fnc == FN_JULIANDAY {
+        return "julianday"
+    }
+    if fnc == FN_UNIXEPOCH {
+        return "unixepoch"
+    }
+    if fnc == FN_STRFTIME {
+        return "strftime"
+    }
+    if fnc == FN_TIMEDIFF {
+        return "timediff"
+    }
+    if fnc == FN_PRINTF or fnc == FN_FORMAT {
+        return "printf"
+    }
+    if fnc == FN_QUOTE {
+        return "quote"
+    }
+    if fnc == FN_CHAR {
+        return "char"
+    }
+    if fnc == FN_UNICODE {
+        return "unicode"
+    }
+    if fnc == FN_RANDOM {
+        return "random"
+    }
+    if fnc == FN_SQLITE_VERSION {
+        return "sqlite_version"
+    }
+    if fnc == FN_LAST_INSERT_ROWID {
+        return "last_insert_rowid"
+    }
+    if fnc == FN_CHANGES {
+        return "changes"
+    }
+    if fnc == FN_TOTAL_CHANGES {
+        return "total_changes"
     }
     return "function"
 }
@@ -2489,6 +2774,15 @@ function p_resolve_win_expr(p: ptr<Parser>, s: ptr<Stmt>, eidx: i32) -> i32 {
         if e.filter_expr >= 0 and p_resolve_win_expr(p, s, e.filter_expr) == 0 {
             return 0
         }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if p_resolve_win_expr(p, s, p[0].arena[cn].left) == 0 {
+                    return 0
+                }
+                cn = p[0].arena[cn].right
+            }
+        }
         return 1
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
@@ -2567,7 +2861,7 @@ function p_parse_frame_bound(p: ptr<Parser>, kind: ptr<i32>, off: ptr<i32>) -> i
 function p_expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
     let e: Expr = p[0].arena[eidx]
     if e.kind == EX_FUNC {
-        if e.fnc >= 1 and e.fnc <= 5 {
+        if e.fnc == FN_GROUP_CONCAT or (e.fnc >= 1 and e.fnc <= 5) {
             return 1
         }
         if e.right >= 0 and p_expr_has_func(p, e.right) == 1 {
@@ -2581,6 +2875,15 @@ function p_expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
         }
         if e.filter_expr >= 0 and p_expr_has_func(p, e.filter_expr) == 1 {
             return 1
+        }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if p_expr_has_func(p, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
         }
         return 0
     }
@@ -2640,6 +2943,15 @@ function p_expr_has_window(p: ptr<Parser>, eidx: i32) -> i32 {
         if e.filter_expr >= 0 and p_expr_has_window(p, e.filter_expr) == 1 {
             return 1
         }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if p_expr_has_window(p, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
+        }
         return 0
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
@@ -2690,6 +3002,39 @@ function string_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
     }
     buf[j] = 0
     return v_text(buf, 0, j)
+}
+
+# build a BLOB value from a blob-literal token (hex digits between the
+# quotes; the tokenizer guarantees an even digit count)
+function blob_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
+    let mut buf: array<u8, 512> = []
+    let src: ptr<u8> = t[0].raw
+    let total: i32 = t[0].len
+    let mut i: i32 = 2   # skip x'
+    let mut j: i32 = 0
+    while i < total - 1 and j < 511 {
+        let mut hi: i32 = src[i] as i32
+        if hi >= 97 {
+            hi = hi - 87
+        } elif hi >= 65 {
+            hi = hi - 55
+        } else {
+            hi = hi - 48
+        }
+        let mut lo: i32 = src[i + 1] as i32
+        if lo >= 97 {
+            lo = lo - 87
+        } elif lo >= 65 {
+            lo = lo - 55
+        } else {
+            lo = lo - 48
+        }
+        buf[j] = ((hi << 4) | lo) as u8
+        j = j + 1
+        i = i + 2
+    }
+    buf[j] = 0
+    return v_blob(buf, 0, j)
 }
 
 function parse_update(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
@@ -3109,6 +3454,56 @@ function parse_txn(p: ptr<Parser>, s: ptr<Stmt>, kind: i32) -> i32 {
     return 1
 }
 
+# Parse a column type name, possibly multi-word (SQLite's grammar consumes
+# a chain of identifiers: DOUBLE PRECISION, CHARACTER VARYING(n), NATIVE
+# CHARACTER(7), UNSIGNED BIG INT, BINARY LARGE OBJECT), plus the optional
+# (n[,m]) argument list (consumed and ignored, like SQLite). Words that start
+# a column constraint (PRIMARY KEY / NOT NULL / DEFAULT / ...) stop the name,
+# since SQLite's `ids` accepts identifiers only, never keywords. Writes the
+# concatenated name into tn and returns its length; 0 = no declared type;
+# -1 = unbalanced parens (caller must abort the parse).
+function p_parse_coltype(p: ptr<Parser>, tn: ptr<u8>, tncap: i32) -> i32 {
+    let tt: Token = p_peek(p)
+    if tt.kind != TK_WORD {
+        return 0
+    }
+    let mut tnlen: i32 = tok_raw_copy(p[0].toks, p[0].pos, tn, tncap)
+    p_advance(p)
+    let mut nwords: i32 = 1
+    while nwords < 5 and tnlen < tncap - 4 and p[0].pos < p[0].ntok {
+        let wt: Token = p[0].toks[p[0].pos]
+        if wt.kind != TK_WORD {
+            break
+        }
+        if tok_is_kw(p[0].toks, p[0].pos, "PRIMARY") == 1 or tok_is_kw(p[0].toks, p[0].pos, "UNIQUE") == 1 or tok_is_kw(p[0].toks, p[0].pos, "NOT") == 1 or tok_is_kw(p[0].toks, p[0].pos, "NULL") == 1 or tok_is_kw(p[0].toks, p[0].pos, "DEFAULT") == 1 or tok_is_kw(p[0].toks, p[0].pos, "CHECK") == 1 or tok_is_kw(p[0].toks, p[0].pos, "REFERENCES") == 1 or tok_is_kw(p[0].toks, p[0].pos, "CONSTRAINT") == 1 or tok_is_kw(p[0].toks, p[0].pos, "COLLATE") == 1 or tok_is_kw(p[0].toks, p[0].pos, "GENERATED") == 1 or tok_is_kw(p[0].toks, p[0].pos, "AS") == 1 or tok_is_kw(p[0].toks, p[0].pos, "AUTOINCREMENT") == 1 {
+            break
+        }
+        tn[tnlen] = 32
+        tnlen = tnlen + 1
+        tnlen = tnlen + tok_raw_copy(p[0].toks, p[0].pos, tn + tnlen, tncap - tnlen)
+        p_advance(p)
+        nwords = nwords + 1
+    }
+    if p_accept_op(p, "(") == 1 {
+        let mut depth: i32 = 1
+        while depth > 0 and p[0].pos < p[0].ntok {
+            let mut ck: Token = p[0].toks[p[0].pos]
+            if ck.kind == TK_OPERATOR and tok_is_op(p[0].toks, p[0].pos, "(") == 1 {
+                depth = depth + 1
+            }
+            if ck.kind == TK_OPERATOR and tok_is_op(p[0].toks, p[0].pos, ")") == 1 {
+                depth = depth - 1
+            }
+            p_advance(p)
+        }
+        if depth > 0 {
+            p_set_err(p, "unexpected token: ")
+            return -1
+        }
+    }
+    return tnlen
+}
+
 function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     let cstart: i32 = p[0].pos   # token index of CREATE
     p_advance(p)   # CREATE
@@ -3200,14 +3595,16 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             return 0
         }
         # column type: keep the exact declared name (INTEGER PRIMARY KEY is
-        # the rowid alias only when the type is exactly INTEGER)
+        # the rowid alias only when the type is exactly INTEGER). A trailing
+        # (n[,m]) argument list — VARCHAR(20), DECIMAL(8,2) — is consumed and
+        # ignored (SQLite keeps only the base name for affinity).
         let mut tn: array<u8, 128> = []
-        let mut tnlen: i32 = 0
-        let tt: Token = p_peek(p)
-        if tt.kind == TK_WORD {
-            tnlen = tok_raw_copy(p[0].toks, p[0].pos, tn, 127)
+        let mut tnlen: i32 = p_parse_coltype(p, tn, 127)
+        if tnlen < 0 {
+            return 0
+        }
+        if tnlen > 0 {
             s[0].create.cols[ncols].aff = col_affinity(tn, tnlen)
-            p_advance(p)
         } else {
             s[0].create.cols[ncols].aff = AFF_NONE
         }
@@ -3409,6 +3806,15 @@ function dflt_has_col(p: ptr<Parser>, eidx: i32) -> i32 {
         }
         if e.left >= 0 and dflt_has_col(p, e.left) == 1 {
             return 1
+        }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if dflt_has_col(p, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
         }
         return 0
     }
@@ -3925,12 +4331,13 @@ function parse_add_column(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_read_name(p, cd.name.b, 127) == 0 {
         return 0
     }
-    let tt: Token = p_peek(p)
-    if tt.kind == TK_WORD {
-        let mut tn: array<u8, 128> = []
-        let tnlen: i32 = tok_raw_copy(p[0].toks, p[0].pos, tn, 127)
+    let mut tn: array<u8, 128> = []
+    let tnlen: i32 = p_parse_coltype(p, tn, 127)
+    if tnlen < 0 {
+        return 0
+    }
+    if tnlen > 0 {
         cd.aff = col_affinity(tn, tnlen)
-        p_advance(p)
     }
     while true {
         if p_kw(p, "PRIMARY") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "KEY") == 1 {

@@ -9,6 +9,7 @@ export const TK_NUMBER: i32 = 2
 export const TK_STRING: i32 = 3
 export const TK_OPERATOR: i32 = 4
 export const TK_BAD: i32 = 5
+export const TK_BLOB: i32 = 6
 
 export const MAX_TOKENS: i32 = 400
 
@@ -152,6 +153,51 @@ export function tokenize(sql: string, toks: ptr<Token>, max_toks: i32) -> i32 {
                 } else {
                     break
                 }
+            }
+            # blob literal x'...' / X'...' (an X immediately followed by a
+            # quote): scan the hex digits, then the closing quote; an odd
+            # digit count, a non-hex digit, or an over-long token is a
+            # malformed literal (TK_BAD → parse error, like SQLite's
+            # "unrecognized token")
+            if len == 1 and (c == 120 or c == 88) and p[i + 1] as i32 == 39 {
+                let mut bl: i32 = 2   # x'
+                let mut okh: i32 = 1
+                while true {
+                    let bc: i32 = p[i + bl] as i32
+                    if bc == 39 {
+                        bl = bl + 1
+                        break
+                    }
+                    if bc == 0 {
+                        okh = 0
+                        break
+                    }
+                    if (bc < 48 or bc > 57) and (bc < 97 or bc > 102) and (bc < 65 or bc > 70) {
+                        okh = 0
+                        break
+                    }
+                    bl = bl + 1
+                }
+                # hex digits = bl - 3 (x, quote, closing quote); must be even
+                if okh == 1 and ((bl - 3) % 2) == 1 {
+                    okh = 0
+                }
+                if okh == 1 and bl > 64 {
+                    okh = 0   # too long for the token's raw buffer
+                }
+                let mut tb: Token = empty_token()
+                if okh == 1 {
+                    tb.kind = TK_BLOB
+                } else {
+                    tb.kind = TK_BAD
+                }
+                tb.start = i
+                tb.len = bl
+                copy_raw(p, i, bl, &tb)
+                toks[n] = tb
+                n = n + 1
+                i = i + bl
+                continue
             }
             let mut t: Token = empty_token()
             t.kind = TK_WORD

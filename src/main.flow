@@ -2349,6 +2349,49 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT 1 UNION ALL SELECT x FROM c WHERE x < 1) SELECT count(*) FROM c", 2, "union all keeps duplicates")
     db_exec(dbp, "DROP TABLE m25t;")
 
+    # ---- milestone 24: date/time + scalar functions + variadic args ----
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT strftime('%Y', '2024-03-05 12:34:56')", "2024", "strftime year")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT cast(strftime('%m', '2024-03-05') as integer)", 3, "strftime month")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT cast(julianday('2024-01-01') - julianday('2024-01-03') as integer)", -2, "julianday diff")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT cast(strftime('%s', '1970-01-02 00:00:00') as integer)", 86400, "strftime epoch")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT date('2024-01-31', '+1 month')", "2024-03-02", "date carries into next month")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT printf('%05d', 42)", "00042", "printf zero-pad")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT printf('%s|%5s|%-5s|', 'a', 'b', 'c')", "a|    b|c    |", "printf width justify")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT printf('%c%c%c', 72, 105, 33)", "713", "printf %c first digit")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT char(72,105,33)", "Hi!", "char codepoints")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT quote(x'0102')", "X'0102'", "quote blob")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT printf('%d %d %d %d', 1, 2, 3, 4)", "1 2 3 4", "printf variadic 4 args")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT coalesce(NULL, NULL, 42)", 42, "coalesce variadic")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT max(1, 5, 3)", 5, "max variadic")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT group_concat('a')", "a", "group_concat 1-arg")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT unicode('A')", 65, "unicode codepoint")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT lower(x'4142')", "ab", "blob literal decodes")
+    db_exec(dbp, "CREATE TABLE vc(v VARCHAR(20), d DECIMAL(8,2), p DOUBLE PRECISION);")
+    db_exec(dbp, "INSERT INTO vc VALUES ('12.5', '12.5', '12.5');")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT v || '|' || d || '|' || typeof(p) FROM vc", "12.5|12.5|real", "multi-word + arg types")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT timediff('2024-03-05', '2024-03-01')", "+0000-00-04 00:00:00.000", "timediff days")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT timediff('2024-03-05 12:00:00', '2024-03-05 13:30:00')", "-0000-00-00 01:30:00.000", "timediff negative hms")
+    db_exec(dbp, "DROP TABLE vc;")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

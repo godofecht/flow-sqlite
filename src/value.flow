@@ -7,6 +7,9 @@ extern {
     function memcmp(a: ptr<u8>, b: ptr<u8>, n: i64) -> i32
     function strcmp(a: string, b: string) -> i32
     function strtod(nptr: ptr<u8>, endptr: ptr<ptr<u8> >) -> f64
+    function time(p: ptr<i64>) -> i64
+    function localtime_r(t: ptr<i64>, tm: ptr<u8>) -> ptr<u8>
+    function strftime(out: ptr<u8>, max: i64, fmt: string, tm: ptr<u8>) -> i64
 }
 
 # ---- Storage classes (SQLite ordering: NULL < INTEGER/REAL < TEXT < BLOB) ----
@@ -52,6 +55,22 @@ export function v_real(x: f64) -> Value {
 # text value from a byte span src[start .. start+len)
 export function v_text(src: ptr<u8>, start: i32, len: i32) -> Value {
     let mut v: Value = Value { t: TYPE_TEXT, i: 0, r: 0.0, tlen: 0, txt: [] }
+    let mut cap: i32 = 511
+    if len < cap {
+        cap = len
+    }
+    let mut j: i32 = 0
+    while j < cap {
+        v.txt[j] = src[start + j]
+        j = j + 1
+    }
+    v.txt[cap] = 0
+    v.tlen = cap
+    return v
+}
+
+export function v_blob(src: ptr<u8>, start: i32, len: i32) -> Value {
+    let mut v: Value = Value { t: TYPE_BLOB, i: 0, r: 0.0, tlen: 0, txt: [] }
     let mut cap: i32 = 511
     if len < cap {
         cap = len
@@ -245,65 +264,40 @@ function span_eq_ci(src: ptr<u8>, len: i32, kw: string) -> i32 {
     return 1
 }
 
+# SQLite's sqlite3AffinityType: a case-insensitive scan of the declared
+# type name for the substrings INT / CHAR / CLOB / TEXT / BLOB / REAL / FLOA /
+# DOUB, in that priority order. INT wins wherever it appears (scan stops);
+# CHAR/CLOB/TEXT override BLOB and REAL; BLOB overrides REAL; REAL/FLOA/DOUB
+# only apply while nothing stronger has matched; everything else is NUMERIC.
+# This makes multi-word types (DOUBLE PRECISION, CHARACTER VARYING(n),
+# UNSIGNED BIG INT, BINARY LARGE OBJECT) resolve the same way SQLite does.
 export function col_affinity(type_name: ptr<u8>, len: i32) -> i32 {
-    if span_eq_ci(type_name, len, "INT") {
-        return AFF_INTEGER
+    let mut aff: i32 = AFF_NUMERIC
+    let mut i: i32 = 0
+    while i < len {
+        if i >= 3 {
+            if span_eq_ci(type_name + i - 3, 4, "CHAR") == 1 {
+                aff = AFF_TEXT
+            } elif span_eq_ci(type_name + i - 3, 4, "CLOB") == 1 {
+                aff = AFF_TEXT
+            } elif span_eq_ci(type_name + i - 3, 4, "TEXT") == 1 {
+                aff = AFF_TEXT
+            } elif span_eq_ci(type_name + i - 3, 4, "BLOB") == 1 and (aff == AFF_NUMERIC or aff == AFF_REAL) {
+                aff = AFF_NONE
+            } elif span_eq_ci(type_name + i - 3, 4, "REAL") == 1 and aff == AFF_NUMERIC {
+                aff = AFF_REAL
+            } elif span_eq_ci(type_name + i - 3, 4, "FLOA") == 1 and aff == AFF_NUMERIC {
+                aff = AFF_REAL
+            } elif span_eq_ci(type_name + i - 3, 4, "DOUB") == 1 and aff == AFF_NUMERIC {
+                aff = AFF_REAL
+            }
+        }
+        if i >= 2 and span_eq_ci(type_name + i - 2, 3, "INT") == 1 {
+            return AFF_INTEGER
+        }
+        i = i + 1
     }
-    if span_eq_ci(type_name, len, "INTEGER") {
-        return AFF_INTEGER
-    }
-    if span_eq_ci(type_name, len, "TINYINT") {
-        return AFF_INTEGER
-    }
-    if span_eq_ci(type_name, len, "SMALLINT") {
-        return AFF_INTEGER
-    }
-    if span_eq_ci(type_name, len, "MEDIUMINT") {
-        return AFF_INTEGER
-    }
-    if span_eq_ci(type_name, len, "BIGINT") {
-        return AFF_INTEGER
-    }
-    if span_eq_ci(type_name, len, "INT2") {
-        return AFF_INTEGER
-    }
-    if span_eq_ci(type_name, len, "INT8") {
-        return AFF_INTEGER
-    }
-    if span_eq_ci(type_name, len, "TEXT") {
-        return AFF_TEXT
-    }
-    if span_eq_ci(type_name, len, "CLOB") {
-        return AFF_TEXT
-    }
-    if span_eq_ci(type_name, len, "CHAR") {
-        return AFF_TEXT
-    }
-    if span_eq_ci(type_name, len, "VARCHAR") {
-        return AFF_TEXT
-    }
-    if span_eq_ci(type_name, len, "NCHAR") {
-        return AFF_TEXT
-    }
-    if span_eq_ci(type_name, len, "NVARCHAR") {
-        return AFF_TEXT
-    }
-    if span_eq_ci(type_name, len, "CHARACTER") {
-        return AFF_TEXT
-    }
-    if span_eq_ci(type_name, len, "REAL") {
-        return AFF_REAL
-    }
-    if span_eq_ci(type_name, len, "FLOAT") {
-        return AFF_REAL
-    }
-    if span_eq_ci(type_name, len, "DOUBLE") {
-        return AFF_REAL
-    }
-    if span_eq_ci(type_name, len, "BLOB") {
-        return AFF_NONE
-    }
-    return AFF_NUMERIC
+    return aff
 }
 
 # SQLite comparison affinity (datatype3 §5): numeric-class affinity
@@ -655,7 +649,8 @@ export function v_format(v: Value, dst: ptr<u8>, cap: i32) -> i32 {
     if v.t == TYPE_REAL {
         return fmt_f64(dst, cap, v.r)
     }
-    if v.t == TYPE_TEXT {
+    if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
+        # blobs render as their raw bytes (the CLI writes them verbatim)
         return buf_copy(dst, cap, v.txt, v.tlen)
     }
     dst[0] = 0
@@ -1526,6 +1521,98 @@ export function v_scalar_coalesce(a: Value, b: Value, c: Value, nargs: i32) -> V
     return v_null()
 }
 
+# coalesce/ifnull with extra arguments beyond the three inline slots
+export function v_scalar_coalesce_more(a: Value, b: Value, c: Value, nargs: i32, xv: ptr<Value>, nx: i32) -> Value {
+    if a.t != TYPE_NULL {
+        return a
+    }
+    if nargs >= 2 and b.t != TYPE_NULL {
+        return b
+    }
+    if nargs >= 3 and c.t != TYPE_NULL {
+        return c
+    }
+    let mut i: i32 = 0
+    while i < nx {
+        if xv[i].t != TYPE_NULL {
+            return xv[i]
+        }
+        i = i + 1
+    }
+    return v_null()
+}
+
+# scalar min()/max() with extra arguments: fold over the inline slots first,
+# then the extras; any NULL anywhere makes the result NULL (SQLite semantics)
+export function v_scalar_minmax_more(a: Value, b: Value, c: Value, nargs: i32, xv: ptr<Value>, nx: i32, is_max: i32) -> Value {
+    let mut acc: Value = a
+    if nargs >= 2 {
+        if b.t == TYPE_NULL {
+            return v_null()
+        }
+        let mut cm2: i32 = v_compare(acc, b)
+        if (is_max == 1 and cm2 < 0) or (is_max == 0 and cm2 > 0) {
+            acc = b
+        }
+    }
+    if nargs >= 3 {
+        if c.t == TYPE_NULL {
+            return v_null()
+        }
+        let mut cm3: i32 = v_compare(acc, c)
+        if (is_max == 1 and cm3 < 0) or (is_max == 0 and cm3 > 0) {
+            acc = c
+        }
+    }
+    let mut i: i32 = 0
+    while i < nx {
+        if xv[i].t == TYPE_NULL {
+            return v_null()
+        }
+        let mut cmx: i32 = v_compare(acc, xv[i])
+        if (is_max == 1 and cmx < 0) or (is_max == 0 and cmx > 0) {
+            acc = xv[i]
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+# char() with extra arguments beyond the three inline slots
+export function v_scalar_char_more(a: Value, b: Value, c: Value, nargs: i32, xv: ptr<Value>, nx: i32) -> Value {
+    let mut out: array<u8, 512> = []
+    let mut op: i32 = 0
+    let mut ai: i32 = 0
+    while ai < nargs and op < 500 {
+        let mut v: Value = a
+        if ai == 1 {
+            v = b
+        }
+        if ai == 2 {
+            v = c
+        }
+        if ai >= 3 {
+            v = xv[ai - 3]
+        }
+        let mut cp: i32 = 0
+        if v.t == TYPE_INTEGER {
+            cp = v.i as i32
+        } elif v.t == TYPE_REAL {
+            cp = v.r as i32
+        } else {
+            let nv: Value = v_to_num(v)
+            cp = nv.i as i32
+        }
+        if cp < 0 or cp > 1114111 {   # 0x10FFFF
+            cp = 65533   # 0xFFFD
+        }
+        dt_utf8_put(out, &op, 500, cp)
+        ai = ai + 1
+    }
+    out[op] = 0
+    return v_text(out, 0, op)
+}
+
 # nullif(a, b): NULL if a == b (by value), else a
 export function v_scalar_nullif(a: Value, b: Value) -> Value {
     if v_compare(a, b) == 0 {
@@ -1558,6 +1645,23 @@ export const FN_SCALAR_RTRIM: i32 = 114
 export const FN_SCALAR_HEX: i32 = 115
 export const FN_SCALAR_MIN2: i32 = 116
 export const FN_SCALAR_MAX2: i32 = 117
+export const FN_SCALAR_DATE: i32 = 119
+export const FN_SCALAR_TIME: i32 = 120
+export const FN_SCALAR_DATETIME: i32 = 121
+export const FN_SCALAR_JULIANDAY: i32 = 122
+export const FN_SCALAR_UNIXEPOCH: i32 = 123
+export const FN_SCALAR_STRFTIME: i32 = 124
+export const FN_SCALAR_PRINTF: i32 = 125
+export const FN_SCALAR_FORMAT: i32 = 126
+export const FN_SCALAR_QUOTE: i32 = 127
+export const FN_SCALAR_CHAR: i32 = 128
+export const FN_SCALAR_UNICODE: i32 = 129
+export const FN_SCALAR_RANDOM: i32 = 130
+export const FN_SCALAR_SQLITE_VERSION: i32 = 131
+export const FN_SCALAR_LAST_INSERT_ROWID: i32 = 132
+export const FN_SCALAR_CHANGES: i32 = 133
+export const FN_SCALAR_TOTAL_CHANGES: i32 = 134
+export const FN_SCALAR_TIMEDIFF: i32 = 135
 
 # coerce a value to a number for numeric function args (substr/round/instr's
 # position args): text parses as int or real, non-numeric text is 0
@@ -1643,5 +1747,2000 @@ export function v_scalar_apply(fnc: i32, a: Value, b: Value, c: Value, nargs: i3
     if fnc == FN_SCALAR_MAX2 {
         return v_scalar_minmax(a, b, 1)
     }
+    if fnc == FN_SCALAR_DATE or fnc == FN_SCALAR_TIME or fnc == FN_SCALAR_DATETIME
+        or fnc == FN_SCALAR_JULIANDAY or fnc == FN_SCALAR_UNIXEPOCH
+        or fnc == FN_SCALAR_STRFTIME or fnc == FN_SCALAR_TIMEDIFF {
+        return v_date_scalar(fnc, a, b, c, nargs)
+    }
+    if fnc == FN_SCALAR_PRINTF or fnc == FN_SCALAR_FORMAT {
+        return v_scalar_printf(a, b, c, v_null(), nargs)
+    }
+    if fnc == FN_SCALAR_QUOTE {
+        return v_scalar_quote(a)
+    }
+    if fnc == FN_SCALAR_CHAR {
+        return v_scalar_char(a, b, c, nargs)
+    }
+    if fnc == FN_SCALAR_UNICODE {
+        return v_scalar_unicode(a)
+    }
+    if fnc == FN_SCALAR_SQLITE_VERSION {
+        let mut vbuf: array<u8, 16> = []
+        let n: i32 = buf_set_str(vbuf, 15, "3.51.0")
+        return v_text(vbuf, 0, n)
+    }
     return v_null()
+}
+
+# variadic entry: functions whose argument list exceeds the three inline slots
+# (right/col/left) pass the extras in xv[0..nx). Used by the VDBE VM and the
+# tree-walker when Expr.more is set. Functions with no variadic form fall
+# back to the fixed-arity dispatcher (their arity was validated at parse).
+export function v_scalar_apply_more(fnc: i32, a: Value, b: Value, c: Value, nargs: i32, xv: ptr<Value>, nx: i32) -> Value {
+    if fnc == FN_SCALAR_COALESCE or fnc == FN_SCALAR_IFNULL {
+        if nargs > 3 or nx > 0 {
+            return v_scalar_coalesce_more(a, b, c, nargs, xv, nx)
+        }
+        return v_scalar_coalesce(a, b, c, nargs)
+    }
+    if fnc == FN_SCALAR_MIN2 or fnc == FN_SCALAR_MAX2 {
+        let mut is_max: i32 = 0
+        if fnc == FN_SCALAR_MAX2 {
+            is_max = 1
+        }
+        if nargs > 2 or nx > 0 {
+            return v_scalar_minmax_more(a, b, c, nargs, xv, nx, is_max)
+        }
+        return v_scalar_minmax(a, b, is_max)
+    }
+    if fnc == FN_SCALAR_PRINTF or fnc == FN_SCALAR_FORMAT {
+        if nargs > 3 or nx > 0 {
+            return v_scalar_printf_more(a, b, c, v_null(), nargs, xv, nx)
+        }
+        return v_scalar_printf(a, b, c, v_null(), nargs)
+    }
+    if fnc == FN_SCALAR_CHAR {
+        if nargs > 3 or nx > 0 {
+            return v_scalar_char_more(a, b, c, nargs, xv, nx)
+        }
+        return v_scalar_char(a, b, c, nargs)
+    }
+    return v_scalar_apply(fnc, a, b, c, nargs)
+}
+
+# ============================================================================
+# Date and time functions — a faithful port of SQLite's src/date.c (3.51): the
+# same Julian-day math (iJD = milliseconds since -4713-11-24 12:00 UTC), ISO
+# parse, modifiers, and output formatting. Functions return NULL on any parse
+# or range error, exactly like SQLite.
+# ============================================================================
+
+# mirrors SQLite's DateTime struct (the subset we need)
+struct DT {
+    Y: i32,
+    M: i32,
+    D: i32,
+    h: i32,
+    m: i32,
+    s: f64,
+    validYMD: i32,
+    validHMS: i32,
+    validJD: i32,
+    rawS: i32,
+    tz: i32,        # minutes east of UTC
+    isUtc: i32,
+    isLocal: i32,
+    isError: i32,
+    iJD: i64
+}
+
+function dt_zero() -> DT {
+    return DT { Y: 0, M: 0, D: 0, h: 0, m: 0, s: 0.0, validYMD: 0, validHMS: 0,
+        validJD: 0, rawS: 0, tz: 0, isUtc: 0, isLocal: 0, isError: 0, iJD: 0 }
+}
+
+# max iJD = JD 5373484.5 (9999-12-31 23:59:59.999)
+export const DT_JD_MAX: i64 = 464269060800000
+
+function dt_valid_jd(iJD: i64) -> i32 {
+    if iJD >= 0 and iJD <= DT_JD_MAX {
+        return 1
+    }
+    return 0
+}
+
+function dt_is_leap(y: i32) -> i32 {
+    if (y % 4) == 0 and ((y % 100) != 0 or (y % 400) == 0) {
+        return 1
+    }
+    return 0
+}
+
+function dt_compute_jd(d: ptr<DT>) {
+    if d[0].validJD == 1 {
+        return
+    }
+    let mut Y: i32 = 2000
+    let mut M: i32 = 1
+    let mut D: i32 = 1
+    if d[0].validYMD == 1 {
+        Y = d[0].Y
+        M = d[0].M
+        D = d[0].D
+    }
+    if Y < -4713 or Y > 9999 or d[0].rawS == 1 {
+        d[0].isError = 1
+        return
+    }
+    if M <= 2 {
+        Y = Y - 1
+        M = M + 12
+    }
+    let A: i64 = ((Y + 4800) as i64) / 100
+    let B: i64 = 38 - A + (A / 4)
+    let X1: i64 = (36525 * ((Y + 4716) as i64)) / 100
+    let X2: i64 = (306001 * ((M + 1) as i64)) / 10000
+    let mut jd: f64 = ((X1 + X2 + (D as i64) + B) as f64 - 1524.5) * 86400000.0
+    d[0].iJD = jd as i64
+    d[0].validJD = 1
+    if d[0].validHMS == 1 {
+        d[0].iJD = d[0].iJD + (d[0].h as i64) * 3600000 + (d[0].m as i64) * 60000
+            + ((d[0].s * 1000.0 + 0.5) as i64)
+        if d[0].tz != 0 {
+            d[0].iJD = d[0].iJD - (d[0].tz as i64) * 60000
+            d[0].validYMD = 0
+            d[0].validHMS = 0
+            d[0].tz = 0
+            d[0].isUtc = 1
+            d[0].isLocal = 0
+        }
+    }
+}
+
+function dt_compute_ymd(d: ptr<DT>) {
+    if d[0].validYMD == 1 {
+        return
+    }
+    if d[0].validJD == 0 {
+        d[0].Y = 2000
+        d[0].M = 1
+        d[0].D = 1
+    } elif dt_valid_jd(d[0].iJD) == 0 {
+        d[0].isError = 1
+        return
+    } else {
+        let Z: i64 = (d[0].iJD + 43200000) / 86400000
+        let alpha: i64 = ((Z as f64 + 32044.75) / 36524.25) as i64 - 52
+        let A: i64 = Z + 1 + alpha - ((alpha + 100) / 4) + 25
+        let B: i64 = A + 1524
+        let C: i64 = (((B - 122.1) as f64 / 365.25) as f64) as i64
+
+        let Dd: i64 = (36525 * (C % 32768)) / 100
+        let E: i64 = (((B - Dd) as f64 / 30.6001) as f64) as i64
+        let X1: i64 = ((30.6001 * (E as f64)) as f64) as i64
+        d[0].D = (B - Dd - X1) as i32
+        if E < 14 {
+            d[0].M = (E - 1) as i32
+        } else {
+            d[0].M = (E - 13) as i32
+        }
+        if d[0].M > 2 {
+            d[0].Y = (C - 4716) as i32
+        } else {
+            d[0].Y = (C - 4715) as i32
+        }
+    }
+    d[0].validYMD = 1
+}
+
+function dt_compute_hms(d: ptr<DT>) {
+    if d[0].validHMS == 1 {
+        return
+    }
+    dt_compute_jd(d)
+    let day_ms: i32 = ((d[0].iJD + 43200000) % 86400000) as i32
+    d[0].s = ((day_ms % 60000) as f64) / 1000.0
+    let day_min: i32 = day_ms / 60000
+    d[0].m = day_min % 60
+    d[0].h = day_min / 60
+    d[0].rawS = 0
+    d[0].validHMS = 1
+}
+
+function dt_clear_ymd_hms_tz(d: ptr<DT>) {
+    d[0].validYMD = 0
+    d[0].validHMS = 0
+    d[0].tz = 0
+}
+
+function dt_days_after_jan01(d: ptr<DT>) -> i32 {
+    let mut jan01: DT = d[0]
+    jan01.validJD = 0
+    jan01.M = 1
+    jan01.D = 1
+    dt_compute_jd(&jan01)
+    return ((d[0].iJD - jan01.iJD + 43200000) / 86400000) as i32
+}
+
+# 0 = Monday .. 6 = Sunday (SQLite's daysAfterMonday)
+function dt_days_after_monday(d: ptr<DT>) -> i32 {
+    return (((d[0].iJD + 43200000) / 86400000) % 7) as i32
+}
+
+# 0 = Sunday .. 6 = Saturday (SQLite's daysAfterSunday)
+function dt_days_after_sunday(d: ptr<DT>) -> i32 {
+    return (((d[0].iJD + 129600000) / 86400000) % 7) as i32
+}
+
+# parse exactly n decimal digits in [minv, maxv] at *pos; advance on success
+function dt_digits(z: ptr<u8>, zlen: i32, pos: ptr<i32>, n: i32, minv: i32, maxv: i32, out: ptr<i32>) -> i32 {
+    let mut i: i32 = pos[0]
+    let mut v: i32 = 0
+    let mut k: i32 = 0
+    while k < n {
+        if i >= zlen {
+            return 1
+        }
+        let c: i32 = z[i] as i32
+        if c < 48 or c > 57 {
+            return 1
+        }
+        v = v * 10 + (c - 48)
+        i = i + 1
+        k = k + 1
+    }
+    if v < minv or v > maxv {
+        return 1
+    }
+    out[0] = v
+    pos[0] = i
+    return 0
+}
+
+# parse an optional ±HH:MM / Z timezone suffix from *pos; the string must end
+# right after it. 0 = ok, 1 = error (trailing junk or no parse).
+function dt_parse_tz(z: ptr<u8>, zlen: i32, pos: ptr<i32>, d: ptr<DT>) -> i32 {
+    while pos[0] < zlen and (z[pos[0]] == 32 or z[pos[0]] == 9) {
+        pos[0] = pos[0] + 1
+    }
+    d[0].tz = 0
+    if pos[0] >= zlen {
+        return 0
+    }
+    let c: i32 = z[pos[0]] as i32
+    let mut sgn: i32 = 0
+    if c == 45 {
+        sgn = -1
+        pos[0] = pos[0] + 1
+    } elif c == 43 {
+        sgn = 1
+        pos[0] = pos[0] + 1
+    } elif c == 90 or c == 122 {   # Z z
+        pos[0] = pos[0] + 1
+        d[0].isLocal = 0
+        d[0].isUtc = 1
+        while pos[0] < zlen and (z[pos[0]] == 32 or z[pos[0]] == 9) {
+            pos[0] = pos[0] + 1
+        }
+        if pos[0] < zlen {
+            return 1
+        }
+        return 0
+    } else {
+        return 1
+    }
+    let mut nh: i32 = 0
+    let mut nm: i32 = 0
+    if dt_digits(z, zlen, pos, 2, 0, 14, &nh) != 0 {
+        return 1
+    }
+    if pos[0] >= zlen or z[pos[0]] != 58 {   # ':'
+        return 1
+    }
+    pos[0] = pos[0] + 1
+    if dt_digits(z, zlen, pos, 2, 0, 59, &nm) != 0 {
+        return 1
+    }
+    d[0].tz = sgn * (nm + nh * 60)
+    if d[0].tz == 0 {
+        d[0].isLocal = 0
+        d[0].isUtc = 1
+    }
+    while pos[0] < zlen and (z[pos[0]] == 32 or z[pos[0]] == 9) {
+        pos[0] = pos[0] + 1
+    }
+    if pos[0] < zlen {
+        return 1
+    }
+    return 0
+}
+
+# parse HH:MM[:SS[.FFF]] at *pos then the timezone; 0 = ok
+function dt_parse_hms(z: ptr<u8>, zlen: i32, pos: ptr<i32>, d: ptr<DT>) -> i32 {
+    let mut h: i32 = 0
+    let mut m: i32 = 0
+    let mut s: i32 = 0
+    let mut ms: f64 = 0.0
+    if dt_digits(z, zlen, pos, 2, 0, 24, &h) != 0 {
+        return 1
+    }
+    if pos[0] >= zlen or z[pos[0]] != 58 {
+        return 1
+    }
+    pos[0] = pos[0] + 1
+    if dt_digits(z, zlen, pos, 2, 0, 59, &m) != 0 {
+        return 1
+    }
+    if pos[0] < zlen and z[pos[0]] == 58 {
+        pos[0] = pos[0] + 1
+        if dt_digits(z, zlen, pos, 2, 0, 59, &s) != 0 {
+            return 1
+        }
+        if pos[0] < zlen and z[pos[0]] == 46 and pos[0] + 1 < zlen
+            and z[pos[0] + 1] >= 48 and z[pos[0] + 1] <= 57 {
+            let mut scale: f64 = 1.0
+            pos[0] = pos[0] + 1
+            while pos[0] < zlen and z[pos[0]] >= 48 and z[pos[0]] <= 57 {
+                ms = ms * 10.0 + ((z[pos[0]] as i32) - 48) as f64
+                scale = scale * 10.0
+                pos[0] = pos[0] + 1
+            }
+            ms = ms / scale
+            if ms > 0.999 {
+                ms = 0.999
+            }
+        }
+    }
+    d[0].validJD = 0
+    d[0].rawS = 0
+    d[0].validHMS = 1
+    d[0].h = h
+    d[0].m = m
+    d[0].s = (s as f64) + ms
+    return dt_parse_tz(z, zlen, pos, d)
+}
+
+# parse [−]YYYY-MM-DD[ T]HH:MM[:SS[.FFF]][±HH:MM] at *pos; 0 = ok
+function dt_parse_ymd(z: ptr<u8>, zlen: i32, pos: ptr<i32>, d: ptr<DT>) -> i32 {
+    let mut neg: i32 = 0
+    if pos[0] < zlen and z[pos[0]] == 45 {
+        pos[0] = pos[0] + 1
+        neg = 1
+    }
+    let mut Y: i32 = 0
+    let mut M: i32 = 0
+    let mut D: i32 = 0
+    if dt_digits(z, zlen, pos, 4, 0, 9999, &Y) != 0 {
+        return 1
+    }
+    if pos[0] >= zlen or z[pos[0]] != 45 {
+        return 1
+    }
+    pos[0] = pos[0] + 1
+    if dt_digits(z, zlen, pos, 2, 1, 12, &M) != 0 {
+        return 1
+    }
+    if pos[0] >= zlen or z[pos[0]] != 45 {
+        return 1
+    }
+    pos[0] = pos[0] + 1
+    if dt_digits(z, zlen, pos, 2, 1, 31, &D) != 0 {
+        return 1
+    }
+    while pos[0] < zlen and (z[pos[0]] == 32 or z[pos[0]] == 9 or z[pos[0]] == 84) {
+        pos[0] = pos[0] + 1
+    }
+    let saved: i32 = pos[0]
+    if dt_parse_hms(z, zlen, pos, d) == 0 {
+        # date + time
+    } elif saved >= zlen {
+        d[0].validHMS = 0
+    } else {
+        return 1
+    }
+    d[0].validJD = 0
+    d[0].validYMD = 1
+    if neg == 1 {
+        d[0].Y = 0 - Y
+    } else {
+        d[0].Y = Y
+    }
+    d[0].M = M
+    d[0].D = D
+    if d[0].tz != 0 {
+        dt_compute_jd(d)
+    }
+    return 0
+}
+
+# strtod-style whole-string float parse (SQLite's sqlite3AtoF); 1 = full parse
+function dt_atof(z: ptr<u8>, zlen: i32, start: i32, out: ptr<f64>) -> i32 {
+    let mut i: i32 = start
+    let mut neg: i32 = 0
+    if i < zlen and z[i] == 43 {
+        i = i + 1
+    } elif i < zlen and z[i] == 45 {
+        neg = 1
+        i = i + 1
+    }
+    let mut val: f64 = 0.0
+    let mut nd: i32 = 0
+    while i < zlen and z[i] >= 48 and z[i] <= 57 {
+        val = val * 10.0 + ((z[i] as i32) - 48) as f64
+        i = i + 1
+        nd = nd + 1
+    }
+    let mut frac: f64 = 0.1
+    if i < zlen and z[i] == 46 {
+        i = i + 1
+        while i < zlen and z[i] >= 48 and z[i] <= 57 {
+            val = val + ((z[i] as i32) - 48) as f64 * frac
+            frac = frac / 10.0
+            i = i + 1
+            nd = nd + 1
+        }
+    }
+    if i < zlen and (z[i] == 101 or z[i] == 69) {   # e E
+        let mut eneg: i32 = 0
+        let mut j: i32 = i + 1
+        if j < zlen and z[j] == 43 {
+            j = j + 1
+        } elif j < zlen and z[j] == 45 {
+            eneg = 1
+            j = j + 1
+        }
+        let mut ev: i64 = 0
+        let mut edn: i32 = 0
+        while j < zlen and z[j] >= 48 and z[j] <= 57 {
+            ev = ev * 10 + ((z[j] as i32) - 48)
+            j = j + 1
+            edn = edn + 1
+        }
+        if edn == 0 {
+            return 0
+        }
+        if eneg == 1 {
+            ev = 0 - ev
+        }
+        let mut p10: f64 = 1.0
+        let mut k: i64 = ev
+        if k < 0 {
+            k = 0 - k
+        }
+        let mut kk: i64 = 0
+        while kk < k and kk < 400 {
+            p10 = p10 * 10.0
+            kk = kk + 1
+        }
+        if ev < 0 {
+            val = val / p10
+        } else {
+            val = val * p10
+        }
+        i = j
+    }
+    if nd == 0 {
+        return 0
+    }
+    if i != zlen {
+        return 0
+    }
+    if neg == 1 {
+        val = 0.0 - val
+    }
+    out[0] = val
+    return 1
+}
+
+# a raw numeric time value (JD / unix-seconds pending modifiers)
+function dt_set_raw(d: ptr<DT>, r: f64) {
+    d[0].s = r
+    d[0].rawS = 1
+    if r >= 0.0 and r < 5373484.5 {
+        d[0].iJD = (r * 86400000.0 + 0.5) as i64
+        d[0].validJD = 1
+    }
+}
+
+# 'now': current unix time → iJD
+function dt_set_now(d: ptr<DT>) {
+    let mut t: i64 = 0
+    time(&t)
+    d[0].iJD = t * 1000 + 210866760000000
+    d[0].validJD = 1
+    d[0].isUtc = 1
+    d[0].isLocal = 0
+}
+
+# local-time offset (seconds east of UTC) at unix time t; huge sentinel on error
+function dt_tz_offset_sec(t: i64) -> i64 {
+    let mut tt: i64 = t
+    let mut tm: array<u8, 64> = []
+    if localtime_r(&tt, tm) == null {
+        return 4611686018427387903
+    }
+    let mut zbuf: array<u8, 16> = []
+    strftime(zbuf, 16, "%z", tm)
+    let n: i32 = buf_len(zbuf)
+    if n < 5 {
+        return 0
+    }
+    let mut sgn: i64 = 1
+    let mut i: i32 = 0
+    if zbuf[0] == 43 {
+        sgn = 1
+        i = 1
+    } elif zbuf[0] == 45 {
+        sgn = -1
+        i = 1
+    } else {
+        return 0
+    }
+    let mut hh: i64 = 0
+    let mut mm: i64 = 0
+    while i < n and zbuf[i] >= 48 and zbuf[i] <= 57 {
+        if i < 3 {
+            hh = hh * 10 + ((zbuf[i] as i32) - 48)
+        } else {
+            mm = mm * 10 + ((zbuf[i] as i32) - 48)
+        }
+        i = i + 1
+    }
+    return sgn * (hh * 3600 + mm * 60)
+}
+
+# 'localtime': shift the (UTC) instant to the local wall clock
+function dt_to_local(d: ptr<DT>) -> i32 {
+    dt_compute_jd(d)
+    let unixt: i64 = d[0].iJD / 1000 - 210866760000
+    let off: i64 = dt_tz_offset_sec(unixt)
+    if off == 4611686018427387903 {
+        return 1
+    }
+    d[0].iJD = d[0].iJD + off * 1000
+    d[0].validYMD = 0
+    d[0].validHMS = 0
+    d[0].validJD = 1
+    d[0].tz = 0
+    d[0].isError = 0
+    d[0].rawS = 0
+    return 0
+}
+
+# 'utc': shift the (local) wall clock to UTC (same iterative guess as SQLite)
+function dt_to_utc(d: ptr<DT>) -> i32 {
+    dt_compute_jd(d)
+    let iorig: i64 = d[0].iJD
+    let iguess: i64 = iorig
+    let mut ierr: i64 = 0
+    let mut cnt: i32 = 0
+    while true {
+        let unixt: i64 = (iguess - ierr) / 1000 - 210866760000
+        let off: i64 = dt_tz_offset_sec(unixt)
+        if off == 4611686018427387903 {
+            return 1
+        }
+        let wall: i64 = (iguess - ierr) + off * 1000
+        ierr = wall - iorig
+        if ierr == 0 or cnt >= 3 {
+            break
+        }
+        cnt = cnt + 1
+    }
+    d[0].iJD = iguess
+    d[0].validJD = 1
+    d[0].validYMD = 0
+    d[0].validHMS = 0
+    d[0].tz = 0
+    d[0].isUtc = 1
+    d[0].isLocal = 0
+    return 0
+}
+
+# 'auto': raw numbers in unix-seconds range become timestamps, else stay JD
+function dt_auto_adjust(d: ptr<DT>) {
+    if d[0].rawS == 0 or d[0].validJD == 1 {
+        d[0].rawS = 0
+    } elif d[0].s >= -210866760000.0 and d[0].s <= 253402300799.0 {
+        let r: f64 = d[0].s * 1000.0 + 210866760000000.0
+        dt_clear_ymd_hms_tz(d)
+        d[0].iJD = (r + 0.5) as i64
+        d[0].validJD = 1
+        d[0].rawS = 0
+    }
+}
+
+function dt_span_eq(z: ptr<u8>, off: i32, len: i32, kw: string) -> i32 {
+    let kp: ptr<u8> = kw
+    let mut i: i32 = 0
+    while i < len {
+        let c: i32 = z[off + i] as i32
+        let k: i32 = kp[i] as i32
+        let mut lc: i32 = c
+        let mut lk: i32 = k
+        if lc >= 65 and lc <= 90 {
+            lc = lc + 32
+        }
+        if lk >= 65 and lk <= 90 {
+            lk = lk + 32
+        }
+        if lc != lk {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+# match a unit word (trailing 's' already stripped) → 0..5 index
+function dt_match_unit(z: ptr<u8>, off: i32, un: i32, out: ptr<i32>) -> i32 {
+    if un == 6 and dt_span_eq(z, off, 6, "second") == 1 {
+        out[0] = 0
+        return 1
+    }
+    if un == 6 and dt_span_eq(z, off, 6, "minute") == 1 {
+        out[0] = 1
+        return 1
+    }
+    if un == 4 and dt_span_eq(z, off, 4, "hour") == 1 {
+        out[0] = 2
+        return 1
+    }
+    if un == 3 and dt_span_eq(z, off, 3, "day") == 1 {
+        out[0] = 3
+        return 1
+    }
+    if un == 5 and dt_span_eq(z, off, 5, "month") == 1 {
+        out[0] = 4
+        return 1
+    }
+    if un == 4 and dt_span_eq(z, off, 4, "year") == 1 {
+        out[0] = 5
+        return 1
+    }
+    return 0
+}
+
+# the "NNN units" modifier
+function dt_mod_num(z: ptr<u8>, zlen: i32, d: ptr<DT>) -> i32 {
+    let mut n: i32 = 0
+    while n < zlen {
+        let c: i32 = z[n] as i32
+        if c == 58 or c == 32 or c == 9 {
+            break
+        }
+        n = n + 1
+    }
+    if n == 0 {
+        return 1
+    }
+    let mut r: f64 = 0.0
+    if dt_atof(z, n, 0, &r) == 0 {
+        return 1
+    }
+    let mut u: i32 = n
+    while u < zlen and (z[u] == 32 or z[u] == 9) {
+        u = u + 1
+    }
+    let mut un: i32 = zlen - u
+    if un >= 1 and z[zlen - 1] == 115 {   # trailing 's'
+        un = un - 1
+    }
+    if un < 3 or un > 10 {
+        return 1
+    }
+    let mut ui: i32 = 0
+    if dt_match_unit(z, u, un, &ui) == 0 {
+        return 1
+    }
+    let mut limit: f64 = 1.0
+    if ui == 0 {
+        limit = 464269060800.0
+    } elif ui == 1 {
+        limit = 7737817680.0
+    } elif ui == 2 {
+        limit = 128963628.0
+    } elif ui == 3 {
+        limit = 5373485.0
+    } elif ui == 4 {
+        limit = 176546.0
+    } else {
+        limit = 14713.0
+    }
+    if r <= (0.0 - limit) or r >= limit {
+        return 1
+    }
+    dt_compute_jd(d)
+    let mut rrounder: f64 = 0.5
+    if r < 0.0 {
+        rrounder = -0.5
+    }
+    if ui == 4 {
+        # months: add to M with carry, then recompute the JD
+        dt_compute_ymd(d)
+        dt_compute_hms(d)
+        d[0].M = d[0].M + (r as i32)
+        let mut x: i32 = (d[0].M - 1) / 12
+        if d[0].M <= 0 {
+            x = (d[0].M - 12) / 12
+        }
+        d[0].Y = d[0].Y + x
+        d[0].M = d[0].M - x * 12
+        d[0].validJD = 0
+        r = r - ((r as i32) as f64)
+    } elif ui == 5 {
+        # years
+        dt_compute_ymd(d)
+        dt_compute_hms(d)
+        d[0].Y = d[0].Y + (r as i32)
+        d[0].validJD = 0
+        r = r - ((r as i32) as f64)
+    }
+    dt_compute_jd(d)
+    let mut xf: f64 = 1.0
+    if ui == 0 {
+        xf = 1.0
+    } elif ui == 1 {
+        xf = 60.0
+    } elif ui == 2 {
+        xf = 3600.0
+    } elif ui == 3 {
+        xf = 86400.0
+    } elif ui == 4 {
+        xf = 2592000.0
+    } else {
+        xf = 31536000.0
+    }
+    d[0].iJD = d[0].iJD + ((r * 1000.0 * xf + rrounder) as i64)
+    dt_clear_ymd_hms_tz(d)
+    return 0
+}
+
+# one modifier; idx is 1-based position among the modifiers
+function dt_mod(z: ptr<u8>, zlen: i32, d: ptr<DT>, idx: i32) -> i32 {
+    if zlen == 0 {
+        return 1
+    }
+    let c0: i32 = z[0] as i32
+    if c0 == 97 {   # 'a' → auto
+        if dt_span_eq(z, 0, zlen, "auto") == 1 {
+            if idx > 1 {
+                return 1
+            }
+            dt_auto_adjust(d)
+            return 0
+        }
+    } elif c0 == 106 {   # 'j' → julianday
+        if dt_span_eq(z, 0, zlen, "julianday") == 1 {
+            if idx > 1 {
+                return 1
+            }
+            if d[0].validJD == 1 and d[0].rawS == 1 {
+                d[0].rawS = 0
+                return 0
+            }
+        }
+    } elif c0 == 108 {   # 'l' → localtime
+        if dt_span_eq(z, 0, zlen, "localtime") == 1 {
+            if dt_to_local(d) != 0 {
+                return 1
+            }
+            d[0].isUtc = 0
+            d[0].isLocal = 1
+            return 0
+        }
+    } elif c0 == 117 {   # 'u' → unixepoch / utc
+        if dt_span_eq(z, 0, zlen, "unixepoch") == 1 and d[0].rawS == 1 {
+            if idx > 1 {
+                return 1
+            }
+            let r: f64 = d[0].s * 1000.0 + 210866760000000.0
+            if r >= 0.0 and r < 464269060800000.0 {
+                dt_clear_ymd_hms_tz(d)
+                d[0].iJD = (r + 0.5) as i64
+                d[0].validJD = 1
+                d[0].rawS = 0
+                return 0
+            }
+        } elif dt_span_eq(z, 0, zlen, "utc") == 1 {
+            if d[0].isUtc == 0 {
+                if dt_to_utc(d) != 0 {
+                    return 1
+                }
+            }
+            return 0
+        }
+    } elif c0 == 119 {   # 'w' → weekday N
+        if zlen >= 8 and dt_span_eq(z, 0, 8, "weekday ") == 1 {
+            let mut r: f64 = 0.0
+            if dt_atof(z, zlen, 8, &r) == 1 and r >= -6.0 and r <= 6.0 {
+                let ni: i64 = r as i64
+                if (ni as f64) == r {
+                    let n: i32 = ni as i32
+                    dt_compute_ymd(d)
+                    dt_compute_hms(d)
+                    d[0].tz = 0
+                    d[0].validJD = 0
+                    dt_compute_jd(d)
+                    let mut Z: i64 = ((d[0].iJD + 129600000) / 86400000) % 7
+                    let mut nn: i32 = n
+                    if nn < 0 {
+                        nn = 0 - nn
+                    }
+                    if Z != (nn as i64) {
+                        if Z > (nn as i64) {
+                            Z = Z - 7
+                        }
+                        d[0].iJD = d[0].iJD + ((nn as i64) - Z) * 86400000
+                        # a '-' anywhere in the number → previous occurrence
+                        let mut hasm: i32 = 0
+                        let mut hi: i32 = 8
+                        while hi < zlen {
+                            if z[hi] == 45 {
+                                hasm = 1
+                            }
+                            hi = hi + 1
+                        }
+                        if hasm == 1 {
+                            d[0].iJD = d[0].iJD - 7 * 86400000
+                        }
+                    }
+                    dt_clear_ymd_hms_tz(d)
+                    return 0
+                }
+            }
+        }
+    } elif c0 == 115 {   # 's' → start of day/month/year
+        if zlen >= 9 and dt_span_eq(z, 0, 9, "start of ") == 1 {
+            if d[0].validJD == 0 and d[0].validYMD == 0 and d[0].validHMS == 0 {
+                return 1
+            }
+            dt_compute_ymd(d)
+            d[0].validHMS = 1
+            d[0].h = 0
+            d[0].m = 0
+            d[0].s = 0.0
+            d[0].rawS = 0
+            d[0].tz = 0
+            d[0].validJD = 0
+            if dt_span_eq(z, 0, zlen, "start of month") == 1 {
+                d[0].D = 1
+                return 0
+            }
+            if dt_span_eq(z, 0, zlen, "start of year") == 1 {
+                d[0].M = 1
+                d[0].D = 1
+                return 0
+            }
+            if dt_span_eq(z, 0, zlen, "start of day") == 1 {
+                return 0
+            }
+        }
+    } elif (c0 >= 48 and c0 <= 57) or c0 == 43 or c0 == 45 {
+        return dt_mod_num(z, zlen, d)
+    }
+    return 1
+}
+
+# parse the base value + modifiers (isDate); 0 = ok
+function dt_init(d: ptr<DT>, a: Value, b: Value, c: Value, nargs: i32) -> i32 {
+    if nargs == 0 {
+        dt_set_now(d)
+    } else {
+        if a.t == TYPE_INTEGER or a.t == TYPE_REAL {
+            let mut r: f64 = a.r
+            if a.t == TYPE_INTEGER {
+                r = a.i as f64
+            }
+            dt_set_raw(d, r)
+        } elif a.t == TYPE_TEXT {
+            if dt_parse_dt(a.txt, a.tlen, d) != 0 {
+                return 1
+            }
+        } else {
+            return 1
+        }
+        if nargs >= 2 {
+            if b.t != TYPE_TEXT {
+                return 1
+            }
+            if dt_mod(b.txt, b.tlen, d, 1) != 0 {
+                return 1
+            }
+        }
+        if nargs >= 3 {
+            if c.t != TYPE_TEXT {
+                return 1
+            }
+            if dt_mod(c.txt, c.tlen, d, 2) != 0 {
+                return 1
+            }
+        }
+    }
+    dt_compute_jd(d)
+    if d[0].isError == 1 or dt_valid_jd(d[0].iJD) == 0 {
+        return 1
+    }
+    # single-arg YMD dates with day overflow normalize through the JD
+    # (date('2023-02-31') → 2023-03-03)
+    if nargs == 1 and d[0].validYMD == 1 and d[0].D > 28 {
+        d[0].validYMD = 0
+    }
+    return 0
+}
+
+# parse the base time string (parseDateOrTime); 0 = ok
+function dt_parse_dt(z: ptr<u8>, zlen: i32, d: ptr<DT>) -> i32 {
+    let mut pos: i32 = 0
+    if dt_parse_ymd(z, zlen, &pos, d) == 0 {
+        return 0
+    }
+    let mut pos2: i32 = 0
+    if dt_parse_hms(z, zlen, &pos2, d) == 0 {
+        return 0
+    }
+    if zlen == 3 and z[0] == 110 and z[1] == 111 and z[2] == 119 {   # now
+        dt_set_now(d)
+        return 0
+    }
+    let mut r: f64 = 0.0
+    if dt_atof(z, zlen, 0, &r) == 1 {
+        dt_set_raw(d, r)
+        return 0
+    }
+    return 1
+}
+
+# append helpers for the text formatters -------------------------------------
+
+# append v as decimal with printf-style width/padding
+function dt_put_i(out: ptr<u8>, pos: ptr<i32>, cap: i32, v: i64, width: i32, zero: i32, left: i32) {
+    let mut tmp: array<u8, 24> = []
+    let n: i32 = fmt_i64(tmp, 24, v)
+    let mut pad: i32 = width - n
+    if pad < 0 {
+        pad = 0
+    }
+    if left == 1 {
+        let mut k: i32 = 0
+        while k < n and pos[0] < cap {
+            out[pos[0]] = tmp[k]
+            pos[0] = pos[0] + 1
+            k = k + 1
+        }
+        k = 0
+        while k < pad and pos[0] < cap {
+            out[pos[0]] = 32
+            pos[0] = pos[0] + 1
+            k = k + 1
+        }
+    } elif zero == 1 {
+        let mut k2: i32 = 0
+        if n >= 1 and tmp[0] == 45 {
+            out[pos[0]] = 45
+            pos[0] = pos[0] + 1
+            k2 = 1
+        }
+        let mut z2: i32 = 0
+        while z2 < pad and pos[0] < cap {
+            out[pos[0]] = 48
+            pos[0] = pos[0] + 1
+            z2 = z2 + 1
+        }
+        while k2 < n and pos[0] < cap {
+            out[pos[0]] = tmp[k2]
+            pos[0] = pos[0] + 1
+            k2 = k2 + 1
+        }
+    } else {
+        let mut s: i32 = 0
+        while s < pad and pos[0] < cap {
+            out[pos[0]] = 32
+            pos[0] = pos[0] + 1
+            s = s + 1
+        }
+        let mut k3: i32 = 0
+        while k3 < n and pos[0] < cap {
+            out[pos[0]] = tmp[k3]
+            pos[0] = pos[0] + 1
+            k3 = k3 + 1
+        }
+    }
+}
+
+# build a "%.Nc"-style format into fb
+function dt_build_fmt(fb: ptr<u8>, conv: i32, prec: i32) {
+    let mut k: i32 = 0
+    fb[0] = 37   # %
+    k = 1
+    if prec >= 0 {
+        fb[k] = 46   # .
+        k = k + 1
+        let mut dtmp: array<u8, 8> = []
+        let dn: i32 = fmt_i64(dtmp, 7, prec as i64)
+        let mut j: i32 = 0
+        while j < dn and k < 10 {
+            fb[k] = dtmp[j]
+            k = k + 1
+            j = j + 1
+        }
+    }
+    fb[k] = conv as u8
+    k = k + 1
+    fb[k] = 0
+}
+
+# snprintf a double with the given conv/precision into out (no padding)
+function dt_put_f(out: ptr<u8>, pos: ptr<i32>, cap: i32, r: f64, conv: i32, prec: i32) {
+    let mut fb: array<u8, 12> = []
+    dt_build_fmt(fb, conv, prec)
+    let mut tmp: array<u8, 64> = []
+    snprintf(tmp, 64, fb, r)
+    let n: i32 = buf_len(tmp)
+    let mut i: i32 = 0
+    while i < n and pos[0] < cap {
+        out[pos[0]] = tmp[i]
+        pos[0] = pos[0] + 1
+        i = i + 1
+    }
+}
+
+# strftime %f: %06.3f of the seconds (zero-padded to width 6)
+function dt_put_secs(out: ptr<u8>, pos: ptr<i32>, cap: i32, r: f64) {
+    let mut fb: array<u8, 8> = []
+    dt_build_fmt(fb, 102, 3)   # %.3f
+    let mut tmp: array<u8, 24> = []
+    snprintf(tmp, 24, fb, r)
+    let n: i32 = buf_len(tmp)
+    let mut pad: i32 = 6 - n
+    if pad < 0 {
+        pad = 0
+    }
+    let mut z: i32 = 0
+    while z < pad and pos[0] < cap {
+        out[pos[0]] = 48
+        pos[0] = pos[0] + 1
+        z = z + 1
+    }
+    let mut i: i32 = 0
+    while i < n and pos[0] < cap {
+        out[pos[0]] = tmp[i]
+        pos[0] = pos[0] + 1
+        i = i + 1
+    }
+}
+
+# strftime core
+function dt_strftime(d: ptr<DT>, fmt: ptr<u8>, fmtlen: i32) -> Value {
+    dt_compute_jd(d)
+    dt_compute_ymd(d)
+    dt_compute_hms(d)
+    if d[0].isError == 1 {
+        return v_null()
+    }
+    let mut out: array<u8, 512> = []
+    let mut op: i32 = 0
+    let mut i: i32 = 0
+    while i < fmtlen and op < 500 {
+        if fmt[i] != 37 {   # not '%'
+            out[op] = fmt[i]
+            op = op + 1
+            i = i + 1
+            continue
+        }
+        i = i + 1
+        if i >= fmtlen {
+            out[op] = 37
+            op = op + 1
+            break
+        }
+        let cf: i32 = fmt[i] as i32
+        i = i + 1
+        if cf == 100 or cf == 101 {   # d e
+            if cf == 100 {
+                dt_put_i(out, &op, 500, d[0].D as i64, 2, 1, 0)
+            } else {
+                dt_put_i(out, &op, 500, d[0].D as i64, 2, 0, 0)
+            }
+        } elif cf == 102 {   # f
+            let mut s: f64 = d[0].s
+            if s > 59.999 {
+                s = 59.999
+            }
+            dt_put_secs(out, &op, 500, s)
+        } elif cf == 70 {   # F
+            dt_put_i(out, &op, 500, d[0].Y as i64, 4, 1, 0)
+            out[op] = 45
+            op = op + 1
+            dt_put_i(out, &op, 500, d[0].M as i64, 2, 1, 0)
+            out[op] = 45
+            op = op + 1
+            dt_put_i(out, &op, 500, d[0].D as i64, 2, 1, 0)
+        } elif cf == 71 or cf == 103 {   # G g
+            let mut y: DT = d[0]
+            y.iJD = y.iJD + ((3 - dt_days_after_monday(d)) as i64) * 86400000
+            y.validYMD = 0
+            dt_compute_ymd(&y)
+            if cf == 103 {
+                dt_put_i(out, &op, 500, (y.Y % 100) as i64, 2, 1, 0)
+            } else {
+                dt_put_i(out, &op, 500, y.Y as i64, 4, 1, 0)
+            }
+        } elif cf == 72 or cf == 107 {   # H k
+            if cf == 72 {
+                dt_put_i(out, &op, 500, d[0].h as i64, 2, 1, 0)
+            } else {
+                dt_put_i(out, &op, 500, d[0].h as i64, 2, 0, 0)
+            }
+        } elif cf == 73 or cf == 108 {   # I l
+            let mut hh: i32 = d[0].h
+            if hh > 12 {
+                hh = hh - 12
+            }
+            if hh == 0 {
+                hh = 12
+            }
+            if cf == 73 {
+                dt_put_i(out, &op, 500, hh as i64, 2, 1, 0)
+            } else {
+                dt_put_i(out, &op, 500, hh as i64, 2, 0, 0)
+            }
+        } elif cf == 106 {   # j
+            dt_put_i(out, &op, 500, (dt_days_after_jan01(d) + 1) as i64, 3, 1, 0)
+        } elif cf == 74 {   # J
+            dt_put_f(out, &op, 500, (d[0].iJD as f64) / 86400000.0, 103, 16)   # %.16g
+        } elif cf == 109 {   # m
+            dt_put_i(out, &op, 500, d[0].M as i64, 2, 1, 0)
+        } elif cf == 77 {   # M
+            dt_put_i(out, &op, 500, d[0].m as i64, 2, 1, 0)
+        } elif cf == 112 or cf == 80 {   # p P
+            let mut pm: string = "AM"
+            let mut pm2: string = "PM"
+            if cf == 80 {
+                pm = "am"
+                pm2 = "pm"
+            }
+            if d[0].h >= 12 {
+                let pk: ptr<u8> = pm2
+                out[op] = pk[0]
+                out[op + 1] = pk[1]
+                op = op + 2
+            } else {
+                let pk2: ptr<u8> = pm
+                out[op] = pk2[0]
+                out[op + 1] = pk2[1]
+                op = op + 2
+            }
+        } elif cf == 82 {   # R
+            dt_put_i(out, &op, 500, d[0].h as i64, 2, 1, 0)
+            out[op] = 58
+            op = op + 1
+            dt_put_i(out, &op, 500, d[0].m as i64, 2, 1, 0)
+        } elif cf == 115 {   # s
+            let is_: i64 = d[0].iJD / 1000 - 210866760000
+            dt_put_i(out, &op, 500, is_, 0, 0, 0)
+        } elif cf == 83 {   # S
+            dt_put_i(out, &op, 500, (d[0].s as i64) as i32 as i64, 2, 1, 0)
+        } elif cf == 84 {   # T
+            dt_put_i(out, &op, 500, d[0].h as i64, 2, 1, 0)
+            out[op] = 58
+            op = op + 1
+            dt_put_i(out, &op, 500, d[0].m as i64, 2, 1, 0)
+            out[op] = 58
+            op = op + 1
+            dt_put_i(out, &op, 500, (d[0].s as i64) as i32 as i64, 2, 1, 0)
+        } elif cf == 117 or cf == 119 {   # u w
+            let mut c: i32 = dt_days_after_sunday(d) + 48
+            if c == 48 and cf == 117 {
+                c = 55
+            }
+            out[op] = c as u8
+            op = op + 1
+        } elif cf == 85 {   # U
+            dt_put_i(out, &op, 500, ((dt_days_after_jan01(d) - dt_days_after_sunday(d) + 7) / 7) as i64, 2, 1, 0)
+        } elif cf == 86 {   # V
+            let mut y2: DT = d[0]
+            y2.iJD = y2.iJD + ((3 - dt_days_after_monday(d)) as i64) * 86400000
+            y2.validYMD = 0
+            dt_compute_ymd(&y2)
+            dt_put_i(out, &op, 500, (dt_days_after_jan01(&y2) / 7 + 1) as i64, 2, 1, 0)
+        } elif cf == 87 {   # W
+            dt_put_i(out, &op, 500, ((dt_days_after_jan01(d) - dt_days_after_monday(d) + 7) / 7) as i64, 2, 1, 0)
+        } elif cf == 89 {   # Y
+            dt_put_i(out, &op, 500, d[0].Y as i64, 4, 1, 0)
+        } elif cf == 37 {   # %%
+            out[op] = 37
+            op = op + 1
+        } else {
+            return v_null()
+        }
+    }
+    out[op] = 0
+    return v_text(out, 0, op)
+}
+
+# the date()/time()/datetime()/julianday()/unixepoch()/strftime() family
+function dt_date_str(d: ptr<DT>) -> Value {
+    let mut out: array<u8, 16> = []
+    let mut op: i32 = 0
+    let mut Y: i32 = d[0].Y
+    if Y < 0 {
+        out[0] = 45
+        op = 1
+        Y = 0 - Y
+    }
+    dt_put_i(out, &op, 15, Y as i64, 4, 1, 0)
+    out[op] = 45
+    op = op + 1
+    dt_put_i(out, &op, 15, d[0].M as i64, 2, 1, 0)
+    out[op] = 45
+    op = op + 1
+    dt_put_i(out, &op, 15, d[0].D as i64, 2, 1, 0)
+    out[op] = 0
+    return v_text(out, 0, op)
+}
+
+function dt_time_str(d: ptr<DT>) -> Value {
+    let mut out: array<u8, 16> = []
+    let mut op: i32 = 0
+    dt_put_i(out, &op, 15, d[0].h as i64, 2, 1, 0)
+    out[op] = 58
+    op = op + 1
+    dt_put_i(out, &op, 15, d[0].m as i64, 2, 1, 0)
+    out[op] = 58
+    op = op + 1
+    dt_put_i(out, &op, 15, (d[0].s as i64) as i32 as i64, 2, 1, 0)
+    out[op] = 0
+    return v_text(out, 0, op)
+}
+
+function dt_datetime_str(d: ptr<DT>) -> Value {
+    let mut out: array<u8, 32> = []
+    let mut op: i32 = 0
+    let mut Y: i32 = d[0].Y
+    if Y < 0 {
+        out[0] = 45
+        op = 1
+        Y = 0 - Y
+    }
+    dt_put_i(out, &op, 31, Y as i64, 4, 1, 0)
+    out[op] = 45
+    op = op + 1
+    dt_put_i(out, &op, 31, d[0].M as i64, 2, 1, 0)
+    out[op] = 45
+    op = op + 1
+    dt_put_i(out, &op, 31, d[0].D as i64, 2, 1, 0)
+    out[op] = 32
+    op = op + 1
+    dt_put_i(out, &op, 31, d[0].h as i64, 2, 1, 0)
+    out[op] = 58
+    op = op + 1
+    dt_put_i(out, &op, 31, d[0].m as i64, 2, 1, 0)
+    out[op] = 58
+    op = op + 1
+    dt_put_i(out, &op, 31, (d[0].s as i64) as i32 as i64, 2, 1, 0)
+    out[op] = 0
+    return v_text(out, 0, op)
+}
+
+# timediff(B, A) -> "±YYYY-MM-DD HH:MM:SS.SSS", the amount that must be
+# added to A to reach B. A faithful port of SQLite's timediffFunc (date.c):
+# both values are parsed as dates, Y/M/D differences are normalized by
+# recomputing the JD after each field adjustment, and the residual time is
+# re-anchored at year 0 via the same magic constant SQLite uses.
+function dt_timediff(a: Value, b: Value) -> Value {
+    let mut d1: DT = dt_zero()
+    let mut d2: DT = dt_zero()
+    if dt_init(&d1, a, v_null(), v_null(), 1) != 0 {
+        return v_null()
+    }
+    if dt_init(&d2, b, v_null(), v_null(), 1) != 0 {
+        return v_null()
+    }
+    dt_compute_ymd(&d1)
+    dt_compute_hms(&d1)
+    dt_compute_ymd(&d2)
+    dt_compute_hms(&d2)
+    if d1.isError == 1 or d2.isError == 1 {
+        return v_null()
+    }
+    let mut sign: i32 = 43
+    let mut Y: i32 = 0
+    let mut M: i32 = 0
+    if d1.iJD >= d2.iJD {
+        Y = d1.Y - d2.Y
+        if Y != 0 {
+            d2.Y = d1.Y
+            d2.validJD = 0
+            dt_compute_jd(&d2)
+        }
+        M = d1.M - d2.M
+        if M < 0 {
+            Y = Y - 1
+            M = M + 12
+        }
+        if M != 0 {
+            d2.M = d1.M
+            d2.validJD = 0
+            dt_compute_jd(&d2)
+        }
+        while d1.iJD < d2.iJD {
+            M = M - 1
+            if M < 0 {
+                M = 11
+                Y = Y - 1
+            }
+            d2.M = d2.M - 1
+            if d2.M < 1 {
+                d2.M = 12
+                d2.Y = d2.Y - 1
+            }
+            d2.validJD = 0
+            dt_compute_jd(&d2)
+        }
+        d1.iJD = d1.iJD - d2.iJD
+        d1.iJD = d1.iJD + ((1486995408 as i64) * 100000)
+    } else {
+        sign = 45
+        Y = d2.Y - d1.Y
+        if Y != 0 {
+            d2.Y = d1.Y
+            d2.validJD = 0
+            dt_compute_jd(&d2)
+        }
+        M = d2.M - d1.M
+        if M < 0 {
+            Y = Y - 1
+            M = M + 12
+        }
+        if M != 0 {
+            d2.M = d1.M
+            d2.validJD = 0
+            dt_compute_jd(&d2)
+        }
+        while d1.iJD > d2.iJD {
+            M = M - 1
+            if M < 0 {
+                M = 11
+                Y = Y - 1
+            }
+            d2.M = d2.M + 1
+            if d2.M > 12 {
+                d2.M = 1
+                d2.Y = d2.Y + 1
+            }
+            d2.validJD = 0
+            dt_compute_jd(&d2)
+        }
+        d1.iJD = d2.iJD - d1.iJD
+        d1.iJD = d1.iJD + ((1486995408 as i64) * 100000)
+    }
+    dt_clear_ymd_hms_tz(&d1)
+    dt_compute_ymd(&d1)
+    dt_compute_hms(&d1)
+    if d1.isError == 1 {
+        return v_null()
+    }
+    let mut out: array<u8, 32> = []
+    let mut op: i32 = 0
+    out[op] = sign as u8
+    op = op + 1
+    dt_put_i(out, &op, 31, Y as i64, 4, 1, 0)
+    out[op] = 45
+    op = op + 1
+    dt_put_i(out, &op, 31, M as i64, 2, 1, 0)
+    out[op] = 45
+    op = op + 1
+    dt_put_i(out, &op, 31, (d1.D - 1) as i64, 2, 1, 0)
+    out[op] = 32
+    op = op + 1
+    dt_put_i(out, &op, 31, d1.h as i64, 2, 1, 0)
+    out[op] = 58
+    op = op + 1
+    dt_put_i(out, &op, 31, d1.m as i64, 2, 1, 0)
+    out[op] = 58
+    op = op + 1
+    let mut sw: i64 = d1.s as i64
+    let mut sf: i64 = (((d1.s - (sw as f64)) * 1000.0) + 0.5) as i64
+    if sf >= 1000 {
+        sf = sf - 1000
+        sw = sw + 1
+    }
+    dt_put_i(out, &op, 31, sw, 2, 1, 0)
+    out[op] = 46
+    op = op + 1
+    dt_put_i(out, &op, 31, sf, 3, 1, 0)
+    out[op] = 0
+    return v_text(out, 0, op)
+}
+
+export function v_date_scalar(fnc: i32, a: Value, b: Value, c: Value, nargs: i32) -> Value {
+    if fnc == FN_SCALAR_TIMEDIFF {
+        if nargs != 2 {
+            return v_null()
+        }
+        return dt_timediff(a, b)
+    }
+    if fnc == FN_SCALAR_STRFTIME {
+        if nargs == 0 {
+            return v_null()
+        }
+        if a.t != TYPE_TEXT {
+            return v_null()
+        }
+        let mut d: DT = dt_zero()
+        if dt_init(&d, b, c, v_null(), nargs - 1) != 0 {
+            return v_null()
+        }
+        return dt_strftime(&d, a.txt, a.tlen)
+    }
+    let mut d: DT = dt_zero()
+    if dt_init(&d, a, b, c, nargs) != 0 {
+        return v_null()
+    }
+    if fnc == FN_SCALAR_DATE {
+        dt_compute_ymd(&d)
+        if d.isError == 1 {
+            return v_null()
+        }
+        return dt_date_str(&d)
+    }
+    if fnc == FN_SCALAR_TIME {
+        dt_compute_hms(&d)
+        return dt_time_str(&d)
+    }
+    if fnc == FN_SCALAR_DATETIME {
+        dt_compute_ymd(&d)
+        dt_compute_hms(&d)
+        if d.isError == 1 {
+            return v_null()
+        }
+        return dt_datetime_str(&d)
+    }
+    if fnc == FN_SCALAR_JULIANDAY {
+        return v_real((d.iJD as f64) / 86400000.0)
+    }
+    return v_int(d.iJD / 1000 - 210866760000)
+}
+
+# ============================================================================
+# quote() / char() / unicode() / printf() / format()
+# ============================================================================
+
+export function v_scalar_quote(v: Value) -> Value {
+    let mut out: array<u8, 512> = []
+    if v.t == TYPE_NULL {
+        buf_set_str(out, 511, "NULL")
+        return v_text(out, 0, 4)
+    }
+    if v.t == TYPE_INTEGER {
+        let n: i32 = fmt_i64(out, 511, v.i)
+        return v_text(out, 0, n)
+    }
+    if v.t == TYPE_REAL {
+        let n: i32 = fmt_f64(out, 511, v.r)
+        return v_text(out, 0, n)
+    }
+    if v.t == TYPE_BLOB {
+        # X'AB12...'
+        let mut op: i32 = 0
+        out[op] = 88   # X
+        op = op + 1
+        out[op] = 39   # '
+        op = op + 1
+        let mut i: i32 = 0
+        while i < v.tlen and op < 508 {
+            let b: i32 = v.txt[i] as i32
+            let hi: i32 = b >> 4
+            let lo: i32 = b & 15
+            if hi < 10 {
+                out[op] = (48 + hi) as u8
+            } else {
+                out[op] = (65 + hi - 10) as u8
+            }
+            op = op + 1
+            if lo < 10 {
+                out[op] = (48 + lo) as u8
+            } else {
+                out[op] = (65 + lo - 10) as u8
+            }
+            op = op + 1
+            i = i + 1
+        }
+        out[op] = 39
+        op = op + 1
+        out[op] = 0
+        return v_text(out, 0, op)
+    }
+    # text: wrap in single quotes, doubling embedded quotes
+    let mut op2: i32 = 0
+    out[op2] = 39
+    op2 = op2 + 1
+    let mut i2: i32 = 0
+    while i2 < v.tlen and op2 < 510 {
+        out[op2] = v.txt[i2]
+        op2 = op2 + 1
+        if v.txt[i2] == 39 and op2 < 510 {
+            out[op2] = 39
+            op2 = op2 + 1
+        }
+        i2 = i2 + 1
+    }
+    out[op2] = 39
+    op2 = op2 + 1
+    out[op2] = 0
+    return v_text(out, 0, op2)
+}
+
+# UTF-8 encode one codepoint at *op
+function dt_utf8_put(out: ptr<u8>, op: ptr<i32>, cap: i32, cp: i32) {
+    if cp < 128 and op[0] < cap {
+        out[op[0]] = cp as u8
+        op[0] = op[0] + 1
+    } elif cp < 2048 and op[0] + 1 < cap {
+        out[op[0]] = (192 + (cp >> 6)) as u8
+        out[op[0] + 1] = (128 + (cp & 63)) as u8
+        op[0] = op[0] + 2
+    } elif cp < 65536 and op[0] + 2 < cap {
+        out[op[0]] = (224 + (cp >> 12)) as u8
+        out[op[0] + 1] = (128 + ((cp >> 6) & 63)) as u8
+        out[op[0] + 2] = (128 + (cp & 63)) as u8
+        op[0] = op[0] + 3
+    } elif op[0] + 3 < cap {
+        out[op[0]] = (240 + (cp >> 18)) as u8
+        out[op[0] + 1] = (128 + ((cp >> 12) & 63)) as u8
+        out[op[0] + 2] = (128 + ((cp >> 6) & 63)) as u8
+        out[op[0] + 3] = (128 + (cp & 63)) as u8
+        op[0] = op[0] + 4
+    }
+}
+
+export function v_scalar_char(a: Value, b: Value, c: Value, nargs: i32) -> Value {
+    let mut out: array<u8, 512> = []
+    let mut op: i32 = 0
+    let mut ai: i32 = 0
+    while ai < nargs and op < 500 {
+        let mut v: Value = a
+        if ai == 1 {
+            v = b
+        }
+        if ai == 2 {
+            v = c
+        }
+        let mut cp: i32 = 0
+        if v.t == TYPE_INTEGER {
+            cp = v.i as i32
+        } elif v.t == TYPE_REAL {
+            cp = v.r as i32
+        } else {
+            let nv: Value = v_to_num(v)
+            cp = nv.i as i32
+        }
+        if cp < 0 or cp > 1114111 {   # 0x10FFFF
+            cp = 65533   # 0xFFFD
+        }
+        dt_utf8_put(out, &op, 500, cp)
+        ai = ai + 1
+    }
+    out[op] = 0
+    return v_text(out, 0, op)
+}
+
+# decode the first UTF-8 codepoint at z[pos]; invalid bytes pass through raw
+function dt_utf8_read(z: ptr<u8>, pos: i32, zlen: i32) -> i32 {
+    let b0: i32 = z[pos] as i32
+    if b0 < 128 {
+        return b0
+    }
+    if b0 < 224 and pos + 1 < zlen {
+        let b1: i32 = z[pos + 1] as i32
+        if (b1 & 192) == 128 {
+            return ((b0 & 31) << 6) | (b1 & 63)
+        }
+        return b0
+    }
+    if b0 < 240 and pos + 2 < zlen {
+        let b1: i32 = z[pos + 1] as i32
+        let b2: i32 = z[pos + 2] as i32
+        if (b1 & 192) == 128 and (b2 & 192) == 128 {
+            return ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+        }
+        return b0
+    }
+    if b0 < 248 and pos + 3 < zlen {
+        let b1: i32 = z[pos + 1] as i32
+        let b2: i32 = z[pos + 2] as i32
+        let b3: i32 = z[pos + 3] as i32
+        if (b1 & 192) == 128 and (b2 & 192) == 128 and (b3 & 192) == 128 {
+            return ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+        }
+        return b0
+    }
+    return b0
+}
+
+export function v_scalar_unicode(v: Value) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
+        if v.tlen == 0 {
+            return v_null()   # unicode('') is NULL, like SQLite
+        }
+        return v_int(dt_utf8_read(v.txt, 0, v.tlen))
+    }
+    let mut sbuf: array<u8, 64> = []
+    let sn: i32 = v_format(v, sbuf, 63)
+    if sn == 0 {
+        return v_null()
+    }
+    return v_int(dt_utf8_read(sbuf, 0, sn))
+}
+
+# append v as hex (upper=1) or octal
+function pf_put_base(out: ptr<u8>, pos: ptr<i32>, cap: i32, v: i64, base: i32, upper: i32, width: i32) {
+    let mut tmp: array<u8, 24> = []
+    let mut k: i32 = 0
+    let mut x: u64 = v as u64
+    if x == 0 {
+        tmp[0] = 48
+        k = 1
+    }
+    while x > 0 and k < 22 {
+        let d: i32 = (x & 15) as i32
+        if base == 8 {
+            d = (x & 7) as i32
+            x = x >> 3
+        } else {
+            x = x >> 4
+        }
+        if d < 10 {
+            tmp[k] = (48 + d) as u8
+        } elif upper == 1 {
+            tmp[k] = (65 + d - 10) as u8
+        } else {
+            tmp[k] = (97 + d - 10) as u8
+        }
+        k = k + 1
+    }
+    let mut pad: i32 = width - k
+    if pad < 0 {
+        pad = 0
+    }
+    let mut s: i32 = 0
+    while s < pad and pos[0] < cap {
+        out[pos[0]] = 48
+        pos[0] = pos[0] + 1
+        s = s + 1
+    }
+    let mut j: i32 = k - 1
+    while j >= 0 and pos[0] < cap {
+        out[pos[0]] = tmp[j]
+        pos[0] = pos[0] + 1
+        j = j - 1
+    }
+}
+
+# printf-family float: %f / %e / %g with width + padding
+function pf_put_float(out: ptr<u8>, pos: ptr<i32>, cap: i32, r: f64, cv: i32, prec: i32, width: i32, zero: i32, left: i32) {
+    let mut fb: array<u8, 12> = []
+    dt_build_fmt(fb, cv, prec)
+    let mut tmp: array<u8, 64> = []
+    snprintf(tmp, 64, fb, r)
+    let n: i32 = buf_len(tmp)
+    let mut pad: i32 = width - n
+    if pad < 0 {
+        pad = 0
+    }
+    if left == 0 and zero == 1 and n >= 1 and tmp[0] != 45 {
+        let mut z: i32 = 0
+        while z < pad and pos[0] < cap {
+            out[pos[0]] = 48
+            pos[0] = pos[0] + 1
+            z = z + 1
+        }
+        pad = 0
+    }
+    if left == 0 {
+        let mut s: i32 = 0
+        while s < pad and pos[0] < cap {
+            out[pos[0]] = 32
+            pos[0] = pos[0] + 1
+            s = s + 1
+        }
+    }
+    let mut i: i32 = 0
+    while i < n and pos[0] < cap {
+        out[pos[0]] = tmp[i]
+        pos[0] = pos[0] + 1
+        i = i + 1
+    }
+    if left == 1 {
+        let mut s2: i32 = 0
+        while s2 < pad and pos[0] < cap {
+            out[pos[0]] = 32
+            pos[0] = pos[0] + 1
+            s2 = s2 + 1
+        }
+    }
+}
+
+function pf_printf_core(fmtv: Value, a: Value, b: Value, nargs: i32, xv: ptr<Value>, nx: i32) -> Value {
+    if fmtv.t != TYPE_TEXT {
+        return v_null()
+    }
+    let mut out: array<u8, 512> = []
+    let mut op: i32 = 0
+    let mut i: i32 = 0
+    let zlen: i32 = fmtv.tlen
+    let mut argi: i32 = 0
+    while i < zlen and op < 500 {
+        if fmtv.txt[i] != 37 {   # '%'
+            out[op] = fmtv.txt[i]
+            op = op + 1
+            i = i + 1
+            continue
+        }
+        i = i + 1
+        if i >= zlen {
+            out[op] = 37
+            op = op + 1
+            break
+        }
+        let mut zero: i32 = 0
+        let mut left: i32 = 0
+        let mut plus: i32 = 0
+        let mut space: i32 = 0
+        let mut stop: i32 = 0
+        while stop == 0 {
+            let fl: i32 = fmtv.txt[i] as i32
+            if fl == 48 {
+                zero = 1
+                i = i + 1
+            } elif fl == 45 {
+                left = 1
+                i = i + 1
+            } elif fl == 43 {
+                plus = 1
+                i = i + 1
+            } elif fl == 32 {
+                space = 1
+                i = i + 1
+            } else {
+                stop = 1
+            }
+        }
+        let mut width: i32 = 0
+        while i < zlen and fmtv.txt[i] >= 48 and fmtv.txt[i] <= 57 {
+            width = width * 10 + ((fmtv.txt[i] as i32) - 48)
+            i = i + 1
+        }
+        let mut prec: i32 = -1
+        if i < zlen and fmtv.txt[i] == 46 {
+            i = i + 1
+            prec = 0
+            while i < zlen and fmtv.txt[i] >= 48 and fmtv.txt[i] <= 57 {
+                prec = prec * 10 + ((fmtv.txt[i] as i32) - 48)
+                i = i + 1
+            }
+        }
+        if i >= zlen {
+            break
+        }
+        let cv: i32 = fmtv.txt[i] as i32
+        i = i + 1
+        let mut av: Value = v_null()
+        if argi == 0 {
+            av = a
+        } elif argi == 1 {
+            av = b
+        } elif argi - 2 < nx {
+            av = xv[argi - 2]
+        }
+        argi = argi + 1
+        if cv == 100 or cv == 105 {   # d i
+            let mut iv: i64 = 0
+            if av.t == TYPE_INTEGER {
+                iv = av.i
+            } elif av.t == TYPE_REAL {
+                iv = av.r as i64
+            } elif av.t == TYPE_TEXT or av.t == TYPE_BLOB {
+                iv = v_to_num(av).i
+            }
+            if iv < 0 or (plus == 0 and space == 0) {
+                dt_put_i(out, &op, 500, iv, width, zero, left)
+            } else {
+                # positive with a forced sign
+                let mut sgn: i32 = 32
+                if plus == 1 {
+                    sgn = 43
+                }
+                out[op] = sgn as u8
+                op = op + 1
+                dt_put_i(out, &op, 500, iv, width - 1, zero, left)
+            }
+        } elif cv == 115 {   # s — NULL renders empty; text/blob copied raw;
+            # numbers render like the CLI; precision truncates; width pads
+            # left-justified (flag -) or right-justified (default)
+            let mut sbuf: array<u8, 64> = []
+            let mut slen: i32 = 0
+            if av.t == TYPE_TEXT or av.t == TYPE_BLOB {
+                slen = av.tlen
+            } else {
+                if av.t != TYPE_NULL {
+                    slen = v_format(av, sbuf, 63)
+                }
+            }
+            if prec >= 0 and slen > prec {
+                slen = prec
+            }
+            let mut pad: i32 = width - slen
+            if pad < 0 {
+                pad = 0
+            }
+            if left == 0 {
+                let mut s: i32 = 0
+                while s < pad and op < 500 {
+                    out[op] = 32
+                    op = op + 1
+                    s = s + 1
+                }
+            }
+            let mut k2: i32 = 0
+            while k2 < slen and op < 500 {
+                if av.t == TYPE_TEXT or av.t == TYPE_BLOB {
+                    out[op] = av.txt[k2]
+                } else {
+                    out[op] = sbuf[k2]
+                }
+                op = op + 1
+                k2 = k2 + 1
+            }
+            if left == 1 {
+                let mut s2: i32 = 0
+                while s2 < pad and op < 500 {
+                    out[op] = 32
+                    op = op + 1
+                    s2 = s2 + 1
+                }
+            }
+        } elif cv == 99 {   # c — SQLite prints the first byte of the
+            # argument rendered as text (printf('%c', 65) → '6', because the
+            # integer 65 renders as "65"), not the codepoint
+            let mut cbuf: array<u8, 96> = []
+            let mut cn2: i32 = 0
+            if av.t == TYPE_TEXT or av.t == TYPE_BLOB {
+                cn2 = av.tlen
+                let mut ck: i32 = 0
+                while ck < cn2 and ck < 95 {
+                    cbuf[ck] = av.txt[ck]
+                    ck = ck + 1
+                }
+                cn2 = ck
+            } else {
+                cn2 = v_format(av, cbuf, 95)
+            }
+            if cn2 > 0 {
+                out[op] = cbuf[0]
+                op = op + 1
+            }
+        } elif cv == 102 or cv == 101 or cv == 103 {   # f e g
+            let mut rv: f64 = 0.0
+            if av.t == TYPE_REAL {
+                rv = av.r
+            } elif av.t == TYPE_INTEGER {
+                rv = av.i as f64
+            } elif av.t == TYPE_TEXT or av.t == TYPE_BLOB {
+                let nv: Value = v_to_num(av)
+                if nv.t == TYPE_REAL {
+                    rv = nv.r
+                } else {
+                    rv = nv.i as f64
+                }
+            }
+            let mut pp: i32 = prec
+            if pp < 0 {
+                pp = 6
+            }
+            pf_put_float(out, &op, 500, rv, cv, pp, width, zero, left)
+        } elif cv == 120 or cv == 88 or cv == 111 {   # x X o
+            let mut iv2: i64 = 0
+            if av.t == TYPE_INTEGER {
+                iv2 = av.i
+            } elif av.t == TYPE_REAL {
+                iv2 = av.r as i64
+            }
+            if cv == 111 {
+                pf_put_base(out, &op, 500, iv2, 8, 0, width)
+            } else {
+                let mut up: i32 = 0
+                if cv == 88 {
+                    up = 1
+                }
+                pf_put_base(out, &op, 500, iv2, 16, up, width)
+            }
+        } elif cv == 113 or cv == 81 {   # q Q
+            if av.t == TYPE_NULL {
+                if cv == 113 {
+                    let pn: ptr<u8> = "(NULL)"
+                    let mut qi: i32 = 0
+                    while qi < 6 and op < 500 {
+                        out[op] = pn[qi]
+                        op = op + 1
+                        qi = qi + 1
+                    }
+                } else {
+                    let pn2: ptr<u8> = "NULL"
+                    let mut qi2: i32 = 0
+                    while qi2 < 4 and op < 500 {
+                        out[op] = pn2[qi2]
+                        op = op + 1
+                        qi2 = qi2 + 1
+                    }
+                }
+            } else {
+                # text form (numbers like the CLI)
+                let mut qb: array<u8, 64> = []
+                let mut qlen: i32 = 0
+                if av.t == TYPE_TEXT or av.t == TYPE_BLOB {
+                    qlen = av.tlen
+                } else {
+                    qlen = v_format(av, qb, 63)
+                }
+                if cv == 81 and op < 500 {
+                    out[op] = 39
+                    op = op + 1
+                }
+                let mut qi3: i32 = 0
+                while qi3 < qlen and op < 500 {
+                    if (av.t == TYPE_TEXT or av.t == TYPE_BLOB) and av.txt[qi3] == 39 {
+                        out[op] = 39
+                        op = op + 1
+                    }
+                    if av.t == TYPE_TEXT or av.t == TYPE_BLOB {
+                        out[op] = av.txt[qi3]
+                    } else {
+                        out[op] = qb[qi3]
+                    }
+                    op = op + 1
+                    qi3 = qi3 + 1
+                }
+                if cv == 81 and op < 500 {
+                    out[op] = 39
+                    op = op + 1
+                }
+            }
+        } elif cv == 37 {   # %%
+            out[op] = 37
+            op = op + 1
+        }
+        # any other conversion renders nothing (matches printf('%z') → '')
+    }
+    out[op] = 0
+    return v_text(out, 0, op)
+}
+
+export function v_scalar_printf(fmtv: Value, a: Value, b: Value, c: Value, nargs: i32) -> Value {
+    let mut nxp: ptr<Value> = null
+    return pf_printf_core(fmtv, a, b, nargs, nxp, 0)
+}
+
+# printf with extra arguments: a = arg1 (format), b = arg2, c = arg3,
+# xv = arg4+ (the legacy 5-param form above keeps its signature for the
+# fixed-arity dispatcher; the 4th inline slot is unused)
+export function v_scalar_printf_more(fmtv: Value, a: Value, b: Value, c: Value, nargs: i32, xv: ptr<Value>, nx: i32) -> Value {
+    return pf_printf_core(fmtv, a, b, nargs, xv, nx)
+}
+
+# xorshift64 PRNG (seeded from the clock at db_init); used by random()
+export function v_rand_next(rng: ptr<i64>) -> Value {
+    let mut x: u64 = rng[0] as u64
+    if x == 0 {
+        x = 1
+    }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    rng[0] = x as i64
+    return v_int(rng[0])
 }

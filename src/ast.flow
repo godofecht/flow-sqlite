@@ -154,6 +154,7 @@ export const FN_SUM: i32 = 2
 export const FN_AVG: i32 = 3
 export const FN_MIN: i32 = 4
 export const FN_MAX: i32 = 5
+export const FN_GROUP_CONCAT: i32 = 6
 
 # ---- Scalar functions (fnc >= 100 are scalar, never aggregates) ----
 export const FN_LENGTH: i32 = 100
@@ -175,6 +176,23 @@ export const FN_HEX: i32 = 115
 export const FN_MIN2: i32 = 116
 export const FN_MAX2: i32 = 117
 export const FN_RAISE: i32 = 118
+export const FN_DATE: i32 = 119
+export const FN_TIME: i32 = 120
+export const FN_DATETIME: i32 = 121
+export const FN_JULIANDAY: i32 = 122
+export const FN_UNIXEPOCH: i32 = 123
+export const FN_STRFTIME: i32 = 124
+export const FN_PRINTF: i32 = 125
+export const FN_FORMAT: i32 = 126
+export const FN_QUOTE: i32 = 127
+export const FN_CHAR: i32 = 128
+export const FN_UNICODE: i32 = 129
+export const FN_RANDOM: i32 = 130
+export const FN_SQLITE_VERSION: i32 = 131
+export const FN_LAST_INSERT_ROWID: i32 = 132
+export const FN_CHANGES: i32 = 133
+export const FN_TOTAL_CHANGES: i32 = 134
+export const FN_TIMEDIFF: i32 = 135
 
 # ---- trigger timing / event / RAISE codes ----
 export const TRG_BEFORE: i32 = 1
@@ -214,8 +232,13 @@ export struct Expr {
     ti: i32,    # 0 = normal column (col = joined-cell index);
                 # < 0 = outer-scope reference: the column lives in the
                 # enclosing query's row at frame depth (-ti - 1), cell e.col
-    filter_expr: i32   # FILTER (WHERE expr) on an aggregate / window call
+    filter_expr: i32,  # FILTER (WHERE expr) on an aggregate / window call
                        # (-1 if none); read by EX_FUNC and EX_WIN nodes
+    more: i32    # EX_FUNC only: arena index of an EX_ROW chain holding
+                 # function arguments beyond the 3 inline slots (right/col/
+                 # left); -1 when there are no extra arguments. Each chain
+                 # node's left holds the argument expression, right links to
+                 # the next node (mirroring row-value chains).
 }
 
 # one enclosing SELECT's scope for correlated-subquery resolution: the FROM

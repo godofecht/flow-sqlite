@@ -291,6 +291,32 @@ stays `1`, not `5`), `1 OR x` never folds, NULL operands never fold, and
 CASE resolves every branch even with a constant guard — all verified
 byte-for-byte. The corpus gained `61_const_fold_audit.sql`; self-checks
 unchanged at 743.
+
+Milestone 24 (this tag): **the everyday function surface** — closing the gap
+that a typical application hits first. Ports of SQLite's `date.c` now cover
+`date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime` (week/year
+numbering, modifiers like `start of month` / `weekday N`, timezone offsets,
+leap-day and end-of-month carry semantics), and `timediff` (the `±YYYY-MM-DD
+HH:MM:SS.SSS` delta, with the same year/month normalization as
+`timediffFunc`). The scalar family gains `printf` (flags, widths,
+precisions, `%q`/`%Q`, and the quirky `%c` that renders the first character
+of the argument's text form — `printf('%c', 65)` is `'6'`), `quote`,
+`char`, `unicode`, `random`, `sqlite_version`, `last_insert_rowid`,
+`changes`/`total_changes` (per-statement, trigger-aware), and the
+`group_concat` aggregate (1- or 2-arg, with its default `,` separator).
+Blob literals (`x'0102'`, `X'...'`) parse end-to-end. Function calls are now
+variadic beyond the old 3-argument cap (an `Expr.more` chain), so
+`printf('%d %d %d', 1, 2, 3)`, `coalesce(a,b,c,d)`, `char(...)` and scalar
+`min`/`max` with more than 3 args match sqlite — and so does `max(1,5,3)`
+(the third arg was previously ignored). Column types accept SQLite's
+multi-word names (`DOUBLE PRECISION`, `CHARACTER VARYING(n)`, `NATIVE
+CHARACTER(7)`, `UNSIGNED BIG INT`, `BINARY LARGE OBJECT`) and the `(n[,m])`
+argument lists, with affinity computed by a faithful port of
+`sqlite3AffinityType`'s substring scan (`POINT` and `BLOBINT` behave exactly
+as sqlite's). The corpus gained `62_functions.sql` (95 statements, including
+`X'DEADBEEF'` raw-blob output); self-checks grew to 762; ASan-clean; struct
+sizes verified. Also hardened `tests/difftest.py` to decode engine output
+with `errors="replace"` so raw blob bytes can't crash the harness.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
@@ -444,7 +470,7 @@ original CREATE text; this engine does not).
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **743/743 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **762/762 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
 | **Triggers (`src/engine.flow`)** | ✅ `CREATE/DROP TRIGGER`, BEFORE/AFTER/INSTEAD OF, `NEW`/`OLD`, `WHEN`, `UPDATE OF`, `RAISE(...)`, firing order, recursion limit, persistence |
 | **Differential tests (`tests/`)** | ✅ 61 SQL scripts — 57 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
@@ -513,7 +539,7 @@ src/
 │                  # pipeline (GROUP BY / aggregates / ORDER BY / projection)
 ├── vdbe.flow      # SELECT bytecode: opcodes, compile_select (AST → program),
 │                  # stack VM (vdbe_run), accumulator slots, result-buffer sort
-├── main.flow      # self-testing demo (743 checks, incl. joins + RETURNING + CTAS)
+├── main.flow      # self-testing demo (762 checks, incl. joins + RETURNING + CTAS)
 ├── repl.flow      # persistent interactive shell
 ├── bench.flow     # VDBE vs tree-walker: result-diff harness + timing table
 ├── persist_write.flow / persist_read.flow  # cross-run persistence demo

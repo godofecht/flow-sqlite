@@ -170,8 +170,10 @@ def run_flow(sql: str) -> str:
     for f in (DB, DB + "-journal"):
         if os.path.exists(f):
             os.remove(f)
-    p = subprocess.run([BUILD], input=sql, capture_output=True, text=True, cwd=ROOT)
-    return (p.stdout or "") + (p.stderr or "")
+    # decode with errors="replace": blob columns can hold arbitrary bytes
+    # (e.g. SELECT x'DEADBEEF' prints raw binary), which strict UTF-8 rejects
+    p = subprocess.run([BUILD], input=sql.encode(), capture_output=True, cwd=ROOT)
+    return (p.stdout or b"").decode(errors="replace") + (p.stderr or b"").decode(errors="replace")
 
 
 def run_sqlite(sql: str) -> str:

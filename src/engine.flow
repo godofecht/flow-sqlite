@@ -9,8 +9,9 @@ import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_eq_ci, buf_set_str, buf_len,
     buf_copy, apply_affinity, aff_dominate, col_affinity, v_compare,
     v_truth, v_format, v_like, v_glob, v_cast, v_scalar_apply,
-    v_scalar_concat, fmt_i64, TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT,
-    AFF_NONE, AFF_INTEGER, AFF_REAL, AFF_TEXT
+    v_scalar_apply_more, v_scalar_concat, v_rand_next, fmt_i64,
+    TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, TYPE_BLOB, AFF_NONE,
+    AFF_INTEGER, AFF_REAL, AFF_TEXT
 }
 import sqlite.pager {
     pager_open, pager_close, pager_alloc, pager_begin_tx, pager_commit,
@@ -46,10 +47,13 @@ import sqlite.ast {
     WF_OFFSET_FOLLOWING, WF_UNBOUNDED_FOLLOWING,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
     OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
-    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
+    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX, FN_GROUP_CONCAT,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
     FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    FN_DATE, FN_TIME, FN_DATETIME, FN_JULIANDAY, FN_UNIXEPOCH, FN_STRFTIME,
+    FN_PRINTF, FN_FORMAT, FN_QUOTE, FN_CHAR, FN_UNICODE, FN_RANDOM,
+    FN_SQLITE_VERSION, FN_LAST_INSERT_ROWID, FN_CHANGES, FN_TOTAL_CHANGES,
     FN_ROW_NUMBER, FN_RANK, FN_DENSE_RANK, FN_NTILE, FN_LAG, FN_LEAD,
     FN_FIRST_VALUE, FN_LAST_VALUE, FN_NTH_VALUE, FN_CUME_DIST, FN_PERCENT_RANK,
     TRG_BEFORE, TRG_AFTER, TRG_INSTEAD, TRG_EV_INSERT, TRG_EV_UPDATE, TRG_EV_DELETE,
@@ -2368,6 +2372,12 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, re
         db_set_err(db, "no such table")
         return 1
     }
+    # changes() counts this statement's top-level rows: reset before it runs
+    # (a failed statement never gets here, like SQLite), and only at the top
+    # level — trigger DML must not clobber the enclosing statement's count
+    if db[0].trig_depth == 0 {
+        db[0].nchanges = 0
+    }
     # WITH clause (3.35+): materialize CTEs after the target resolves, so a
     # missing target reports its error first (SQLite's prepare order) and a
     # same-named CTE shadows only the source, never the target.
@@ -2798,6 +2808,14 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
         row_free(&row)
         return 1
     }
+    # connection counters: last_insert_rowid() / changes() / total_changes().
+    # Trigger-made changes are excluded from the first two (SQLite semantics)
+    # but still count toward total_changes().
+    if db[0].trig_depth == 0 {
+        db[0].last_rowid = row.rowid
+        db[0].nchanges = db[0].nchanges + 1
+    }
+    db[0].total_changes = db[0].total_changes + 1
     # keep the in-memory rows sorted by rowid: SQLite scans the b-tree in
     # rowid order, so SELECT * returns rowid order, not insertion order
     let n: i32 = db[0].tables[ti].row_count
@@ -2998,6 +3016,11 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
     if ti < 0 {
         db_set_err(db, "no such table")
         return 1
+    }
+    # changes() counts this statement's top-level rows: reset before it runs
+    # (a failed statement never gets here, like SQLite)
+    if db[0].trig_depth == 0 {
+        db[0].nchanges = 0
     }
     # WITH clause (3.35+): materialize CTEs after the target resolves
     if materialize_update_ctes(db, p, u) != 0 {
@@ -3304,6 +3327,12 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
             db[0].tables[ti].rows[ridx] = oldrows[i]
             return 1
         }
+        # connection counters (changes() counts updated rows); trigger-made
+        # changes are excluded from changes() but count in total_changes()
+        if db[0].trig_depth == 0 {
+            db[0].nchanges = db[0].nchanges + 1
+        }
+        db[0].total_changes = db[0].total_changes + 1
         # maintain indexes: delete the old entry and insert the new one, but
         # only for rows whose indexed columns (or rowid) actually changed
         let mut ki: i32 = 0
@@ -3400,6 +3429,11 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
         }
         db_set_err(db, "no such table")
         return 1
+    }
+    # changes() counts this statement's top-level rows: reset before it runs
+    # (a failed statement never gets here, like SQLite)
+    if db[0].trig_depth == 0 {
+        db[0].nchanges = 0
     }
     # WITH clause (3.35+): materialize CTEs after the target resolves
     if materialize_delete_ctes(db, p, d) != 0 {
@@ -3503,6 +3537,11 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
                     db_set_err(db, "delete failed")
                     return 1
                 }
+                # connection counters (changes() counts deleted rows)
+                if db[0].trig_depth == 0 {
+                    db[0].nchanges = db[0].nchanges + 1
+                }
+                db[0].total_changes = db[0].total_changes + 1
                 # maintain every index on the table
                 let mut ki: i32 = 0
                 while ki < db[0].index_count {
@@ -3556,6 +3595,11 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
                 db_set_err(db, "delete failed")
                 return 1
             }
+            # connection counters (changes() counts deleted rows)
+            if db[0].trig_depth == 0 {
+                db[0].nchanges = db[0].nchanges + 1
+            }
+            db[0].total_changes = db[0].total_changes + 1
             # maintain every index on the table
             let mut ki: i32 = 0
             while ki < db[0].index_count {
@@ -3959,6 +4003,20 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
             }
             return v_null()
         }
+        # connection-state functions (per-Database counters / PRNG)
+        let dbx: ptr<Database> = p[0].db as ptr<Database>
+        if e.fnc == FN_RANDOM {
+            return v_rand_next(&dbx[0].rng)
+        }
+        if e.fnc == FN_LAST_INSERT_ROWID {
+            return v_int(dbx[0].last_rowid)
+        }
+        if e.fnc == FN_CHANGES {
+            return v_int(dbx[0].nchanges)
+        }
+        if e.fnc == FN_TOTAL_CHANGES {
+            return v_int(dbx[0].total_changes)
+        }
         # scalar function (aggregates are handled by the group path)
         let a: Value = eval_expr(p, row, e.right)
         let mut b: Value = v_null()
@@ -3972,7 +4030,25 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
             c = eval_expr(p, row, e.left)
             nargs = 3
         }
-        return v_scalar_apply(e.fnc, a, b, c, nargs)
+        # extra arguments (4+) hang off the EX_ROW chain in e.more
+        let mut xv: ptr<Value> = null
+        let mut nx: i32 = 0
+        if e.more >= 0 {
+            nx = p[0].arena[e.more].col
+            xv = valarr_alloc(nx)
+            let mut cn: i32 = e.more
+            let mut xi: i32 = 0
+            while cn >= 0 {
+                xv[xi] = eval_expr(p, row, p[0].arena[cn].left)
+                xi = xi + 1
+                cn = p[0].arena[cn].right
+            }
+        }
+        let fres: Value = v_scalar_apply_more(e.fnc, a, b, c, nargs, xv, nx)
+        if xv != null {
+            mem_free(xv as ptr<void>)
+        }
+        return fres
     }
     if e.kind == EX_ROW {
         # a bare row value outside IN / a comparison is a misuse; the parse
@@ -4327,7 +4403,7 @@ function eval_expr_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, 
         return eval_binary_group(p, db, src_rows, rows, start, nrows, e)
     }
     if e.kind == EX_FUNC {
-        if e.fnc >= 1 and e.fnc <= 5 {
+        if e.fnc == FN_GROUP_CONCAT or (e.fnc >= 1 and e.fnc <= 5) {
             return eval_agg_one(p, db, src_rows, rows, start, nrows, idx)
         }
         # scalar function: evaluate its arguments over the group
@@ -4428,6 +4504,21 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel
         mem_free(vals as ptr<void>)
         return v_int(c)
     }
+    if fnc == FN_GROUP_CONCAT {
+        # separator: evaluated against the group's first row (SQLite's
+        # groupConcatStep consumes the separator per row, but a non-constant
+        # separator is pathological; this matches the common literal case)
+        let mut sep: Value = v_null()
+        if e.col >= 0 {
+            sep = eval_expr(p, src_rows[sel_idx[start]], e.col)
+        } else {
+            # group_concat(X) defaults to ',' like SQLite
+            let mut scomma: array<u8, 2> = []
+            scomma[0] = 44
+            sep = v_text(scomma, 0, 1)
+        }
+        return eval_agg_concat_vals(db, p, sep, vals, nvals)
+    }
     if fnc == FN_MIN or fnc == FN_MAX {
         let mut best: Value = v_null()
         let mut seen: i32 = 0
@@ -4496,6 +4587,55 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel
         return v_real(isum as f64 / count as f64)
     }
     return v_real(fsum / (count as f64))
+}
+
+# GROUP_CONCAT finalize over the collected (non-NULL, FILTER/DISTINCT-
+# filtered) values: join with the separator (default ','), rendering numbers
+# like the CLI. An empty input produces NULL, not an empty string.
+function eval_agg_concat_vals(db: ptr<Database>, p: ptr<Parser>, sep: Value, vals: ptr<Value>, nvals: i32) -> Value {
+    if sep.t != TYPE_TEXT and sep.t != TYPE_BLOB {
+        let mut sbuf: array<u8, 64> = []
+        let sn: i32 = v_format(sep, sbuf, 63)
+        sep = v_text(sbuf, 0, sn)
+    }
+    let mut out: array<u8, 1024> = []
+    let mut op: i32 = 0
+    let mut k: i32 = 0
+    while k < nvals {
+        if k > 0 and op < 1020 {
+            let mut j: i32 = 0
+            while j < sep.tlen and op < 1020 {
+                out[op] = sep.txt[j]
+                op = op + 1
+                j = j + 1
+            }
+        }
+        let v: Value = vals[k]
+        if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
+            let mut j2: i32 = 0
+            while j2 < v.tlen and op < 1020 {
+                out[op] = v.txt[j2]
+                op = op + 1
+                j2 = j2 + 1
+            }
+        } else {
+            let mut nbuf: array<u8, 64> = []
+            let nn: i32 = v_format(v, nbuf, 63)
+            let mut j3: i32 = 0
+            while j3 < nn and op < 1020 {
+                out[op] = nbuf[j3]
+                op = op + 1
+                j3 = j3 + 1
+            }
+        }
+        k = k + 1
+    }
+    mem_free(vals as ptr<void>)
+    if nvals == 0 {
+        return v_null()
+    }
+    out[op] = 0
+    return v_text(out, 0, op)
 }
 
 # ============================================================================
@@ -8087,7 +8227,7 @@ function fold_arena_newold(p: ptr<Parser>, db: ptr<Database>, ti: i32, has_new: 
 # fresh, run each statement through exec_stmt with a nested temp-table
 # boundary, and translate RAISE() results into the statement rc codes
 # (RAISE_IGNORE is returned as-is so a BEFORE caller can skip the write).
-function run_trigger_body(db: ptr<Database>, ti: i32, trg: ptr<TriggerStmt>, has_new: i32, newrow: Row, has_old: i32, oldrow: Row) -> i32 {
+function run_trigger_body_inner(db: ptr<Database>, ti: i32, trg: ptr<TriggerStmt>, has_new: i32, newrow: Row, has_old: i32, oldrow: Row) -> i32 {
     let mut bp: Parser = new_parser()
     bp.db = db as ptr<void>
     bp.allow_raise = 1
@@ -8166,6 +8306,16 @@ function run_trigger_body(db: ptr<Database>, ti: i32, trg: ptr<TriggerStmt>, has
         stmt_free(&bs)
     }
     parser_free(&bp)
+    return rc
+}
+
+# wrapper: marks the connection as executing trigger DML so the change
+# counters exclude it (changes()/last_insert_rowid() count only top-level
+# statement rows; total_changes() counts everything)
+function run_trigger_body(db: ptr<Database>, ti: i32, trg: ptr<TriggerStmt>, has_new: i32, newrow: Row, has_old: i32, oldrow: Row) -> i32 {
+    db[0].trig_depth = db[0].trig_depth + 1
+    let rc: i32 = run_trigger_body_inner(db, ti, trg, has_new, newrow, has_old, oldrow)
+    db[0].trig_depth = db[0].trig_depth - 1
     return rc
 }
 

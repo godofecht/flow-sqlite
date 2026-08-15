@@ -18,8 +18,9 @@
 # + repeated sqlite3_step), which is what the benchmark measures.
 
 import sqlite.value {
-    Value, v_null, v_int, v_real, v_compare, v_truth,
-    v_like, v_glob, v_cast, v_scalar_apply, v_scalar_concat, buf_eq_ci,
+    Value, v_null, v_int, v_real, v_text, v_compare, v_truth,
+    v_like, v_glob, v_cast, v_scalar_apply, v_scalar_apply_more,
+    v_scalar_concat, v_rand_next, buf_eq_ci,
     apply_affinity, aff_dominate, AFF_NONE,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL
 }
@@ -37,10 +38,13 @@ import sqlite.ast {
     SUBQ_VALUE, SUBQ_EXISTS, SUBQ_IN, SUBQ_NOTIN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
     OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
-    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
+    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX, FN_GROUP_CONCAT,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
-    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE
+    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    FN_DATE, FN_TIME, FN_DATETIME, FN_JULIANDAY, FN_UNIXEPOCH, FN_STRFTIME,
+    FN_PRINTF, FN_FORMAT, FN_QUOTE, FN_CHAR, FN_UNICODE, FN_RANDOM,
+    FN_SQLITE_VERSION, FN_LAST_INSERT_ROWID, FN_CHANGES, FN_TOTAL_CHANGES
 }
 import sqlite.dynarr {
     valarr_alloc, valarr_grow, i32arr_grow, i32arr_alloc, mem_free,
@@ -108,6 +112,8 @@ export struct Program {
     nagg: i32,                 # aggregate accumulator slots
     aggfnc: ptr<i32>,
     aggarg: ptr<i32>,          # arena index of each aggregate's argument
+    aggarg2: ptr<i32>,         # arena index of the 2nd argument (group_concat's
+                               # separator; -1 for single-arg aggregates)
     aggstar: ptr<i32>,         # 1 if the aggregate is COUNT(*)
     aggdist: ptr<i32>,         # 1 if the aggregate is COUNT(DISTINCT x) etc.
     aggfilter: ptr<i32>,       # arena index of each aggregate's FILTER expr (-1 none)
@@ -123,7 +129,10 @@ struct AggAcc {
     fsum: f64,
     all_int: i32,
     seen: i32,
-    best: Value
+    best: Value,
+    gbuf: ptr<u8>,   # group_concat accumulator (growing heap buffer)
+    glen: i32,
+    gcap: i32
 }
 
 # local growth helpers (Instr / AggAcc are private to this module)
@@ -163,7 +172,8 @@ function aggarr_grow(a: ptr<ptr<AggAcc> >, cap: ptr<i32>, need: i32) {
     while i < nc {
         a[0][i] = AggAcc {
             count: 0, isum: 0, fsum: 0.0, all_int: 0, seen: 0,
-            best: Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: [] }
+            best: Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: [] },
+            gbuf: null, glen: 0, gcap: 0
         }
         i = i + 1
     }
@@ -177,6 +187,7 @@ export function program_free(prog: ptr<Program>) {
     mem_free(prog[0].order_descs as ptr<void>)
     mem_free(prog[0].aggfnc as ptr<void>)
     mem_free(prog[0].aggarg as ptr<void>)
+    mem_free(prog[0].aggarg2 as ptr<void>)
     mem_free(prog[0].aggstar as ptr<void>)
     mem_free(prog[0].aggdist as ptr<void>)
     mem_free(prog[0].aggfilter as ptr<void>)
@@ -188,6 +199,7 @@ export function program_free(prog: ptr<Program>) {
     prog[0].order_cap = 0
     prog[0].aggfnc = null
     prog[0].aggarg = null
+    prog[0].aggarg2 = null
     prog[0].aggstar = null
     prog[0].aggdist = null
     prog[0].aggfilter = null
@@ -207,6 +219,13 @@ export function vm_free(vm: ptr<Vm>) {
     mem_free(vm[0].sortord as ptr<void>)
     mem_free(vm[0].sortkeys as ptr<void>)
     mem_free(vm[0].restrict as ptr<void>)
+    let mut ai: i32 = 0
+    while ai < vm[0].acc_cap {
+        if vm[0].acc != null and vm[0].acc[ai].gbuf != null {
+            mem_free(vm[0].acc[ai].gbuf as ptr<void>)
+        }
+        ai = ai + 1
+    }
     mem_free(vm[0].acc as ptr<void>)
     mem_free(vm[0].gperm as ptr<void>)
     let mut di: i32 = 0
@@ -319,6 +338,7 @@ function aggmeta_grow(prog: ptr<Program>, need: i32) {
     }
     prog[0].aggfnc = realloc(prog[0].aggfnc as ptr<void>, (nc as i64) * 4) as ptr<i32>
     prog[0].aggarg = realloc(prog[0].aggarg as ptr<void>, (nc as i64) * 4) as ptr<i32>
+    prog[0].aggarg2 = realloc(prog[0].aggarg2 as ptr<void>, (nc as i64) * 4) as ptr<i32>
     prog[0].aggstar = realloc(prog[0].aggstar as ptr<void>, (nc as i64) * 4) as ptr<i32>
     prog[0].aggdist = realloc(prog[0].aggdist as ptr<void>, (nc as i64) * 4) as ptr<i32>
     prog[0].aggfilter = realloc(prog[0].aggfilter as ptr<void>, (nc as i64) * 4) as ptr<i32>
@@ -326,6 +346,7 @@ function aggmeta_grow(prog: ptr<Program>, need: i32) {
     while i < nc {
         prog[0].aggfnc[i] = 0
         prog[0].aggarg[i] = 0
+        prog[0].aggarg2[i] = 0 - 1
         prog[0].aggstar[i] = 0
         prog[0].aggdist[i] = 0
         prog[0].aggfilter[i] = 0 - 1
@@ -345,6 +366,10 @@ function assign_agg(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: 
     let e: Expr = p[0].arena[eidx]
     prog[0].aggfnc[ns] = e.fnc
     prog[0].aggarg[ns] = e.right
+    prog[0].aggarg2[ns] = 0 - 1
+    if e.fnc == FN_GROUP_CONCAT and e.col >= 0 {
+        prog[0].aggarg2[ns] = e.col
+    }
     # aggstar / aggdist must be fully initialized: realloc'd slots are not
     # zeroed, and a stale value would make a plain aggregate step in star
     # mode (no argument) or distinct mode (seen-list filtering)
@@ -369,7 +394,7 @@ function assign_agg(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: 
 function collect_aggs(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i32) {
     let e: Expr = p[0].arena[eidx]
     if e.kind == EX_FUNC {
-        if e.fnc >= 1 and e.fnc <= 5 {
+        if e.fnc == FN_GROUP_CONCAT or (e.fnc >= 1 and e.fnc <= 5) {
             assign_agg(p, prog, aggmap, eidx)
         }
         if e.right >= 0 {
@@ -470,7 +495,7 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
         return emit(prog, OP_NEG, 0, 0, 0)
     }
     if e.kind == EX_FUNC {
-        if e.fnc >= 1 and e.fnc <= 5 {
+        if e.fnc == FN_GROUP_CONCAT or (e.fnc >= 1 and e.fnc <= 5) {
             # aggregate: finalize from the current group's accumulator bank
             let slot: i32 = aggmap[eidx]
             if slot < 0 {
@@ -506,6 +531,18 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
                 return 1
             }
             na = 3
+        }
+        # extra arguments (4+) hang off the EX_ROW chain in e.more; emit each
+        # so the stack holds arg1..argN in order, and report the full count
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if emit_expr(p, prog, aggmap, p[0].arena[cn].left, ctx) != 0 {
+                    return 1
+                }
+                na = na + 1
+                cn = p[0].arena[cn].right
+            }
         }
         return emit(prog, OP_SCALAR, e.fnc, na, 0)
     }
@@ -807,6 +844,19 @@ function emit_agg_steps(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, ct
             let arg: i32 = prog[0].aggarg[s]
             if emit_expr(p, prog, aggmap, arg, ctx) != 0 {
                 return 1
+            }
+            if prog[0].aggarg2[s] >= 0 {
+                # group_concat(X, sep): push the separator after the value
+                if emit_expr(p, prog, aggmap, prog[0].aggarg2[s], ctx) != 0 {
+                    return 1
+                }
+            } elif prog[0].aggfnc[s] == FN_GROUP_CONCAT {
+                # group_concat(X) defaults to ',' like SQLite
+                let mut scomma: array<u8, 2> = []
+                scomma[0] = 44
+                if emit(prog, OP_LITERAL, add_lit(prog, v_text(scomma, 0, 1)), 0, 0) != 0 {
+                    return 1
+                }
             }
             if emit(prog, OP_AGG_STEP, prog[0].aggfnc[s], s, 0) != 0 {
                 return 1
@@ -1317,10 +1367,64 @@ function acc_reset(a: ptr<AggAcc>) {
     a[0].all_int = 1
     a[0].seen = 0
     a[0].best = v_null()
+    if a[0].gbuf != null {
+        mem_free(a[0].gbuf as ptr<void>)
+        a[0].gbuf = null
+    }
+    a[0].glen = 0
+    a[0].gcap = 0
 }
 
 @inline
-function acc_step(fnc: i32, a: ptr<AggAcc>, v: Value, star: i32) {
+function acc_grow(a: ptr<AggAcc>, need: i32) {
+    if need <= a[0].gcap {
+        return
+    }
+    let mut nc: i32 = a[0].gcap * 2
+    if nc < 128 {
+        nc = 128
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0].gbuf = realloc(a[0].gbuf as ptr<void>, nc as i64) as ptr<u8>
+    a[0].gcap = nc
+}
+
+# append the text form of v (numbers like the CLI) to the group_concat buffer
+function acc_append_text(a: ptr<AggAcc>, v: Value, sep: Value, first: ptr<i32>) {
+    if first[0] == 0 and sep.tlen > 0 {
+        acc_grow(a, a[0].glen + sep.tlen)
+        let mut j: i32 = 0
+        while j < sep.tlen {
+            a[0].gbuf[a[0].glen] = sep.txt[j]
+            a[0].glen = a[0].glen + 1
+            j = j + 1
+        }
+    }
+    first[0] = 0
+    if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
+        acc_grow(a, a[0].glen + v.tlen)
+        let mut k: i32 = 0
+        while k < v.tlen {
+            a[0].gbuf[a[0].glen] = v.txt[k]
+            a[0].glen = a[0].glen + 1
+            k = k + 1
+        }
+    } else {
+        let mut nbuf: array<u8, 64> = []
+        let nn: i32 = v_format(v, nbuf, 63)
+        acc_grow(a, a[0].glen + nn)
+        let mut k2: i32 = 0
+        while k2 < nn {
+            a[0].gbuf[a[0].glen] = nbuf[k2]
+            a[0].glen = a[0].glen + 1
+            k2 = k2 + 1
+        }
+    }
+}
+
+function acc_step(fnc: i32, a: ptr<AggAcc>, v: Value, sep: Value, star: i32) {
     if fnc == FN_COUNT {
         if star == 1 or v.t != TYPE_NULL {
             a[0].count = a[0].count + 1
@@ -1346,6 +1450,20 @@ function acc_step(fnc: i32, a: ptr<AggAcc>, v: Value, star: i32) {
                 a[0].best = v
             }
         }
+        return
+    }
+    if fnc == FN_GROUP_CONCAT {
+        # NULL arguments are skipped (like SQLite); the separator is written
+        # before every value except the first
+        if v.t == TYPE_NULL {
+            return
+        }
+        let mut first: i32 = 0
+        if a[0].count == 0 {
+            first = 1
+        }
+        acc_append_text(a, v, sep, &first)
+        a[0].count = a[0].count + 1
         return
     }
     # SUM / AVG: coerce text like SQLite's sumStep (numeric text contributes
@@ -1377,6 +1495,19 @@ function acc_step(fnc: i32, a: ptr<AggAcc>, v: Value, star: i32) {
 function acc_final(fnc: i32, a: ptr<AggAcc>) -> Value {
     if fnc == FN_COUNT {
         return v_int(a[0].count)
+    }
+    if fnc == FN_GROUP_CONCAT {
+        if a[0].glen == 0 {
+            return v_null()
+        }
+        a[0].gbuf = realloc(a[0].gbuf as ptr<void>, (a[0].glen + 1) as i64) as ptr<u8>
+        a[0].gbuf[a[0].glen] = 0
+        let rv: Value = v_text(a[0].gbuf, 0, a[0].glen)
+        mem_free(a[0].gbuf as ptr<void>)
+        a[0].gbuf = null
+        a[0].glen = 0
+        a[0].gcap = 0
+        return rv
     }
     if fnc == FN_MIN or fnc == FN_MAX {
         return a[0].best
@@ -1710,7 +1841,11 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             }
         } elif op == OP_AGG_STEP {
             let mut arg: Value = v_null()
+            let mut sep: Value = v_null()
             if ins.p3 == 0 {
+                if ins.p1 == FN_GROUP_CONCAT {
+                    sep = stk_pop(vm)
+                }
                 arg = stk_pop(vm)
             }
             let slot: i32 = ins.p2
@@ -1750,10 +1885,10 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                     valarr_grow(&vm[0].dists[slot], &vm[0].dist_caps[slot], vm[0].dist_cnt[slot] + 1)
                     vm[0].dists[slot][vm[0].dist_cnt[slot]] = arg
                     vm[0].dist_cnt[slot] = vm[0].dist_cnt[slot] + 1
-                    acc_step(ins.p1, &vm[0].acc[slot], arg, ins.p3)
+                    acc_step(ins.p1, &vm[0].acc[slot], arg, sep, ins.p3)
                 }
             } else {
-                acc_step(ins.p1, &vm[0].acc[slot], arg, ins.p3)
+                acc_step(ins.p1, &vm[0].acc[slot], arg, sep, ins.p3)
             }
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_AGG_FINAL {
@@ -1901,6 +2036,27 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             stk_push(vm, v_cast(v, ins.p1))
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_SCALAR {
+            # connection-state functions (per-Database counters / PRNG)
+            if ins.p1 == FN_RANDOM {
+                stk_push(vm, v_rand_next(&db[0].rng))
+                vm[0].pc = vm[0].pc + 1
+                continue
+            }
+            if ins.p1 == FN_LAST_INSERT_ROWID {
+                stk_push(vm, v_int(db[0].last_rowid))
+                vm[0].pc = vm[0].pc + 1
+                continue
+            }
+            if ins.p1 == FN_CHANGES {
+                stk_push(vm, v_int(db[0].nchanges))
+                vm[0].pc = vm[0].pc + 1
+                continue
+            }
+            if ins.p1 == FN_TOTAL_CHANGES {
+                stk_push(vm, v_int(db[0].total_changes))
+                vm[0].pc = vm[0].pc + 1
+                continue
+            }
             # RAISE() — the action is in p3, optional message in p2 args
             if ins.p1 == FN_RAISE {
                 vm[0].raise_kind = ins.p3
@@ -1922,7 +2078,19 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                 vm[0].pc = vm[0].pc + 1
                 continue
             }
-            # arguments were pushed in order arg1, arg2, arg3; p2 = arg count
+            # arguments were pushed in order arg1..argN; p2 = arg count. The
+            # extras (argN..arg4) sit on top of the stack, so pop them first
+            let mut xv: ptr<Value> = null
+            let mut nx: i32 = 0
+            if ins.p2 > 3 {
+                nx = ins.p2 - 3
+                xv = valarr_alloc(nx)
+                let mut xi: i32 = nx - 1
+                while xi >= 0 {
+                    xv[xi] = stk_pop(vm)
+                    xi = xi - 1
+                }
+            }
             let mut c: Value = v_null()
             let mut b: Value = v_null()
             let mut a: Value = v_null()
@@ -1933,7 +2101,11 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                 b = stk_pop(vm)
             }
             a = stk_pop(vm)
-            stk_push(vm, v_scalar_apply(ins.p1, a, b, c, ins.p2))
+            let rv: Value = v_scalar_apply_more(ins.p1, a, b, c, ins.p2, xv, nx)
+            if xv != null {
+                mem_free(xv as ptr<void>)
+            }
+            stk_push(vm, rv)
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_HALT {
             break

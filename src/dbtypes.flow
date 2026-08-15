@@ -17,7 +17,7 @@ import sqlite.ast {
     SCHEMA_ANY, SCHEMA_MAIN, SCHEMA_TEMP,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR, EX_CASE,
     EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN, SUBQ_IN,
-    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX,
+    FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX, FN_GROUP_CONCAT,
     FN_ROW_NUMBER, FN_RANK, FN_DENSE_RANK, FN_NTILE, FN_LAG, FN_LEAD,
     FN_FIRST_VALUE, FN_LAST_VALUE, FN_NTH_VALUE, FN_CUME_DIST, FN_PERCENT_RANK
 }
@@ -31,6 +31,7 @@ import sqlite.dynarr {
 extern {
     function malloc(size: i64) -> ptr<void>
     function realloc(p: ptr<void>, size: i64) -> ptr<void>
+    function time(p: ptr<i64>) -> i64
 }
 
 # A Row is a heap cell array (width varies: a table's column count, or the
@@ -143,6 +144,14 @@ export struct Database {
     view_depth: i32,    # active view-expansion depth (guards circular refs)
     tx_snap: TempSnap,  # TEMP objects as of BEGIN (for ROLLBACK)
     stmt_snap: TempSnap,# TEMP objects as of the current statement (savepoint)
+    last_rowid: i64,    # last_insert_rowid()
+    nchanges: i64,      # changes()
+    total_changes: i64, # total_changes()
+    trig_depth: i32,    # > 0 while a trigger body is executing: changes made
+                        # by trigger DML are excluded from changes() and
+                        # last_insert_rowid() (SQLite semantics) but still
+                        # count toward total_changes()
+    rng: i64,           # random() PRNG state
     err: array<u8, 128>
 }
 
@@ -166,6 +175,11 @@ export struct Database {
     view_depth: i32,    # active view-expansion depth (guards circular refs)
     tx_snap: TempSnap,  # TEMP objects as of BEGIN (for ROLLBACK)
     stmt_snap: TempSnap,# TEMP objects as of the current statement (savepoint)
+    last_rowid: i64,    # last_insert_rowid()
+    nchanges: i64,      # changes()
+    total_changes: i64, # total_changes()
+    trig_depth: i32,    # > 0 while a trigger body is executing
+    rng: i64,           # random() PRNG state
     err: array<u8, 128>
 }
 
@@ -182,6 +196,13 @@ export function db_init(db: ptr<Database>) {
     db[0].view_count = 0
     db[0].view_cap = 0
     db[0].view_depth = 0
+    db[0].last_rowid = 0
+    db[0].nchanges = 0
+    db[0].total_changes = 0
+    db[0].trig_depth = 0
+    let mut t0: i64 = 0
+    time(&t0)
+    db[0].rng = t0 * 2654435761 + 1
     db[0].err[0] = 0
     pager_init(&db[0].file)
 }
@@ -1270,6 +1291,15 @@ export function expr_has_col(p: ptr<Parser>, eidx: i32) -> i32 {
         if e.filter_expr >= 0 and expr_has_col(p, e.filter_expr) == 1 {
             return 1
         }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if expr_has_col(p, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
+        }
         return 0
     }
     if e.kind == EX_CASE {
@@ -1392,6 +1422,15 @@ function expr_refs_past_join(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt,
         if e.left >= 0 and expr_refs_past_join(p, db, sel, tis, ntis, fo, e.left) == 1 {
             return 1
         }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if expr_refs_past_join(p, db, sel, tis, ntis, fo, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
+        }
         return 0
     }
     if e.kind == EX_CASE {
@@ -1430,7 +1469,7 @@ function expr_refs_past_join(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt,
 export function expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
     let e: Expr = p[0].arena[eidx]
     if e.kind == EX_FUNC {
-        if e.fnc >= 1 and e.fnc <= 5 {
+        if e.fnc == FN_GROUP_CONCAT or (e.fnc >= 1 and e.fnc <= 5) {
             return 1
         }
         if e.right >= 0 and expr_has_func(p, e.right) == 1 {
@@ -1444,6 +1483,15 @@ export function expr_has_func(p: ptr<Parser>, eidx: i32) -> i32 {
         }
         if e.filter_expr >= 0 and expr_has_func(p, e.filter_expr) == 1 {
             return 1
+        }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if expr_has_func(p, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
         }
         return 0
     }
@@ -1519,6 +1567,15 @@ export function expr_has_window(p: ptr<Parser>, eidx: i32) -> i32 {
         if e.filter_expr >= 0 and expr_has_window(p, e.filter_expr) == 1 {
             return 1
         }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if expr_has_window(p, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
+        }
         return 0
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
@@ -1590,6 +1647,15 @@ function expr_first_window_node(p: ptr<Parser>, eidx: i32) -> i32 {
         if n < 0 and e.filter_expr >= 0 {
             n = expr_first_window_node(p, e.filter_expr)
         }
+        if n < 0 and e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if n < 0 {
+                    n = expr_first_window_node(p, p[0].arena[cn].left)
+                }
+                cn = p[0].arena[cn].right
+            }
+        }
         return n
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
@@ -1657,6 +1723,13 @@ function expr_collect_win_ops(p: ptr<Parser>, eidx: i32, seen: ptr<i32>, nseen: 
         if e.filter_expr >= 0 {
             expr_collect_win_ops(p, e.filter_expr, seen, nseen)
         }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                expr_collect_win_ops(p, p[0].arena[cn].left, seen, nseen)
+                cn = p[0].arena[cn].right
+            }
+        }
         return
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
@@ -1708,6 +1781,15 @@ function expr_has_window_deep(p: ptr<Parser>, eidx: i32) -> i32 {
         }
         if e.filter_expr >= 0 and expr_has_window_deep(p, e.filter_expr) == 1 {
             return 1
+        }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if expr_has_window_deep(p, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
         }
         return 0
     }
@@ -1837,6 +1919,15 @@ function expr_has_subq(p: ptr<Parser>, eidx: i32) -> i32 {
         if e.filter_expr >= 0 and expr_has_subq(p, e.filter_expr) == 1 {
             return 1
         }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if expr_has_subq(p, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
+        }
         return 0
     }
     if e.kind == EX_UNARY or e.kind == EX_CAST {
@@ -1953,6 +2044,15 @@ export function expr_mentions_name(p: ptr<Parser>, eidx: i32, name: ptr<u8>) -> 
         }
         if e.filter_expr >= 0 and expr_mentions_name(p, e.filter_expr, name) == 1 {
             return 1
+        }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if expr_mentions_name(p, p[0].arena[cn].left, name) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
         }
         return 0
     }
@@ -2415,6 +2515,15 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
         if e.filter_expr >= 0 and resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, e.filter_expr) != 0 {
             return 1
         }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if resolve_expr_cols_multi(p, db, tis, ntis, bases, aliases, p[0].arena[cn].left) != 0 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
+        }
         return 0
     }
     if e.kind == EX_CASE {
@@ -2624,6 +2733,15 @@ function expr_refs_unknown(p: ptr<Parser>, dbp: ptr<Database>, sub: SelectStmt, 
         if e.filter_expr >= 0 and expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, e.filter_expr) == 1 {
             return 1
         }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if expr_refs_unknown(p, dbp, sub, known_tis, known_fs, nknown, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
+        }
         return 0
     }
     if e.kind == EX_SUBQ {
@@ -2694,6 +2812,15 @@ function expr_tree_has_join(p: ptr<Parser>, eidx: i32) -> i32 {
         }
         if e.filter_expr >= 0 and expr_tree_has_join(p, e.filter_expr) == 1 {
             return 1
+        }
+        if e.more >= 0 {
+            let mut cn: i32 = e.more
+            while cn >= 0 {
+                if expr_tree_has_join(p, p[0].arena[cn].left) == 1 {
+                    return 1
+                }
+                cn = p[0].arena[cn].right
+            }
         }
         return 0
     }
