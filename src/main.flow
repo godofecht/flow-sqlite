@@ -6,7 +6,7 @@
 
 import sqlite.dbtypes { Database, ResultBuf, rbuf_new, rbuf_free }
 import sqlite.engine { db_open, db_close, db_exec, db_query_i64, db_query_str, db_run }
-import sqlite.value { fmt_i64, str_eq, TYPE_TEXT }
+import sqlite.value { Value, fmt_i64, str_eq, buf_copy, buf_len, TYPE_TEXT }
 
 extern {
     function printf(fmt: string, val: i64) -> i32
@@ -74,6 +74,50 @@ function run_check_ok(dbp: ptr<Database>, sql: string, name: string) -> i32 {
     let msg: string = "  CHECK " + name + " rc=" + rcs
     printf("%s\n", msg)
     if rc == 0 {
+        return 1
+    }
+    return 0
+}
+
+# run EXPLAIN via the query API and copy one cell of one result row as text
+# (row 0 cell 3 = a QUERY PLAN detail, row 0 cell 1 = a bytecode opcode)
+function explain_cell(dbp: ptr<Database>, sql: string, row: i32, cell: i32, out: ptr<u8>, cap: i32) -> i32 {
+    let mut res: ResultBuf = rbuf_new()
+    let mut nres: i32 = 0
+    let rc: i32 = db_run(dbp, sql, &res, &nres, 1)
+    if rc != 0 or nres <= row {
+        rbuf_free(&res)
+        return 1
+    }
+    let v: Value = res.rows[row].cells[cell]
+    let mut ok: i32 = 0
+    if v.t == TYPE_TEXT {
+        let mut n: i32 = v.tlen
+        if n > cap - 1 {
+            n = cap - 1
+        }
+        buf_copy(out, cap, v.txt, n)
+        out[n] = 0
+        ok = 1
+    }
+    rbuf_free(&res)
+    if ok == 1 {
+        return 0
+    }
+    return 1
+}
+
+# check one EXPLAIN output cell against expected text; returns 1 on pass
+function run_check_explain(dbp: ptr<Database>, sql: string, row: i32, cell: i32, want: string, name: string) -> i32 {
+    let mut out: array<u8, 128> = []
+    let rc: i32 = explain_cell(dbp, sql, row, cell, out, 128)
+    let outs: string = out
+    let mut rcb: array<u8, 96> = []
+    fmt_i64(rcb, 96, rc as i64)
+    let rcs: string = rcb
+    let msg: string = "  CHECK " + name + " got=" + outs + " want=" + want + " rc=" + rcs
+    printf("%s\n", msg)
+    if rc == 0 and str_eq(outs, want) == 1 {
         return 1
     }
     return 0
@@ -2488,6 +2532,36 @@ function main() -> i32 {
     db_exec(dbp, "PRAGMA cache_size = 5000;")
     total = total + 1
     pass = pass + run_check_str(dbp, "PRAGMA cache_size", "5000", "pragma cache_size set")
+
+    # ---- EXPLAIN / EXPLAIN QUERY PLAN (milestone 28) ----
+    db_exec(dbp, "CREATE TABLE ex_t(a INTEGER, b TEXT);")
+    db_exec(dbp, "INSERT INTO ex_t VALUES (1,'x'),(2,'y');")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT * FROM ex_t", 0, 3, "SCAN ex_t", "explain qp scan")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT * FROM ex_t ORDER BY b", 1, 3, "USE TEMP B-TREE FOR ORDER BY", "explain qp order")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT b, count(*) FROM ex_t GROUP BY b", 1, 3, "USE TEMP B-TREE FOR GROUP BY", "explain qp group")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT DISTINCT b FROM ex_t", 1, 3, "USE TEMP B-TREE FOR DISTINCT", "explain qp distinct")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT 1", 0, 3, "SCAN CONSTANT ROW", "explain qp constant")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT a FROM ex_t UNION ALL SELECT a FROM ex_t", 0, 3, "COMPOUND QUERY", "explain qp compound")
+    db_exec(dbp, "CREATE INDEX ex_t_a ON ex_t(a);")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT * FROM ex_t WHERE a = 1", 0, 3, "SEARCH ex_t USING INDEX ex_t_a (a=?)", "explain qp index")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN SELECT * FROM ex_t", 0, 1, "Init", "explain bytecode init")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN SELECT 42", 2, 1, "Literal", "explain bytecode literal")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN SELECT 42", 2, 5, "42", "explain bytecode p4")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "EXPLAIN;", "explain bare error")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "EXPLAIN QUERY PLAN;", "explain qp bare error")
+    db_exec(dbp, "DROP TABLE ex_t;")
 
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")

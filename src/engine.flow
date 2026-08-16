@@ -30,13 +30,13 @@ import sqlite.tokenizer {
 import sqlite.ast {
     NameBuf, Expr, CorrFrame, ColDef, CteClause, CreateStmt, InsertStmt, SelectStmt,
     DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt,
-    AlterStmt, TriggerStmt, AttachStmt, DetachStmt,
+    AlterStmt, TriggerStmt, AttachStmt, DetachStmt, ExplainStmt,
     SCHEMA_ANY, SCHEMA_MAIN, SCHEMA_TEMP, SCHEMA_ATTACH,
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER, ST_CREATE_TRIGGER, ST_DROP_TRIGGER,
     ST_PRAGMA, ST_ATTACH, ST_DETACH, ST_SAVEPOINT, ST_RELEASE, ST_ROLLBACK_TO,
-    PragStmt,
+    ST_EXPLAIN, PragStmt,
     ALTER_RENAME_TABLE, ALTER_ADD_COLUMN, ALTER_RENAME_COLUMN, ALTER_DROP_COLUMN,
     OR_NONE, OR_REPLACE, OR_IGNORE, OR_ABORT, OR_FAIL, OR_ROLLBACK,
     CONFLICT_NONE, CONFLICT_NOTHING, CONFLICT_UPDATE,
@@ -49,7 +49,7 @@ import sqlite.ast {
     WF_UNBOUNDED_PRECEDING, WF_OFFSET_PRECEDING, WF_CURRENT_ROW,
     WF_OFFSET_FOLLOWING, WF_UNBOUNDED_FOLLOWING,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
-    OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
+    OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT, OP_CONCAT,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX, FN_GROUP_CONCAT,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
@@ -62,7 +62,7 @@ import sqlite.ast {
     TRG_BEFORE, TRG_AFTER, TRG_INSTEAD, TRG_EV_INSERT, TRG_EV_UPDATE, TRG_EV_DELETE,
     RAISE_IGNORE, RAISE_ABORT, RAISE_FAIL, RAISE_ROLLBACK
 }
-import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free, parser_reset, p_parse_expr_export, p_row_width, p_err_num }
+import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free, parser_reset, p_parse_expr_export, p_row_width, p_err_num, fname_lower }
 import sqlite.dbtypes {
     Database, Row, Table, Index, View, Trigger, Savepoint, ResultBuf,
     db_init, db_set_err, find_table, find_table_sc, find_index, find_index_sc,
@@ -90,7 +90,11 @@ import sqlite.idxtree {
     ikey_put_value, ikey_put_int, ikey_prefix, ikey_rowid_of_entry
 }import sqlite.vdbe {
     exec_select_vdbe, exec_select_vdbe_r, vdbe_run_r, compile_select,
-    program_free, vm_free, Program, Vm }
+    program_free, vm_free, Program, Vm, Instr,
+    OP_INIT, OP_NEXT_ROW, OP_COLUMN, OP_LITERAL, OP_NEG, OP_IF_NOT, OP_IF,
+    OP_JUMP, OP_AGG_STEP, OP_AGG_FINAL, OP_GROUP_MATCH, OP_GROUP_FIRST,
+    OP_GROUP_NEXT, OP_GROUP_COLUMN, OP_RESULT_ROW, OP_HALT, OP_MEMBER_FIRST,
+    OP_MEMBER_NEXT, OP_MEMBER_COLUMN, OP_ACC_RESET, OP_NOT, OP_SCALAR, OP_CAST }
 
 extern {
     function printf(fmt: string, val: i64) -> i32
@@ -9223,6 +9227,9 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     if s[0].kind == ST_DETACH {
         return exec_detach(db, &s[0].detach)
     }
+    if s[0].kind == ST_EXPLAIN {
+        return exec_explain(db, p, s, res, nres, mode)
+    }
     # compound SELECT: every arm runs as its own SELECT, then the results
     # merge (UNION/INTERSECT/EXCEPT). Never the VDBE path.
     if s[0].select.set_count > 0 {
@@ -9302,6 +9309,603 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     mem_free(tis as ptr<void>)
     mem_free(bases as ptr<void>)
     return rc
+}
+
+# ============================================================================
+# EXPLAIN / EXPLAIN QUERY PLAN (milestone 28) — report the VDBE bytecode or
+# the logical query plan, matching sqlite3's output formats. EXPLAIN never
+# executes the inner statement: the QUERY PLAN is derived structurally from
+# the AST (plus the catalog for index-lookup detection), and the bytecode is
+# compiled exactly the way exec_select_vdbe_r compiles a SELECT.
+# ============================================================================
+
+# append one plan row (id, parent, notused, detail) — sqlite's four EXPLAIN
+# QUERY PLAN columns. notused is 0 (the CLI tree renderer ignores it).
+function qp_add_row(b: ptr<ResultBuf>, n: ptr<i32>, id: i32, parent: i32, detail: string) {
+    rbuf_grow(b, n[0] + 1)
+    let r: ptr<Row> = &b[0].rows[n[0]]
+    row_ensure_cells(r, 4)
+    r[0].cells[0] = v_int(id as i64)
+    r[0].cells[1] = v_int(parent as i64)
+    r[0].cells[2] = v_int(0)
+    r[0].cells[3] = v_text(detail as ptr<u8>, 0, buf_len(detail as ptr<u8>))
+    r[0].rowid = (n[0] + 1) as i64
+    n[0] = n[0] + 1
+}
+
+# the display name of a FROM entry: the alias when one was given, else the
+# table name (sqlite prints the alias in SCAN/SEARCH details)
+function qp_disp_name(sel: SelectStmt, f: i32, out: ptr<u8>) {
+    if buf_len(sel.from_alias[f].b) > 0 {
+        buf_copy(out, 127, sel.from_alias[f].b, buf_len(sel.from_alias[f].b))
+    } else {
+        buf_copy(out, 127, sel.from_tables[f].b, buf_len(sel.from_tables[f].b))
+    }
+}
+
+# SEARCH detection: mirrors idx_restrict's conditions — a single FROM table,
+# a WHERE of the form col = literal, and a (non-temp) index whose first
+# column is the compared column. The column is matched BY NAME (EX_COLUMN's
+# `col` index is only set by resolution, which the structural planner skips).
+# Fills the index name and compared column.
+function qp_search_ix(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, ixname: ptr<u8>, colname: ptr<u8>) -> i32 {
+    if ti < 0 or sel.has_from == 0 or sel.from_count != 1 or sel.has_where == 0 {
+        return 0
+    }
+    let e: Expr = p[0].arena[sel.where_expr]
+    if e.kind != EX_BINARY or e.op != OP_EQ {
+        return 0
+    }
+    let mut colref: array<u8, 128> = []
+    let le: Expr = p[0].arena[e.left]
+    let re: Expr = p[0].arena[e.right]
+    if le.kind == EX_COLUMN and re.kind == EX_LITERAL {
+        buf_copy(colref, 127, le.colname.b, buf_len(le.colname.b))
+    } elif re.kind == EX_COLUMN and le.kind == EX_LITERAL {
+        buf_copy(colref, 127, re.colname.b, buf_len(re.colname.b))
+    } else {
+        return 0
+    }
+    if buf_len(colref) == 0 or db[0].tables[ti].temp == 1 {
+        return 0
+    }
+    # map the column name to its index in the resolved table
+    let mut ci: i32 = 0 - 1
+    let mut j: i32 = 0
+    while j < db[0].tables[ti].col_count {
+        if buf_eq_ci(colref, db[0].tables[ti].cols[j].name.b) == 1 {
+            ci = j
+            break
+        }
+        j = j + 1
+    }
+    if ci < 0 {
+        return 0
+    }
+    let mut k: i32 = 0
+    while k < db[0].index_count {
+        let ix: Index = db[0].indexes[k]
+        if ix.col_count >= 1 and ix.cols[0] == ci and buf_eq_ci(ix.table.b, sel.from_tables[0].b) == 1 and ix.temp == 0 {
+            buf_copy(ixname, 127, ix.name.b, buf_len(ix.name.b))
+            buf_copy(colname, 127, db[0].tables[ti].cols[ci].name.b, buf_len(db[0].tables[ti].cols[ci].name.b))
+            return 1
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+# resolve a FROM entry to a table index, honoring its schema qualifier
+# (SCHEMA_ATTACH entries resolve the raw name against the attached list)
+function qp_from_ti(db: ptr<Database>, sel: SelectStmt, f: i32) -> i32 {
+    let sc: i32 = sel.from_schema[f]
+    if sc == SCHEMA_ATTACH {
+        let code: i32 = db_resolve_dml(db, sel.from_sname[f].b)
+        return find_table_sc(db, sel.from_tables[f].b, code)
+    }
+    return find_table_sc(db, sel.from_tables[f].b, sc)
+}
+
+# the plan for one FROM entry, a child of `parent`; 0 ok / 1 error
+function qp_from_entry(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, f: i32, b: ptr<ResultBuf>, n: ptr<i32>, nid: ptr<i32>, parent: i32) -> i32 {
+    let mut detail: string = ""
+    let mut nm: array<u8, 128> = []
+    if sel.from_subq[f] >= 0 {
+        # FROM subqueries are materialized into temp tables and full-scanned
+        # (sqlite flattens or co-routines them; ours always materializes)
+        qp_disp_name(sel, f, nm)
+        let nms: string = nm
+        detail = "SCAN " + nms
+    } else {
+        let ti: i32 = qp_from_ti(db, sel, f)
+        if ti < 0 {
+            let tname: string = sel.from_tables[f].b
+            db_set_err(db, "no such table: " + tname)
+            return 1
+        }
+        qp_disp_name(sel, f, nm)
+        let nms: string = nm
+        let mut ixname: array<u8, 128> = []
+        let mut colname: array<u8, 128> = []
+        if qp_search_ix(db, p, sel, ti, ixname, colname) == 1 {
+            let ixs: string = ixname
+            let cls: string = colname
+            detail = "SEARCH " + nms + " USING INDEX " + ixs + " (" + cls + "=?)"
+        } else {
+            detail = "SCAN " + nms
+        }
+    }
+    let fid: i32 = nid[0]
+    nid[0] = nid[0] + 1
+    qp_add_row(b, n, fid, parent, detail)
+    return 0
+}
+
+# recursive plan builder for a SELECT (compounds included). `parent` is the
+# id of the plan node this select's rows attach to (0 = the plan root).
+function qp_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, b: ptr<ResultBuf>, n: ptr<i32>, nid: ptr<i32>, parent: i32) -> i32 {
+    if sel.set_count > 0 {
+        let cq: i32 = nid[0]
+        nid[0] = nid[0] + 1
+        qp_add_row(b, n, cq, parent, "COMPOUND QUERY")
+        let lm: i32 = nid[0]
+        nid[0] = nid[0] + 1
+        qp_add_row(b, n, lm, cq, "LEFT-MOST SUBQUERY")
+        # arm 0 is the select itself with the compound fields stripped
+        let mut arm0: SelectStmt = sel
+        arm0.set_count = 0
+        arm0.set_ops = null
+        arm0.set_subs = null
+        if qp_select(db, p, arm0, b, n, nid, lm) != 0 {
+            return 1
+        }
+        let mut i: i32 = 0
+        while i < sel.set_count {
+            let op: i32 = sel.set_ops[i]
+            let opid: i32 = nid[0]
+            nid[0] = nid[0] + 1
+            let mut oname: string = "UNION ALL"
+            if op == SET_UNION {
+                oname = "UNION USING TEMP B-TREE"
+            } elif op == SET_INTERSECT_ALL {
+                oname = "INTERSECT ALL USING TEMP B-TREE"
+            } elif op == SET_INTERSECT {
+                oname = "INTERSECT USING TEMP B-TREE"
+            } elif op == SET_EXCEPT_ALL {
+                oname = "EXCEPT ALL USING TEMP B-TREE"
+            } elif op == SET_EXCEPT {
+                oname = "EXCEPT USING TEMP B-TREE"
+            }
+            qp_add_row(b, n, opid, cq, oname)
+            let mut arm: SelectStmt = p[0].subs[sel.set_subs[i]]
+            # the last arm's ORDER BY / LIMIT belong to the compound, not the
+            # arm (sqlite plans a MERGE for that case; ours runs the arms,
+            # merges, then sorts — reported as a temp b-tree on the root)
+            if i == sel.set_count - 1 {
+                arm.has_order = 0
+            }
+            if qp_select(db, p, arm, b, n, nid, opid) != 0 {
+                return 1
+            }
+            i = i + 1
+        }
+        let last: SelectStmt = p[0].subs[sel.set_subs[sel.set_count - 1]]
+        if last.has_order == 1 {
+            let oid: i32 = nid[0]
+            nid[0] = nid[0] + 1
+            qp_add_row(b, n, oid, cq, "USE TEMP B-TREE FOR ORDER BY")
+        }
+        return 0
+    }
+    # plain select: one plan row per FROM entry (or a SCAN CONSTANT ROW for
+    # a FROM-less select, like sqlite), then the temp b-trees for GROUP BY /
+    # DISTINCT / ORDER BY (sqlite emits them in this order; when the keys
+    # coincide it reuses one sorter, but ours always sorts again)
+    let mut f: i32 = 0
+    if sel.from_count == 0 {
+        let cid: i32 = nid[0]
+        nid[0] = nid[0] + 1
+        qp_add_row(b, n, cid, parent, "SCAN CONSTANT ROW")
+    }
+    while f < sel.from_count {
+        if qp_from_entry(db, p, sel, f, b, n, nid, parent) != 0 {
+            return 1
+        }
+        f = f + 1
+    }
+    if sel.has_group == 1 {
+        let gid: i32 = nid[0]
+        nid[0] = nid[0] + 1
+        qp_add_row(b, n, gid, parent, "USE TEMP B-TREE FOR GROUP BY")
+    }
+    if sel.is_distinct == 1 {
+        let did: i32 = nid[0]
+        nid[0] = nid[0] + 1
+        qp_add_row(b, n, did, parent, "USE TEMP B-TREE FOR DISTINCT")
+    }
+    if sel.has_order == 1 {
+        let orid: i32 = nid[0]
+        nid[0] = nid[0] + 1
+        qp_add_row(b, n, orid, parent, "USE TEMP B-TREE FOR ORDER BY")
+    }
+    return 0
+}
+
+# resolve an UPDATE / DELETE target table, erroring like sqlite on a miss
+function qp_dml_ti(db: ptr<Database>, name: ptr<u8>, schema: i32, sname: ptr<u8>) -> i32 {
+    let mut sc: i32 = schema
+    if sc == SCHEMA_ATTACH {
+        sc = db_resolve_dml(db, sname)
+    }
+    let ti: i32 = find_table_sc(db, name, sc)
+    if ti < 0 {
+        let nm: string = name
+        db_set_err(db, "no such table: " + nm)
+        return 0 - 1
+    }
+    return ti
+}
+
+# build the plan rows for an inner statement (kind tells which variant slot
+# holds it — the Stmt's own kind is ST_EXPLAIN); 0 ok / 1 error
+function qp_build(db: ptr<Database>, p: ptr<Parser>, kind: i32, s: ptr<Stmt>, b: ptr<ResultBuf>, n: ptr<i32>, nid: ptr<i32>, parent: i32) -> i32 {
+    if kind == ST_SELECT {
+        return qp_select(db, p, s[0].select, b, n, nid, parent)
+    }
+    if kind == ST_UPDATE {
+        # our executor full-scans UPDATE targets (no index lookups in DML)
+        if qp_dml_ti(db, s[0].update.table.b, s[0].update.schema, s[0].sname.b) < 0 {
+            return 1
+        }
+        let nm: string = s[0].update.table.b
+        let id: i32 = nid[0]
+        nid[0] = nid[0] + 1
+        qp_add_row(b, n, id, parent, "SCAN " + nm)
+        return 0
+    }
+    if kind == ST_DELETE {
+        # sqlite emits NO plan for a WHERE-less DELETE (table-truncate path)
+        if s[0].delete.has_where == 0 {
+            return 0
+        }
+        if qp_dml_ti(db, s[0].delete.table.b, s[0].delete.schema, s[0].sname.b) < 0 {
+            return 1
+        }
+        let nm: string = s[0].delete.table.b
+        let id: i32 = nid[0]
+        nid[0] = nid[0] + 1
+        qp_add_row(b, n, id, parent, "SCAN " + nm)
+        return 0
+    }
+    if kind == ST_INSERT {
+        # INSERT ... SELECT plans its source; VALUES / DEFAULT VALUES has no
+        # plan (sqlite prints nothing for either)
+        if s[0].insert.src_sub >= 0 {
+            let src: SelectStmt = p[0].subs[s[0].insert.src_sub]
+            return qp_select(db, p, src, b, n, nid, parent)
+        }
+        return 0
+    }
+    # DDL / transactions / pragmas / attach: sqlite accepts EXPLAIN QUERY
+    # PLAN and reports nothing
+    return 0
+}
+
+# render the plan rows the way sqlite3's shell draws EXPLAIN QUERY PLAN:
+# a "QUERY PLAN" header, then the (id, parent) forest as a branch tree
+# (|-- for non-last siblings, `-- for last, 3-space indent per level)
+function qp_render_node(b: ptr<ResultBuf>, n: i32, idx: i32, prefix: string, is_last: i32) {
+    let mut line: string = prefix
+    if is_last == 1 {
+        line = line + "`--"
+    } else {
+        line = line + "|--"
+    }
+    let d: string = b[0].rows[idx].cells[3].txt
+    line = line + d
+    printf("%s\n", line)
+    let thisid: i64 = b[0].rows[idx].cells[0].i
+    let mut child: array<i32, 64> = []
+    let mut nc: i32 = 0
+    let mut i: i32 = 0
+    while i < n {
+        if b[0].rows[i].cells[1].i == thisid {
+            child[nc] = i
+            nc = nc + 1
+        }
+        i = i + 1
+    }
+    let mut childprefix: string = prefix
+    if is_last == 1 {
+        childprefix = childprefix + "   "
+    } else {
+        childprefix = childprefix + "|  "
+    }
+    let mut k: i32 = 0
+    while k < nc {
+        qp_render_node(b, n, child[k], childprefix, k == nc - 1)
+        k = k + 1
+    }
+}
+
+function qp_render(b: ptr<ResultBuf>, n: i32) {
+    if n == 0 {
+        return
+    }
+    printf("%s\n", "QUERY PLAN")
+    let mut top: array<i32, 64> = []
+    let mut nt: i32 = 0
+    let mut i: i32 = 0
+    while i < n {
+        if b[0].rows[i].cells[1].i == 0 {
+            top[nt] = i
+            nt = nt + 1
+        }
+        i = i + 1
+    }
+    let mut k: i32 = 0
+    while k < nt {
+        qp_render_node(b, n, top[k], "", k == nt - 1)
+        k = k + 1
+    }
+}
+
+function explain_qp(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    let mut scratch: ResultBuf = rbuf_new()
+    let mut n: i32 = 0
+    let mut nid: i32 = 1
+    let rc: i32 = qp_build(db, p, s[0].explain.inner_kind, s, &scratch, &n, &nid, 0)
+    if rc != 0 {
+        rbuf_free(&scratch)
+        return 1
+    }
+    if mode == 1 {
+        let mut i: i32 = 0
+        while i < n {
+            rbuf_put(res, i, scratch.rows[i], 4)
+            i = i + 1
+        }
+        nres[0] = n
+    } else {
+        qp_render(&scratch, n)
+    }
+    rbuf_free(&scratch)
+    return 0
+}
+
+# ---- bytecode EXPLAIN: dump the compiled VDBE program in sqlite's format ---
+
+# append one bytecode row: addr, opcode, p1, p2, p3, p4, p5, comment
+function bc_add_row(b: ptr<ResultBuf>, n: ptr<i32>, addr: i64, opcode: string, p1: i64, p2: i64, p3: i64, p4: string, p5: i64, cmt: string) {
+    rbuf_grow(b, n[0] + 1)
+    let r: ptr<Row> = &b[0].rows[n[0]]
+    row_ensure_cells(r, 8)
+    r[0].cells[0] = v_int(addr)
+    r[0].cells[1] = v_text(opcode as ptr<u8>, 0, buf_len(opcode as ptr<u8>))
+    r[0].cells[2] = v_int(p1)
+    r[0].cells[3] = v_int(p2)
+    r[0].cells[4] = v_int(p3)
+    r[0].cells[5] = v_text(p4 as ptr<u8>, 0, buf_len(p4 as ptr<u8>))
+    r[0].cells[6] = v_int(p5)
+    r[0].cells[7] = v_text(cmt as ptr<u8>, 0, buf_len(cmt as ptr<u8>))
+    r[0].rowid = (n[0] + 1) as i64
+    n[0] = n[0] + 1
+}
+
+# our opcode -> sqlite-style name (structural opcodes get real VDBE names;
+# the engine-specific ones keep their own names)
+function explain_op_name(op: i32, out: ptr<u8>) {
+    if op == OP_ADD {
+        buf_set_str(out, 127, "Add")
+    } elif op == OP_SUB {
+        buf_set_str(out, 127, "Subtract")
+    } elif op == OP_MUL {
+        buf_set_str(out, 127, "Multiply")
+    } elif op == OP_DIV {
+        buf_set_str(out, 127, "Divide")
+    } elif op == OP_MOD {
+        buf_set_str(out, 127, "Remainder")
+    } elif op == OP_CONCAT {
+        buf_set_str(out, 127, "Concat")
+    } elif op == OP_EQ {
+        buf_set_str(out, 127, "Eq")
+    } elif op == OP_NE {
+        buf_set_str(out, 127, "Ne")
+    } elif op == OP_LT {
+        buf_set_str(out, 127, "Lt")
+    } elif op == OP_LE {
+        buf_set_str(out, 127, "Le")
+    } elif op == OP_GT {
+        buf_set_str(out, 127, "Gt")
+    } elif op == OP_GE {
+        buf_set_str(out, 127, "Ge")
+    } elif op == OP_AND {
+        buf_set_str(out, 127, "And")
+    } elif op == OP_OR {
+        buf_set_str(out, 127, "Or")
+    } elif op == OP_LIKE {
+        buf_set_str(out, 127, "Like")
+    } elif op == OP_GLOB {
+        buf_set_str(out, 127, "Glob")
+    } elif op == OP_IS {
+        buf_set_str(out, 127, "Is")
+    } elif op == OP_ISNOT {
+        buf_set_str(out, 127, "IsNot")
+    } elif op == OP_INIT {
+        buf_set_str(out, 127, "Init")
+    } elif op == OP_NEXT_ROW {
+        buf_set_str(out, 127, "Next")
+    } elif op == OP_COLUMN {
+        buf_set_str(out, 127, "Column")
+    } elif op == OP_LITERAL {
+        buf_set_str(out, 127, "Literal")
+    } elif op == OP_NEG {
+        buf_set_str(out, 127, "Neg")
+    } elif op == OP_IF_NOT {
+        buf_set_str(out, 127, "IfNot")
+    } elif op == OP_IF {
+        buf_set_str(out, 127, "If")
+    } elif op == OP_JUMP {
+        buf_set_str(out, 127, "Goto")
+    } elif op == OP_AGG_STEP {
+        buf_set_str(out, 127, "AggStep")
+    } elif op == OP_AGG_FINAL {
+        buf_set_str(out, 127, "AggFinal")
+    } elif op == OP_GROUP_MATCH {
+        buf_set_str(out, 127, "GroupMatch")
+    } elif op == OP_GROUP_FIRST {
+        buf_set_str(out, 127, "GroupFirst")
+    } elif op == OP_GROUP_NEXT {
+        buf_set_str(out, 127, "GroupNext")
+    } elif op == OP_GROUP_COLUMN {
+        buf_set_str(out, 127, "GroupColumn")
+    } elif op == OP_RESULT_ROW {
+        buf_set_str(out, 127, "ResultRow")
+    } elif op == OP_HALT {
+        buf_set_str(out, 127, "Halt")
+    } elif op == OP_MEMBER_FIRST {
+        buf_set_str(out, 127, "MemberFirst")
+    } elif op == OP_MEMBER_NEXT {
+        buf_set_str(out, 127, "MemberNext")
+    } elif op == OP_MEMBER_COLUMN {
+        buf_set_str(out, 127, "MemberColumn")
+    } elif op == OP_ACC_RESET {
+        buf_set_str(out, 127, "AccReset")
+    } elif op == OP_NOT {
+        buf_set_str(out, 127, "Not")
+    } elif op == OP_SCALAR {
+        buf_set_str(out, 127, "Scalar")
+    } elif op == OP_CAST {
+        buf_set_str(out, 127, "Cast")
+    } else {
+        # unknown opcode: OpN
+        let mut nb: array<u8, 16> = []
+        fmt_i64(nb, 15, op as i64)
+        let ns: string = nb
+        buf_set_str(out, 127, "Op" + ns)
+    }
+}
+
+# left-pad a string to width w with spaces (returns it unchanged if longer)
+function pad_to(s: string, w: i32) -> string {
+    let mut out: string = s
+    let mut i: i32 = buf_len(s as ptr<u8>)
+    while i < w {
+        out = out + " "
+        i = i + 1
+    }
+    return out
+}
+
+# render the bytecode rows as sqlite3's aligned 8-column table
+function bc_print(b: ptr<ResultBuf>, n: i32) {
+    printf("%s\n", pad_to("addr", 4) + "  " + pad_to("opcode", 13) + "  " + pad_to("p1", 4) + "  " + pad_to("p2", 4) + "  " + pad_to("p3", 4) + "  " + pad_to("p4", 13) + "  " + pad_to("p5", 2) + "  " + pad_to("comment", 13))
+    printf("%s\n", pad_to("----", 4) + "  " + pad_to("-------------", 13) + "  " + pad_to("----", 4) + "  " + pad_to("----", 4) + "  " + pad_to("----", 4) + "  " + pad_to("-------------", 13) + "  " + pad_to("--", 2) + "  " + pad_to("-------------", 13))
+    let mut i: i32 = 0
+    while i < n {
+        let mut line: string = ""
+        let mut ab: array<u8, 16> = []
+        fmt_i64(ab, 15, b[0].rows[i].cells[0].i)
+        let a: string = ab
+        line = line + pad_to(a, 4) + "  "
+        let ocs: string = b[0].rows[i].cells[1].txt
+        line = line + pad_to(ocs, 13) + "  "
+        let mut p1b: array<u8, 16> = []
+        fmt_i64(p1b, 15, b[0].rows[i].cells[2].i)
+        let p1: string = p1b
+        line = line + pad_to(p1, 4) + "  "
+        let mut p2b: array<u8, 16> = []
+        fmt_i64(p2b, 15, b[0].rows[i].cells[3].i)
+        let p2: string = p2b
+        line = line + pad_to(p2, 4) + "  "
+        let mut p3b: array<u8, 16> = []
+        fmt_i64(p3b, 15, b[0].rows[i].cells[4].i)
+        let p3: string = p3b
+        line = line + pad_to(p3, 4) + "  "
+        let p4s: string = b[0].rows[i].cells[5].txt
+        line = line + pad_to(p4s, 13) + "  "
+        let mut p5b: array<u8, 16> = []
+        fmt_i64(p5b, 15, b[0].rows[i].cells[6].i)
+        let p5: string = p5b
+        line = line + pad_to(p5, 2) + "  "
+        let cms: string = b[0].rows[i].cells[7].txt
+        line = line + pad_to(cms, 13)
+        printf("%s\n", line)
+        i = i + 1
+    }
+}
+
+# EXPLAIN <statement>: compile the inner SELECT to a VDBE program and dump it
+# (sqlite compiles every statement; ours only has bytecode for the VDBE path,
+# so non-SELECT / join / window / compound statements get a minimal Halt row)
+function explain_bc(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    let mut scratch: ResultBuf = rbuf_new()
+    let mut n: i32 = 0
+    let ik: i32 = s[0].explain.inner_kind
+    let sel: SelectStmt = s[0].select
+    if ik == ST_SELECT and sel.set_count == 0 and sel_has_window_deep(p, sel) == 0 and sel_tree_has_join(p, sel) == 0 {
+        p[0].db = db as ptr<void>
+        if sel_materialize(db, p, sel) == 0 {
+            let mut ti: i32 = 0 - 1
+            if resolve_select(db, p, sel, &ti) == 0 {
+                let mut prog: Program = Program {
+                    instrs: null, instr_cap: 0, n_instr: 0, lits: null, lits_cap: 0, n_lits: 0,
+                    ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_cap: 0,
+                    has_limit: 0, limit: 0, nagg: 0, aggfnc: null, aggarg: null, aggstar: null,
+                    aggdist: null, aggfilter: null, agg_cap: 0, is_grouped: 0,
+                    is_distinct: sel.is_distinct
+                }
+                if compile_select(p, db, sel, ti, &prog) == 0 {
+                    let mut i: i32 = 0
+                    while i < prog.n_instr {
+                        let ins: Instr = prog.instrs[i]
+                        let mut oname: array<u8, 128> = []
+                        explain_op_name(ins.op, oname)
+                        let ons: string = oname
+                        let mut p4: string = ""
+                        if ins.op == OP_LITERAL and ins.p1 >= 0 and ins.p1 < prog.n_lits {
+                            let mut vb: array<u8, 96> = []
+                            v_format(prog.lits[ins.p1], vb, 96)
+                            p4 = vb
+                        } elif ins.op == OP_SCALAR {
+                            p4 = fname_lower(ins.p1)
+                        }
+                        bc_add_row(&scratch, &n, i as i64, ons, ins.p1 as i64, ins.p2 as i64, ins.p3 as i64, p4, 0, "")
+                        i = i + 1
+                    }
+                    if n == 0 {
+                        bc_add_row(&scratch, &n, 0, "Halt", 0, 0, 0, "", 0, "")
+                    }
+                }
+                program_free(&prog)
+            }
+        }
+    }
+    if n == 0 {
+        # non-SELECT / non-VDBE statements: header + a single Halt row
+        bc_add_row(&scratch, &n, 0, "Halt", 0, 0, 0, "", 0, "")
+    }
+    if mode == 1 {
+        let mut i: i32 = 0
+        while i < n {
+            rbuf_put(res, i, scratch.rows[i], 8)
+            i = i + 1
+        }
+        nres[0] = n
+    } else {
+        bc_print(&scratch, n)
+    }
+    rbuf_free(&scratch)
+    return 0
+}
+
+# EXPLAIN / EXPLAIN QUERY PLAN dispatcher (never executes the inner
+# statement — its fields live in the same Stmt's variant slots)
+export function exec_explain(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    if s[0].explain.query_plan == 1 {
+        return explain_qp(db, p, s, res, nres, mode)
+    }
+    return explain_bc(db, p, s, res, nres, mode)
 }
 
 # run one already-parsed SELECT statement and fill res (no printing). Used by
@@ -12117,6 +12721,8 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].trigger.body as ptr<void>)
     s[0].trigger.body = null
     s[0].trigger.body_len = 0
+    # EXPLAIN keeps its inner statement in the same variant slots, which the
+    # unconditional frees above already cover (no nested free needed)
 }
 
 export function zero_stmt() -> Stmt {
@@ -12208,6 +12814,7 @@ export function zero_stmt() -> Stmt {
             file: NameBuf { b: [] }, name: NameBuf { b: [] }, key: NameBuf { b: [] }
         },
         detach: DetachStmt { name: NameBuf { b: [] } },
-        spname: NameBuf { b: [] }
+        spname: NameBuf { b: [] },
+        explain: ExplainStmt { query_plan: 0, inner_kind: 0 }
     }
 }

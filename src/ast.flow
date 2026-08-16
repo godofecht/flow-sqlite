@@ -30,6 +30,7 @@ export const ST_DETACH: i32 = 19
 export const ST_SAVEPOINT: i32 = 20
 export const ST_RELEASE: i32 = 21
 export const ST_ROLLBACK_TO: i32 = 22
+export const ST_EXPLAIN: i32 = 23
 
 # ---- Schema codes (milestone 22): how a name's schema was qualified ----
 # Unqualified references search temp first, then main, then attached
@@ -594,7 +595,19 @@ export struct Stmt {
     attach: AttachStmt,
     detach: DetachStmt,
     # savepoint name for ST_SAVEPOINT / ST_RELEASE / ST_ROLLBACK_TO
-    spname: NameBuf
+    spname: NameBuf,
+    explain: ExplainStmt
+}
+
+# EXPLAIN [QUERY PLAN] <statement>. Stmt is a by-value tagged union, so a
+# nested Stmt would recurse infinitely; instead the inner statement's fields
+# live in the SAME Stmt's variant slots (select / insert / update / ...) and
+# inner_kind remembers which one was parsed. The statement is never
+# executed: EXPLAIN reports its VDBE bytecode (or, for EXPLAIN QUERY PLAN,
+# its logical plan) instead. query_plan = 1 for EXPLAIN QUERY PLAN.
+export struct ExplainStmt {
+    query_plan: i32,
+    inner_kind: i32
 }
 
 # PRAGMA [schema.]name [= value | (value)] — the schema is only main/temp
