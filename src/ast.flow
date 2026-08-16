@@ -237,6 +237,11 @@ export struct Expr {
     op: i32,
     fnc: i32,
     col: i32,
+    coll: i32,     # explicit COLLATE code from `expr COLLATE name` (COLL_*,
+                   # 0 = no explicit COLLATE). Wins over the column collation.
+    ccoll: i32,    # column-declared collation code (COLL_*), stamped on
+                   # EX_COLUMN nodes by resolve_expr_cols_multi; 0 = not a
+                   # resolved column reference (or no collation known yet)
     colname: NameBuf,
     tabname: NameBuf,   # table qualifier of a t.col reference (empty if none)
     schname: NameBuf,   # schema qualifier of a schema.table.col reference
@@ -306,6 +311,8 @@ export struct ColDef {
                       # (VARCHAR(10), DOUBLE PRECISION; empty if no type) —
                       # what PRAGMA table_info's `type` column shows
     aff: i32,
+    coll: i32,        # declared collating sequence code (COLL_BINARY default,
+                      # COLL_NOCASE / COLL_RTRIM from a column COLLATE clause)
     pk: i32,          # 1 if this column is in the PRIMARY KEY (column-level or table-level)
     notnull: i32,
     pk_rowid: i32,    # 1 if declared exactly INTEGER PRIMARY KEY: the rowid alias
@@ -354,7 +361,8 @@ export struct CreateStmt {
     # CREATE TABLE ... AS SELECT (CTAS): Parser.subs index of the source
     # SELECT body (-1 = a normal column-list CREATE TABLE). The columns are
     # inferred from the SELECT's result, then the rows are copied in.
-    src_sub: i32
+    src_sub: i32,
+    strict: i32   # 1 for CREATE TABLE ... ) STRICT (type-enforced storage)
 }
 
 # WITH name AS (subquery) list attached to a statement (SELECT or a DML

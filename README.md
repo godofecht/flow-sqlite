@@ -379,6 +379,38 @@ with sqlite-matching column headers (this build's quirks included:
 `mmap_size`, `cache_spill` = 20000). `db_query_str` now formats integer
 results. The corpus gained `64_values_pragmas.sql` (135 statements);
 self-checks grew to **791**; all 64 corpus scripts pass; ASan-clean.
+Milestone 28 (this tag): **EXPLAIN and EXPLAIN QUERY PLAN** — `EXPLAIN`
+dumps the compiled VDBE program as sqlite's 8-column bytecode table
+(address, opcode, p1-p4, p5, comment) and `EXPLAIN QUERY PLAN` renders the
+logical plan tree (SCAN / SEARCH USING INDEX / USE TEMP B-TREE FOR
+ORDER BY | GROUP BY | DISTINCT / COMPOUND QUERY / SCAN CONSTANT ROW) with
+sqlite's exact tree-drawing characters, derived structurally from the AST
+plus the catalog for index-lookup detection; the inner statement is never
+executed. The corpus gained `65_explain_qp.sql` (exact plan match) and
+`66_explain_bytecode.sql` (KNOWN: the opcodes are flow's VDBE, not
+sqlite3's, so only the program shape is asserted); self-checks grew to
+**803**.
+Milestone 29 (this tag): **COLLATE and STRICT tables** — per-column and
+expression-level `COLLATE NOCASE` / `COLLATE RTRIM` (plus BINARY default)
+with sqlite's precedence (explicit COLLATE wins over the column's declared
+collation, left operand first) enforced everywhere comparisons happen: the
+tree-walking WHERE/HAVING/join evaluator, the VDBE comparison opcodes, ORDER
+BY and GROUP BY key sorts (including the RETURNING sort), and the hash-join
+path — which now folds the join key's collation into its buckets so
+NOCASE/RTRIM-equal keys collide and are re-verified correctly. A
+resolveOrderByTerm bug was fixed: rewriting an ORDER BY term to its
+projection alias dropped an explicit COLLATE (now carried on a private
+copy). `CREATE TABLE ... STRICT` enforces sqlite's six datatypes
+(INT/INTEGER/REAL/TEXT/BLOB/ANY) with lossless conversion rules on INSERT,
+UPDATE, DEFAULT (which now gets affinity applied — a pre-existing
+divergence), ALTER TABLE ADD COLUMN backfill, and CREATE-time datatype
+validation (`unknown datatype` / `missing datatype` for typeless STRICT
+columns, matching 3.51); the `strict` flag persists in the catalog record
+(alongside the raw type text and per-column collation, both now versioned
+on load) and shows in `PRAGMA table_list`. The corpus gained
+`67_collate_strict.sql`; difftest now sorts the (deliberately unordered)
+`table_list` rows and canons `missing datatype`; self-checks grew to **827**;
+all 67 corpus scripts pass; ASan-clean.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
@@ -1088,10 +1120,11 @@ tree-walker before timing.
   comparisons), `UPDATE ... FROM` targets, `EXISTS` returning column
   values, and subquery correlation in ORDER BY / LIMIT expressions.
 - **Constraints.** `FOREIGN KEY` (parse-only today, matching sqlite's
-  default `foreign_keys=OFF` behavior) with real enforcement,
-  `CURRENT_TIMESTAMP` defaults (needs a wall clock), `RETURNING` clauses,
-  savepoints, the PRAGMA surface (journal_mode, foreign_keys,
-  integrity_check), ATTACH / VACUUM / ANALYZE.
+  default `foreign_keys=OFF` behavior) with real enforcement, and
+  `CURRENT_TIMESTAMP` defaults (needs a wall clock).
+- **Maintenance.** VACUUM (real page-file rebuild), ANALYZE
+  (`sqlite_stat1` rows), REINDEX, and `rowid` / `_rowid_` / `oid` as SQL
+  column references.
 - **Compound depth.** `INTERSECT ALL` / `EXCEPT ALL` (implemented, but the
   system sqlite3 here rejects the syntax so the corpus skips them);
   per-arm aggregates.

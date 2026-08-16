@@ -21,7 +21,7 @@ import sqlite.ast {
     FN_ROW_NUMBER, FN_RANK, FN_DENSE_RANK, FN_NTILE, FN_LAG, FN_LEAD,
     FN_FIRST_VALUE, FN_LAST_VALUE, FN_NTH_VALUE, FN_CUME_DIST, FN_PERCENT_RANK
 }
-import sqlite.parser { Parser }
+import sqlite.parser { Parser, p_arena_alloc }
 import sqlite.dynarr {
     SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, SZ_VIEW, SZ_TRIGGER, SZ_CORRFRAME,
     SZ_COLDEF, SZ_ATTACH, i32arr_alloc, i32arr_grow, coldefarr_grow,
@@ -60,6 +60,8 @@ export struct Table {
     rows: ptr<Row>,
     row_cap: i32,
     next_rowid: i64,
+    strict: i32,        # 1 = STRICT table: values must match their declared
+                        # storage class after affinity (no implicit coercion)
     rootpage: i32,      # root page of this table's b-tree (0 for temp)
     schema_rowid: i64,  # rowid of this table's row in the page-1 catalog (0 for temp)
     check_count: i32,   # table-level CHECK constraints (raw SQL text)
@@ -745,7 +747,7 @@ function temp_table_clone(src: Table) -> Table {
     let mut d: Table = Table {
         name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, col_count: 0,
         cols: null, col_cap: 0, row_count: 0, rows: null, row_cap: 0,
-        next_rowid: 0, rootpage: 0, schema_rowid: 0, check_count: 0,
+        next_rowid: 0, strict: 0, rootpage: 0, schema_rowid: 0, check_count: 0,
         checks: null, checks_cap: 0
     }
     buf_copy(d.name.b, 127, src.name.b, 128)
@@ -754,6 +756,7 @@ function temp_table_clone(src: Table) -> Table {
     d.col_count = src.col_count
     d.row_count = src.row_count
     d.next_rowid = src.next_rowid
+    d.strict = src.strict
     d.rootpage = src.rootpage
     d.schema_rowid = src.schema_rowid
     d.check_count = src.check_count
@@ -1245,7 +1248,7 @@ export function tabarr_grow(db: ptr<Database>, need: i32) {
     db[0].tables[i] = Table {
         name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, col_count: 0,
         cols: null, col_cap: 0, row_count: 0, rows: null, row_cap: 0,
-        next_rowid: 0, rootpage: 0, schema_rowid: 0, check_count: 0,
+        next_rowid: 0, strict: 0, rootpage: 0, schema_rowid: 0, check_count: 0,
         checks: null, checks_cap: 0
     }
     i = i + 1
@@ -2577,6 +2580,7 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
                 p[0].arena[eidx].kind = EX_COLUMN
                 p[0].arena[eidx].col = bases[mt] + mcol
                 p[0].arena[eidx].op = db[0].tables[tis[mt]].cols[mcol].aff
+                p[0].arena[eidx].ccoll = db[0].tables[tis[mt]].cols[mcol].coll
                 p[0].arena[eidx].ti = 0
                 return 0
             }
@@ -2670,6 +2674,7 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
             # in-scope column
             p[0].arena[eidx].col = bases[t] + col
             p[0].arena[eidx].op = db[0].tables[tis[t]].cols[col].aff
+            p[0].arena[eidx].ccoll = db[0].tables[tis[t]].cols[col].coll
             p[0].arena[eidx].ti = 0
             return 0
         }
@@ -2686,6 +2691,7 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
             p[0].arena[eidx].ti = 0 - (od + 1)
             p[0].arena[eidx].col = p[0].corr[od].bases[ot] + oc
             p[0].arena[eidx].op = db[0].tables[p[0].corr[od].tis[ot]].cols[oc].aff
+            p[0].arena[eidx].ccoll = db[0].tables[p[0].corr[od].tis[ot]].cols[oc].coll
             return 0
         }
         # sqlite3 reports a qualifier that is not in the FROM list as a
@@ -3322,8 +3328,23 @@ export function resolve_select_full(db: ptr<Database>, p: ptr<Parser>, sel: Sele
             while oc < sel.col_count and omatch == 0 {
                 if sel.cols[oc].is_star == 0 and
                    buf_eq_ci(oe_.colname.b, sel.cols[oc].out.b) == 1 {
-                    sel.order_exprs[oe] = sel.cols[oc].expr
                     omatch = 1
+                    if oe_.coll != 0 {
+                        # the ORDER BY term carries an explicit COLLATE that
+                        # the projection expression lacks (sqlite: ORDER BY x
+                        # COLLATE NOCASE on a projection alias still applies
+                        # NOCASE). Point the term at a private copy of the
+                        # projection expression with the collation stamped on,
+                        # so the shared projection node is never mutated (a
+                        # second ORDER BY term on the same alias without a
+                        # COLLATE must keep BINARY).
+                        let mut cp: i32 = p_arena_alloc(p)
+                        p[0].arena[cp] = p[0].arena[sel.cols[oc].expr]
+                        p[0].arena[cp].coll = oe_.coll
+                        sel.order_exprs[oe] = cp
+                    } else {
+                        sel.order_exprs[oe] = sel.cols[oc].expr
+                    }
                 }
                 oc = oc + 1
             }

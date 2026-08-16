@@ -114,9 +114,9 @@ function bench_one(db: ptr<Database>, sql: string, iters: i32, name: string) -> 
     }
     let mut prog: Program = Program {
         instrs: null, instr_cap: 0, n_instr: 0, lits: null, lits_cap: 0, n_lits: 0,
-        ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_cap: 0,
+        ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_colls: null, order_colls_cap: 0, order_cap: 0,
         has_limit: 0, limit: 0, nagg: 0, aggfnc: null, aggarg: null, aggstar: null,
-        aggdist: null, agg_cap: 0, is_grouped: 0, is_distinct: sel.is_distinct
+        aggdist: null, aggfilter: null, agg_cap: 0, gcolls: null, gcolls_cap: 0, is_grouped: 0, is_distinct: sel.is_distinct
     }
     if compile_select(&p, db, sel, ti, &prog) != 0 {
         printf("COMPILE ERR %s\n", name)

@@ -47,6 +47,10 @@ ERR_KEYS = [
     (re.compile(r"no such column"), "no such column"),
     (re.compile(r"ambiguous column"), "ambiguous column"),
     (re.compile(r"no such index"), "no such index"),
+    (re.compile(r"no such collation"), "no such collation"),
+    (re.compile(r"cannot store"), "datatype mismatch"),
+    (re.compile(r"unknown datatype"), "datatype mismatch"),
+    (re.compile(r"missing datatype"), "datatype mismatch"),
     (re.compile(r"already exists"), "table already exists"),
     (re.compile(r"there is already a table named"), "table already exists"),
     (re.compile(r"columns but \d+ values"), "wrong number of values"),
@@ -79,6 +83,31 @@ def canon_error(msg: str) -> str:
     return "parse error"
 
 
+def _is_tl_row(line):
+    # a PRAGMA table_list data row: schema|name|type|ncol|wr|strict, where
+    # the type field is a real table/view name category. sqlite's table_list
+    # row order is page-layout dependent (deliberately unordered), so both
+    # canons sort these runs positionally.
+    parts = line.split("|")
+    return len(parts) == 6 and parts[2] in ("table", "view")
+
+
+def _sort_tl_block(lines):
+    out = []
+    i = 0
+    while i < len(lines):
+        if _is_tl_row(lines[i]):
+            j = i
+            while j < len(lines) and _is_tl_row(lines[j]):
+                j += 1
+            out.extend(sorted(lines[i:j]))
+            i = j
+        else:
+            out.append(lines[i])
+            i += 1
+    return out
+
+
 def canon_flow(out: str):
     lines = []
     for raw in out.splitlines():
@@ -99,7 +128,7 @@ def canon_flow(out: str):
             lines.append("ERR " + canon_error(line[7:]))
         else:
             lines.append(line)
-    return lines
+    return _sort_tl_block(lines)
 
 
 def canon_sqlite(out: str):
@@ -134,7 +163,7 @@ def canon_sqlite(out: str):
             lines.append("ERR " + canon_error(m.group(1)))
             continue
         lines.append(line)
-    return lines
+    return _sort_tl_block(lines)
 
 
 # ---------------------------------------------------------------------------

@@ -18,7 +18,7 @@
 # + repeated sqlite3_step), which is what the benchmark measures.
 
 import sqlite.value {
-    Value, v_null, v_int, v_real, v_text, v_compare, v_truth,
+    Value, v_null, v_int, v_real, v_text, v_compare, v_compare_coll, v_truth,
     v_like, v_glob, v_cast, v_scalar_apply, v_scalar_apply_more,
     v_scalar_concat, v_rand_next, buf_eq_ci,
     apply_affinity, aff_dominate, AFF_NONE,
@@ -104,6 +104,8 @@ export struct Program {
     nkeys: i32,                # number of ORDER BY sort keys
     has_order: i32,
     order_descs: ptr<i32>,
+    order_colls: ptr<i32>,     # per-key collation code for ORDER BY
+    order_colls_cap: i32,
     order_cap: i32,
     has_limit: i32,
     limit: i64,
@@ -118,6 +120,8 @@ export struct Program {
     aggdist: ptr<i32>,         # 1 if the aggregate is COUNT(DISTINCT x) etc.
     aggfilter: ptr<i32>,       # arena index of each aggregate's FILTER expr (-1 none)
     agg_cap: i32,
+    gcolls: ptr<i32>,          # per-key collation code for the GROUP BY keys
+    gcolls_cap: i32,
     is_grouped: i32,
     is_distinct: i32           # SELECT DISTINCT: dedup rows at the gather
 }
@@ -185,6 +189,8 @@ export function program_free(prog: ptr<Program>) {
     mem_free(prog[0].instrs as ptr<void>)
     mem_free(prog[0].lits as ptr<void>)
     mem_free(prog[0].order_descs as ptr<void>)
+    mem_free(prog[0].order_colls as ptr<void>)
+    mem_free(prog[0].gcolls as ptr<void>)
     mem_free(prog[0].aggfnc as ptr<void>)
     mem_free(prog[0].aggarg as ptr<void>)
     mem_free(prog[0].aggarg2 as ptr<void>)
@@ -197,6 +203,10 @@ export function program_free(prog: ptr<Program>) {
     prog[0].lits_cap = 0
     prog[0].order_descs = null
     prog[0].order_cap = 0
+    prog[0].order_colls = null
+    prog[0].order_colls_cap = 0
+    prog[0].gcolls = null
+    prog[0].gcolls_cap = 0
     prog[0].aggfnc = null
     prog[0].aggarg = null
     prog[0].aggarg2 = null
@@ -574,7 +584,20 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
             if re.kind == EX_COLUMN {
                 aff = aff_dominate(aff, re.op)
             }
-            return emit(prog, e.op, 0, aff, 0)
+            # comparison collation (datatype3 §4.2): explicit COLLATE on
+            # either operand wins (left first), then a column-declared
+            # collation (left first), else BINARY — carried in p3
+            let mut coll: i32 = le.coll
+            if coll == 0 {
+                coll = re.coll
+            }
+            if coll == 0 {
+                coll = le.ccoll
+            }
+            if coll == 0 {
+                coll = re.ccoll
+            }
+            return emit(prog, e.op, 0, aff, coll)
         }
         # arithmetic/logic opcodes reuse the AST OP_* values
         return emit(prog, e.op, 0, 0, 0)
@@ -719,7 +742,11 @@ function emit_case(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
             if be.kind == EX_COLUMN {
                 case_aff = be.op
             }
-            if emit(prog, OP_EQ, 0, case_aff, 0) != 0 {
+            let mut case_coll: i32 = be.coll
+            if case_coll == 0 {
+                case_coll = be.ccoll
+            }
+            if emit(prog, OP_EQ, 0, case_aff, case_coll) != 0 {
                 mem_free(end_jumps as ptr<void>)
                 return 1
             }
@@ -956,11 +983,33 @@ export function compile_select(p: ptr<Parser>, db: ptr<Database>, sel: SelectStm
     prog[0].offset = sel.offset
     prog[0].is_grouped = sel.has_group
     i32arr_grow(&prog[0].order_descs, &prog[0].order_cap, sel.order_count)
+    i32arr_grow(&prog[0].order_colls, &prog[0].order_colls_cap, sel.order_count)
     let mut t: i32 = 0
     while t < sel.order_count {
         prog[0].order_descs[t] = sel.order_descs[t]
+        # per-key collation: an explicit COLLATE wins over the column's
+        # declared collation (resolveOrderByTerm may have rewritten the term
+        # to a projection expression, which carries both already)
+        let oee: Expr = p[0].arena[sel.order_exprs[t]]
+        let mut occ: i32 = oee.coll
+        if occ == 0 {
+            occ = oee.ccoll
+        }
+        prog[0].order_colls[t] = occ
         prog[0].nkeys = t + 1
         t = t + 1
+    }
+    # GROUP BY key collations (same precedence as ORDER BY)
+    i32arr_grow(&prog[0].gcolls, &prog[0].gcolls_cap, sel.group_count)
+    let mut gt: i32 = 0
+    while gt < sel.group_count {
+        let gee: Expr = p[0].arena[sel.group_exprs[gt]]
+        let mut gcc: i32 = gee.coll
+        if gcc == 0 {
+            gcc = gee.ccoll
+        }
+        prog[0].gcolls[gt] = gcc
+        gt = gt + 1
     }
     # output column count (star expands; a qualified t.* must name the table)
     let mut oc: i32 = 0
@@ -1217,7 +1266,7 @@ function stk_pop(vm: ptr<Vm>) -> Value {
 
 # binary op semantics — identical to the tree evaluator's eval_binary
 @inline
-function vm_binary(op: i32, l: Value, r: Value) -> Value {
+function vm_binary(op: i32, l: Value, r: Value, coll: i32) -> Value {
     if op == OP_AND or op == OP_OR {
         # SQLite three-valued logic: NULL AND 1 = NULL, 0 AND NULL = 0,
         # NULL OR 1 = 1, 0 OR NULL = NULL
@@ -1250,7 +1299,7 @@ function vm_binary(op: i32, l: Value, r: Value) -> Value {
         if l.t == TYPE_NULL or r.t == TYPE_NULL {
             return v_null()
         }
-        let cmp: i32 = v_compare(l, r)
+        let cmp: i32 = v_compare_coll(l, r, coll)
         let mut res: i32 = 0
         if op == OP_EQ {
             if cmp == 0 {
@@ -1531,7 +1580,7 @@ function acc_final(fnc: i32, a: ptr<AggAcc>) -> Value {
 # find or create the group whose key values match the top nkeys stack values.
 # Records the current scan row as a member of the group (sel + gidx) and, for
 # a new group, stores its keys and representative row.
-function group_match(vm: ptr<Vm>, nkeys: i32) {
+function group_match(vm: ptr<Vm>, nkeys: i32, colls: ptr<i32>) {
     # the group keys occupy the top nkeys stack slots (stk[base .. sp));
     # compare in place and consume them on exit
     let base: i32 = vm[0].sp - nkeys
@@ -1540,7 +1589,7 @@ function group_match(vm: ptr<Vm>, nkeys: i32) {
         let mut same: i32 = 1
         let mut k: i32 = 0
         while k < nkeys {
-            if v_compare(vm[0].stk[base + k], vm[0].gkeys[g].cells[k]) != 0 {
+            if v_compare_coll(vm[0].stk[base + k], vm[0].gkeys[g].cells[k], colls[k]) != 0 {
                 same = 0
                 break
             }
@@ -1611,10 +1660,10 @@ function group_first(vm: ptr<Vm>) {
 
 # is group gi's key strictly less than group gj's key? (lexicographic over the
 # GROUP BY key columns, NULLs first — the order sqlite3 emits groups in)
-function group_key_lt(vm: ptr<Vm>, gi: i32, gj: i32, nkeys: i32) -> i32 {
+function group_key_lt(vm: ptr<Vm>, gi: i32, gj: i32, nkeys: i32, colls: ptr<i32>) -> i32 {
     let mut k: i32 = 0
     while k < nkeys {
-        let c: i32 = v_compare(vm[0].gkeys[gi].cells[k], vm[0].gkeys[gj].cells[k])
+        let c: i32 = v_compare_coll(vm[0].gkeys[gi].cells[k], vm[0].gkeys[gj].cells[k], colls[k])
         if c != 0 {
             if c < 0 {
                 return 1
@@ -1629,12 +1678,12 @@ function group_key_lt(vm: ptr<Vm>, gi: i32, gj: i32, nkeys: i32) -> i32 {
 # ORDER BY key comparison across multiple keys (same rules as the tree sort).
 # Both sides go through the permutation, so only the sortord array is swapped.
 @inline
-function key_cmp(vm: ptr<Vm>, a: i32, b: i32, descs: ptr<i32>, nkeys: i32) -> i32 {
+function key_cmp(vm: ptr<Vm>, a: i32, b: i32, descs: ptr<i32>, colls: ptr<i32>, nkeys: i32) -> i32 {
     let ra: i32 = vm[0].sortord[a]
     let rb: i32 = vm[0].sortord[b]
     let mut t: i32 = 0
     while t < nkeys {
-        let cmp: i32 = v_compare(vm[0].sortkeys[ra * vm[0].stride + t], vm[0].sortkeys[rb * vm[0].stride + t])
+        let cmp: i32 = v_compare_coll(vm[0].sortkeys[ra * vm[0].stride + t], vm[0].sortkeys[rb * vm[0].stride + t], colls[t])
         if descs[t] == 1 {
             cmp = 0 - cmp
         }
@@ -1647,7 +1696,7 @@ function key_cmp(vm: ptr<Vm>, a: i32, b: i32, descs: ptr<i32>, nkeys: i32) -> i3
 }
 
 # bubble-sort the ORDER BY permutation by the precomputed sort keys
-function vm_sort(vm: ptr<Vm>, descs: ptr<i32>, nkeys: i32) {
+function vm_sort(vm: ptr<Vm>, descs: ptr<i32>, colls: ptr<i32>, nkeys: i32) {
     i32arr_grow(&vm[0].sortord, &vm[0].sortord_cap, vm[0].nout)
     let mut i: i32 = 0
     while i < vm[0].nout {
@@ -1658,7 +1707,7 @@ function vm_sort(vm: ptr<Vm>, descs: ptr<i32>, nkeys: i32) {
     while a < vm[0].nout {
         let mut b: i32 = 0
         while b < vm[0].nout - a - 1 {
-            if key_cmp(vm, b + 1, b, descs, nkeys) < 0 {
+            if key_cmp(vm, b + 1, b, descs, colls, nkeys) < 0 {
                 let t: i32 = vm[0].sortord[b]
                 vm[0].sortord[b] = vm[0].sortord[b + 1]
                 vm[0].sortord[b + 1] = t
@@ -1725,7 +1774,7 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                 l = apply_affinity(l, ins.p2)
                 r = apply_affinity(r, ins.p2)
             }
-            stk_push(vm, vm_binary(op, l, r))
+            stk_push(vm, vm_binary(op, l, r, ins.p3))
             vm[0].pc = vm[0].pc + 1
             continue
         }
@@ -1758,7 +1807,7 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                     }
                 } else {
                     let iseq: i32 = 0
-                    if v_compare(l, r) == 0 {
+                    if v_compare_coll(l, r, ins.p3) == 0 {
                         iseq = 1
                     }
                     if op == OP_IS {
@@ -1931,7 +1980,7 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             stk_push(vm, db[0].tables[ti].rows[rep].cells[ins.p1])
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_GROUP_MATCH {
-            group_match(vm, ins.p1)
+            group_match(vm, ins.p1, prog[0].gcolls)
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_GROUP_NEXT {
             vm[0].cur_group = vm[0].cur_group + 1
@@ -1972,7 +2021,7 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                 while a < vm[0].ngroups {
                     let key: i32 = vm[0].gperm[a]
                     let mut b: i32 = a
-                    while b > 0 and group_key_lt(vm, key, vm[0].gperm[b - 1], ins.p1) == 1 {
+                    while b > 0 and group_key_lt(vm, key, vm[0].gperm[b - 1], ins.p1, prog[0].gcolls) == 1 {
                         vm[0].gperm[b] = vm[0].gperm[b - 1]
                         b = b - 1
                     }
@@ -2118,7 +2167,7 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
     # truncates. Every result row is copied via rbuf_put, so the caller owns
     # its cells and the VM can free its internal buffers afterwards.
     if prog[0].has_order == 1 and prog[0].nkeys > 0 {
-        vm_sort(vm, prog[0].order_descs, prog[0].nkeys)
+        vm_sort(vm, prog[0].order_descs, prog[0].order_colls, prog[0].nkeys)
     }
     if prog[0].is_distinct == 1 {
         let mut kept: ptr<i32> = null
@@ -2317,9 +2366,9 @@ export function exec_select_vdbe_r(db: ptr<Database>, p: ptr<Parser>, sel: Selec
     }
     let mut prog: Program = Program {
         instrs: null, instr_cap: 0, n_instr: 0, lits: null, lits_cap: 0, n_lits: 0,
-        ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_cap: 0,
+        ncols: 0, nkeys: 0, has_order: 0, order_descs: null, order_colls: null, order_colls_cap: 0, order_cap: 0,
         has_limit: 0, limit: 0, nagg: 0, aggfnc: null, aggarg: null, aggstar: null,
-        aggdist: null, aggfilter: null, agg_cap: 0, is_grouped: 0,
+        aggdist: null, aggfilter: null, agg_cap: 0, gcolls: null, gcolls_cap: 0, is_grouped: 0,
         is_distinct: sel.is_distinct
     }
     if compile_select(p, db, sel, ti, &prog) != 0 {

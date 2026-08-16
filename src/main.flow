@@ -2563,6 +2563,88 @@ function main() -> i32 {
     pass = pass + run_check_err(dbp, "EXPLAIN QUERY PLAN;", "explain qp bare error")
     db_exec(dbp, "DROP TABLE ex_t;")
 
+    # ---- COLLATE collations (milestone 29) ----
+    db_exec(dbp, "CREATE TABLE coll_a(a TEXT COLLATE NOCASE);")
+    db_exec(dbp, "INSERT INTO coll_a VALUES ('Alpha'),('BETA'),('gamma'),('alpha');")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM coll_a WHERE a = 'alpha'", 2, "collate nocase where")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM coll_a WHERE a = 'ALPHA'", 2, "collate nocase where upper")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT a FROM coll_a WHERE a = 'alpha' LIMIT 1", "Alpha", "collate nocase where row")
+    db_exec(dbp, "CREATE TABLE coll_b(b TEXT COLLATE NOCASE);")
+    db_exec(dbp, "INSERT INTO coll_b VALUES ('alpha'),('GAMMA'),('x');")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM coll_a, coll_b WHERE coll_a.a = coll_b.b", 3, "collate nocase join")
+    # explicit COLLATE on a plain column
+    db_exec(dbp, "CREATE TABLE coll_pl(a TEXT);")
+    db_exec(dbp, "INSERT INTO coll_pl VALUES ('Abc'),('XYZ');")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM coll_pl WHERE a = 'abc' COLLATE NOCASE", 1, "collate explicit where")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 'a' = 'A' COLLATE NOCASE", 1, "collate explicit const")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 'a' = 'A'", 0, "binary default")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 'x ' = 'x' COLLATE RTRIM", 1, "collate rtrim")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT ' x' = 'x' COLLATE RTRIM", 0, "collate rtrim leading")
+    # NOCASE ORDER BY groups case-insensitively, tie by rowid (sqlite order)
+    db_exec(dbp, "CREATE TABLE coll_ob(a TEXT);")
+    db_exec(dbp, "INSERT INTO coll_ob VALUES ('b'),('A'),('C'),('a');")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT a FROM coll_ob ORDER BY a COLLATE NOCASE LIMIT 1", "A", "collate order first")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT a FROM coll_ob ORDER BY a COLLATE NOCASE LIMIT 1 OFFSET 1", "a", "collate order second")
+    # unknown collation is a prepare error
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE coll_bad(a TEXT COLLATE BOGUS);", "collate unknown err")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT 'a' = 'A' COLLATE BOGUS;", "collate expr unknown err")
+    db_exec(dbp, "DROP TABLE coll_a; DROP TABLE coll_b; DROP TABLE coll_pl; DROP TABLE coll_ob;")
+
+    # ---- STRICT tables (milestone 29) ----
+    db_exec(dbp, "CREATE TABLE st_t(a INTEGER, b TEXT) STRICT;")
+    db_exec(dbp, "INSERT INTO st_t VALUES ('5', 'x');")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(a) FROM st_t", "integer", "strict lossless int")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO st_t VALUES ('x', 'y');", "strict text into int err")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO st_t VALUES (5.5, 'y');", "strict real lossy err")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO st_t VALUES (x'05', 'y');", "strict blob err")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM st_t", 1, "strict rejected rows")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "UPDATE st_t SET a = 'bad';", "strict update err")
+    db_exec(dbp, "UPDATE st_t SET a = '2';")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT a FROM st_t", "2", "strict update lossless")
+    # strict datatype validation at CREATE
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE st_bad(v VARCHAR(10)) STRICT;", "strict varchar err")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE st_bad2(v) STRICT;", "strict typeless err")
+    # strict + collate combine
+    db_exec(dbp, "CREATE TABLE st_c(x TEXT COLLATE NOCASE) STRICT;")
+    db_exec(dbp, "INSERT INTO st_c VALUES ('Hi');")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM st_c WHERE x = 'hi'", 1, "strict + collate")
+    # strict survives a reload (catalog persistence)
+    db_exec(dbp, "DROP TABLE st_t; DROP TABLE st_c;")
+    db_exec(dbp, "CREATE TABLE st_persist(a INTEGER) STRICT;")
+    db_exec(dbp, "INSERT INTO st_persist VALUES (1);")
+    db_close(dbp)
+    let rorc9: i32 = db_open(dbp, "flow_test.db", 0)
+    if rorc9 != 0 {
+        header("REOPEN 9 FAILED")
+        return 1
+    }
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO st_persist VALUES ('x');", "strict persists across reopen")
+    db_exec(dbp, "DROP TABLE st_persist;")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

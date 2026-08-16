@@ -21,6 +21,15 @@ export const TYPE_BLOB: i32 = 4
 
 # ---- Column affinities ----
 export const AFF_NONE: i32 = 0
+# collating sequences: codes stored on Expr.coll (explicit COLLATE),
+# Expr.ccoll (column-declared collation, set by resolution) and ColDef.coll.
+# COLL_NONE is only ever "not specified" on an Expr — a resolved column or
+# column definition always carries COLL_BINARY at minimum.
+export const COLL_NONE: i32 = 0
+export const COLL_BINARY: i32 = 1
+export const COLL_NOCASE: i32 = 2
+export const COLL_RTRIM: i32 = 3
+
 export const AFF_INTEGER: i32 = 1
 export const AFF_REAL: i32 = 2
 export const AFF_TEXT: i32 = 3
@@ -512,6 +521,68 @@ function cmp_span(a: ptr<u8>, alen: i32, b: ptr<u8>, blen: i32) -> i32 {
         return 1
     }
     return 0
+}
+
+# ASCII case-folded text comparison (SQLite's NOCASE collation: only
+# A-Z/a-z fold; equal after folding compares as equal, no byte tiebreak)
+function cmp_span_nocase(a: ptr<u8>, alen: i32, b: ptr<u8>, blen: i32) -> i32 {
+    let mut n: i32 = alen
+    if blen < n {
+        n = blen
+    }
+    let mut i: i32 = 0
+    while i < n {
+        let mut ca: i32 = a[i] as i32
+        let mut cb: i32 = b[i] as i32
+        if ca >= 65 and ca <= 90 {
+            ca = ca + 32
+        }
+        if cb >= 65 and cb <= 90 {
+            cb = cb + 32
+        }
+        if ca < cb {
+            return 0 - 1
+        }
+        if ca > cb {
+            return 1
+        }
+        i = i + 1
+    }
+    if alen < blen {
+        return 0 - 1
+    }
+    if alen > blen {
+        return 1
+    }
+    return 0
+}
+
+# trailing-space-trimmed text comparison (SQLite's RTRIM collation)
+function cmp_span_rtrim(a: ptr<u8>, alen: i32, b: ptr<u8>, blen: i32) -> i32 {
+    let mut al: i32 = alen
+    let mut bl: i32 = blen
+    while al > 0 and a[al - 1] == 32 {
+        al = al - 1
+    }
+    while bl > 0 and b[bl - 1] == 32 {
+        bl = bl - 1
+    }
+    return cmp_span(a, al, b, bl)
+}
+
+# -1 / 0 / 1, honoring a collating sequence on TEXT-vs-TEXT comparisons
+# (coll: COLL_BINARY / COLL_NOCASE / COLL_RTRIM; other value classes compare
+# exactly as BINARY — SQLite's type ordering ignores collation)
+export function v_compare_coll(a: Value, b: Value, coll: i32) -> i32 {
+    if coll == COLL_NOCASE or coll == COLL_RTRIM {
+        if a.t == TYPE_TEXT and b.t == TYPE_TEXT {
+            if coll == COLL_NOCASE {
+                return cmp_span_nocase(a.txt, a.tlen, b.txt, b.tlen)
+            }
+            return cmp_span_rtrim(a.txt, a.tlen, b.txt, b.tlen)
+        }
+    }
+    return v_compare(a, b)
 }
 
 # -1 / 0 / 1
