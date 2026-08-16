@@ -52,7 +52,7 @@ import sqlite.ast {
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX, FN_GROUP_CONCAT,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
-    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    FN_RTRIM, FN_HEX, FN_UNHEX, FN_MIN2, FN_MAX2, FN_RAISE,
     FN_DATE, FN_TIME, FN_DATETIME, FN_JULIANDAY, FN_UNIXEPOCH, FN_STRFTIME,
     FN_PRINTF, FN_FORMAT, FN_QUOTE, FN_CHAR, FN_UNICODE, FN_RANDOM,
     FN_SQLITE_VERSION, FN_LAST_INSERT_ROWID, FN_CHANGES, FN_TOTAL_CHANGES,
@@ -8366,6 +8366,11 @@ function integrity_walk(db: ptr<Database>, f: ptr<DbFile>, root: i32, seen: ptr<
             # interior cell: [4-byte child][varint key]
             let child: i32 = rd32(pg, cptr)
             integrity_walk(db, f, child, seen, nerr, mx, res)
+            # the recursive walk loaded child pages through the pager, which
+            # may have evicted this page's cache slot — re-fetch before the
+            # next cell read (the cached pointer is only valid until the next
+            # pager_get that loads a different page)
+            pg = pager_get(f, root)
         } else {
             # leaf cell: table pages [varint payload_len][varint rowid][payload],
             # index pages [varint payload_len][payload]; bounds-check the end
@@ -8389,6 +8394,7 @@ function integrity_walk(db: ptr<Database>, f: ptr<DbFile>, root: i32, seen: ptr<
         integrity_walk(db, f, right, seen, nerr, mx, res)
     }
 }
+
 
 # PRAGMA integrity_check [N] | PRAGMA quick_check [N]: verify every b-tree
 # (schema, tables, indexes), then flag orphan pages. A non-numeric argument
@@ -8432,18 +8438,24 @@ function pragma_integrity(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultB
         seen[i] = 0
         i = i + 1
     }
+    # an unqualified PRAGMA means the main schema (SQLite checks the current
+    # database); a schema-qualified one pins to that schema's file
+    let mut effsch: i32 = pg[0].schema
+    if effsch == SCHEMA_ANY {
+        effsch = SCHEMA_MAIN
+    }
     if only_ti < 0 {
         integrity_walk(db, f, 1, seen, &nerr, mx, res)
         let mut t: i32 = 0
         while t < db[0].table_count and nerr < mx {
-            if db[0].tables[t].schema == pg[0].schema and db[0].tables[t].rootpage >= 2 and db[0].tables[t].rootpage <= f[0].page_count {
+            if db[0].tables[t].schema == effsch and db[0].tables[t].rootpage >= 2 and db[0].tables[t].rootpage <= f[0].page_count {
                 integrity_walk(db, f, db[0].tables[t].rootpage, seen, &nerr, mx, res)
             }
             t = t + 1
         }
         let mut x: i32 = 0
         while x < db[0].index_count and nerr < mx {
-            if db[0].indexes[x].schema == pg[0].schema and db[0].indexes[x].rootpage >= 2 and db[0].indexes[x].rootpage <= f[0].page_count {
+            if db[0].indexes[x].schema == effsch and db[0].indexes[x].rootpage >= 2 and db[0].indexes[x].rootpage <= f[0].page_count {
                 integrity_walk(db, f, db[0].indexes[x].rootpage, seen, &nerr, mx, res)
             }
             x = x + 1
@@ -8472,7 +8484,7 @@ function pragma_integrity(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultB
     }
     if only_ti < 0 {
         let mut p2: i32 = 1
-        while p2 <= db[0].file.page_count and nerr < mx {
+        while p2 <= f[0].page_count and nerr < mx {
             if seen[p2] == 0 {
                 integrity_err(p2, "never used", res, &nerr, mx)
             }

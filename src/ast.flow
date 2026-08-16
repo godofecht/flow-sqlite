@@ -201,6 +201,7 @@ export const FN_LAST_INSERT_ROWID: i32 = 132
 export const FN_CHANGES: i32 = 133
 export const FN_TOTAL_CHANGES: i32 = 134
 export const FN_TIMEDIFF: i32 = 135
+export const FN_UNHEX: i32 = 136
 
 # ---- trigger timing / event / RAISE codes ----
 export const TRG_BEFORE: i32 = 1

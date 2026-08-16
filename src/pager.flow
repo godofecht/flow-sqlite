@@ -383,30 +383,37 @@ export function pager_dirty(db: ptr<DbFile>, pageno: i32) {
 }
 
 # Allocate a page: pop from the free list or extend the file. Never page 1.
+# Every page handed out is initialized as an EMPTY LEAF (type 13, 0 cells,
+# content at end of page) and marked dirty, so a root page that never grows
+# is still a valid b-tree page on disk — never an all-zero page that
+# PRAGMA integrity_check would flag as "never used".
 export function pager_alloc(db: ptr<DbFile>) -> i32 {
+    let mut pgno: i32 = 0
     if db[0].nfree > 0 and db[0].freelist > 0 {
         let head: i32 = db[0].freelist
         let mut pg: ptr<u8> = pager_get(db, head)
         db[0].freelist = rd32(pg, 0)
         db[0].nfree = db[0].nfree - 1
-        # zero the recycled page so the b-tree's fresh-page check never
-        # misreads stale bytes (e.g. a chain link whose low byte is 5/13)
+        # zero the recycled page so stale bytes can never be misread (e.g. a
+        # chain link whose low byte is 5/13 colliding with a type marker)
         memset(pg, 0, PAGE_SIZE)
         pager_dirty(db, head)
         hdr_write(db)
-        return head
+        pgno = head
+    } else {
+        db[0].page_count = db[0].page_count + 1
+        if db[0].page_count > db[0].largest {
+            db[0].largest = db[0].page_count
+        }
+        hdr_write(db)
+        pgno = db[0].page_count
     }
-    db[0].page_count = db[0].page_count + 1
-    if db[0].page_count > db[0].largest {
-        db[0].largest = db[0].page_count
-    }
-    hdr_write(db)
-    # mark the fresh page dirty so it reaches the file: without this, an
-    # empty table root (allocated but never written) is missing from the
-    # file while the header claims page_count pages — a latent corruption
-    # PRAGMA integrity_check must not gloss over
-    pager_dirty(db, db[0].page_count)
-    return db[0].page_count
+    let mut nw: ptr<u8> = pager_get(db, pgno)
+    nw[0] = 13
+    wr16(nw, 3, 0)
+    wr16(nw, 5, PAGE_SIZE)
+    pager_dirty(db, pgno)
+    return pgno
 }
 
 # Return a page to the free list (its first 4 bytes become the chain link).

@@ -2382,6 +2382,21 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "SELECT unicode('A')", 65, "unicode codepoint")
     total = total + 1
     pass = pass + run_check_str(dbp, "SELECT lower(x'4142')", "ab", "blob literal decodes")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT quote(unhex('0AFF'))", "X'0AFF'", "unhex blob")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT quote(unhex('0aFf'))", "X'0AFF'", "unhex lowercase")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT quote(unhex('0A:FF', ':'))", "X'0AFF'", "unhex separator")
+    # NULL results (odd length / invalid / wrong separator) render empty
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT coalesce(quote(unhex('0AF')), 'NULL')", "NULL", "unhex odd length")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT coalesce(quote(unhex('zz')), 'NULL')", "NULL", "unhex invalid")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT coalesce(quote(unhex('0A:FF', '-')), 'NULL')", "NULL", "unhex bad separator")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT quote(unhex(''))", "X''", "unhex empty")
     db_exec(dbp, "CREATE TABLE vc(v VARCHAR(20), d DECIMAL(8,2), p DOUBLE PRECISION);")
     db_exec(dbp, "INSERT INTO vc VALUES ('12.5', '12.5', '12.5');")
     total = total + 1
@@ -2432,6 +2447,12 @@ function main() -> i32 {
     db_exec(dbp, "DETACH DATABASE aux;")
     total = total + 1
     pass = pass + run_check_err(dbp, "SELECT * FROM aux.items", "detached schema gone")
+
+    # ---- integrity_check: walks catalog + tables + indexes per schema ----
+    total = total + 1
+    pass = pass + run_check_str(dbp, "PRAGMA integrity_check", "ok", "integrity main")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "PRAGMA quick_check", "ok", "quick check")
 
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")

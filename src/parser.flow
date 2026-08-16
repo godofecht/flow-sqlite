@@ -41,7 +41,7 @@ import sqlite.ast {
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX, FN_GROUP_CONCAT,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
-    FN_RTRIM, FN_HEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    FN_RTRIM, FN_HEX, FN_UNHEX, FN_MIN2, FN_MAX2, FN_RAISE,
     FN_DATE, FN_TIME, FN_DATETIME, FN_JULIANDAY, FN_UNIXEPOCH, FN_STRFTIME, FN_TIMEDIFF,
     FN_PRINTF, FN_FORMAT, FN_QUOTE, FN_CHAR, FN_UNICODE, FN_RANDOM,
     FN_SQLITE_VERSION, FN_LAST_INSERT_ROWID, FN_CHANGES, FN_TOTAL_CHANGES,
@@ -1694,6 +1694,9 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     if str_eq(fname, "NONE") == 1 and p_kw(p, "HEX") {
         fname = "HEX"
     }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "UNHEX") {
+        fname = "UNHEX"
+    }
     if str_eq(fname, "NONE") == 1 and p_kw(p, "RAISE") {
         fname = "RAISE"
     }
@@ -1857,6 +1860,9 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     }
     if str_eq(fname, "HEX") {
         fnc = FN_HEX
+    }
+    if str_eq(fname, "UNHEX") {
+        fnc = FN_UNHEX
     }
     if str_eq(fname, "GROUP_CONCAT") {
         fnc = FN_GROUP_CONCAT
@@ -2117,6 +2123,10 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
         armin = 1
         armax = 1
     }
+    if fnc == FN_UNHEX {
+        armin = 1
+        armax = 2
+    }
     if fnc == FN_ROUND {
         armin = 1
         armax = 2
@@ -2346,6 +2356,9 @@ function fname_lower(fnc: i32) -> string {
     }
     if fnc == FN_HEX {
         return "hex"
+    }
+    if fnc == FN_UNHEX {
+        return "unhex"
     }
     if fnc == FN_COUNT {
         return "count"

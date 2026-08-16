@@ -1498,6 +1498,75 @@ export function v_scalar_hex(v: Value) -> Value {
     return v_text(out, 0, oi)
 }
 
+# unhex(X [, sep]): the blob whose bytes are the hex digits of X, with any
+# single character from sep allowed between digits (SQLite's unhexFunc).
+# NULL for a NULL/odd-length/invalid argument.
+export function v_scalar_unhex(v: Value, sep: Value, has_sep: i32) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut buf: array<u8, 512> = []
+    let n: i32 = v_text_of(v, buf)
+    let mut hexv: i32 = 0
+    let mut dig: array<u8, 256> = []
+    let mut di: i32 = 0
+    while di < 256 {
+        dig[di] = 0
+        di = di + 1
+    }
+    let mut ch: i32 = 48
+    while ch <= 57 {
+        dig[ch] = (ch - 48) as u8
+        ch = ch + 1
+    }
+    ch = 97
+    while ch <= 102 {
+        dig[ch] = (ch - 87) as u8
+        ch = ch + 1
+    }
+    ch = 65
+    while ch <= 70 {
+        dig[ch] = (ch - 55) as u8
+        ch = ch + 1
+    }
+    let mut out: array<u8, 256> = []
+    let mut oi: i32 = 0
+    let mut i: i32 = 0
+    while i < n {
+        let c: i32 = buf[i] as i32
+        let issep: i32 = 0
+        if has_sep == 1 and sep.t == TYPE_TEXT {
+            let mut si: i32 = 0
+            while si < sep.tlen {
+                if c == (sep.txt[si] as i32) {
+                    issep = 1
+                }
+                si = si + 1
+            }
+        }
+        if issep == 0 {
+            if not (c >= 48 and c <= 57) and not (c >= 97 and c <= 102) and not (c >= 65 and c <= 70) {
+                return v_null()
+            }
+            if hexv == 0 {
+                let hi: i32 = dig[c] as i32
+                hexv = 1
+                out[oi] = (hi << 4) as u8
+            } else {
+                out[oi] = (out[oi] as i32 | (dig[c] as i32)) as u8
+                oi = oi + 1
+                hexv = 0
+            }
+        }
+        i = i + 1
+    }
+    if hexv == 1 {
+        # odd number of hex digits
+        return v_null()
+    }
+    return v_blob(out, 0, oi)
+}
+
 # scalar min/max(a, b): NULL if any arg is NULL, else the min/max by value order
 export function v_scalar_minmax(a: Value, b: Value, is_max: i32) -> Value {
     if a.t == TYPE_NULL or b.t == TYPE_NULL {
@@ -1688,6 +1757,7 @@ export const FN_SCALAR_LAST_INSERT_ROWID: i32 = 132
 export const FN_SCALAR_CHANGES: i32 = 133
 export const FN_SCALAR_TOTAL_CHANGES: i32 = 134
 export const FN_SCALAR_TIMEDIFF: i32 = 135
+export const FN_SCALAR_UNHEX: i32 = 136
 
 # coerce a value to a number for numeric function args (substr/round/instr's
 # position args): text parses as int or real, non-numeric text is 0
@@ -1766,6 +1836,13 @@ export function v_scalar_apply(fnc: i32, a: Value, b: Value, c: Value, nargs: i3
     }
     if fnc == FN_SCALAR_HEX {
         return v_scalar_hex(a)
+    }
+    if fnc == FN_SCALAR_UNHEX {
+        let mut has_sep: i32 = 0
+        if nargs >= 2 {
+            has_sep = 1
+        }
+        return v_scalar_unhex(a, b, has_sep)
     }
     if fnc == FN_SCALAR_MIN2 {
         return v_scalar_minmax(a, b, 0)
