@@ -411,6 +411,27 @@ on load) and shows in `PRAGMA table_list`. The corpus gained
 `67_collate_strict.sql`; difftest now sorts the (deliberately unordered)
 `table_list` rows and canons `missing datatype`; self-checks grew to **827**;
 all 67 corpus scripts pass; ASan-clean.
+Milestone 30 (this tag): **VACUUM, ANALYZE, and REINDEX** — `VACUUM`
+rebuilds the whole main-schema file (fresh page-1 catalog, compacted table
+and index b-trees, then the views/triggers/stat1 records) and swaps it
+in place, keeping every attached schema alive via a full `db_reload_all`;
+`VACUUM INTO 'file'` writes the compacted copy and (matching sqlite)
+refuses an existing target with `output file already exists`. `ANALYZE`
+populates `sqlite_stat1` with sqlite's exact `N avg1 avg2...` shape
+(rowcount plus avg rows per distinct prefix, `ceil(rowcount / distinct)`)
+and bare `ANALYZE` covers every table/index; `REINDEX` (bare, by table,
+by index, or by collation name) rebuilds each index b-tree and frees the
+old one so `integrity_check` stays clean. Three deep bugs were fixed along
+the way: (1) root splits — `btree_insert`/`idx_insert` return the NEW root
+page when a split moves the root, and the VACUUM/REINDEX rebuild loops now
+re-point `rp` at every insert (previously the split pages leaked as
+`Page N: never used` and the catalog kept pointing at a truncated tree);
+(2) a stale pager cache after the in-place swap — `pager_open` now
+invalidates every slot so the post-VACUUM reload can't read pre-swap
+pages (in-session and reopened counts disagreed); (3) `fmt_i64`'s return
+value is the length, so the stat1 avg digits no longer write garbage NULs
+into the record. The corpus gained `68_vacuum_analyze_reindex.sql`;
+self-checks grew to **840**; all 68 corpus scripts pass; ASan-clean.
 Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with

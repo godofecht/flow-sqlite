@@ -31,6 +31,9 @@ export const ST_SAVEPOINT: i32 = 20
 export const ST_RELEASE: i32 = 21
 export const ST_ROLLBACK_TO: i32 = 22
 export const ST_EXPLAIN: i32 = 23
+export const ST_VACUUM: i32 = 24
+export const ST_ANALYZE: i32 = 25
+export const ST_REINDEX: i32 = 26
 
 # ---- Schema codes (milestone 22): how a name's schema was qualified ----
 # Unqualified references search temp first, then main, then attached
@@ -604,7 +607,8 @@ export struct Stmt {
     detach: DetachStmt,
     # savepoint name for ST_SAVEPOINT / ST_RELEASE / ST_ROLLBACK_TO
     spname: NameBuf,
-    explain: ExplainStmt
+    explain: ExplainStmt,
+    maint: MaintStmt
 }
 
 # EXPLAIN [QUERY PLAN] <statement>. Stmt is a by-value tagged union, so a
@@ -616,6 +620,19 @@ export struct Stmt {
 export struct ExplainStmt {
     query_plan: i32,
     inner_kind: i32
+}
+
+# VACUUM / ANALYZE / REINDEX share a shape: an optional schema qualifier
+# (SCHEMA_* code; the raw name for SCHEMA_ATTACH lives in Stmt.sname), an
+# optional table-or-index name, and (VACUUM only) an optional INTO filename.
+# VACUUM is a real page-file rebuild; ANALYZE writes sqlite_stat1 rows;
+# REINDEX rebuilds index b-trees.
+export struct MaintStmt {
+    schema: i32,      # SCHEMA_ANY (unqualified) / SCHEMA_MAIN / SCHEMA_TEMP
+    has_name: i32,    # 1 if a table/index/collation name follows
+    name: NameBuf,    # the target name (table, index, or collation)
+    has_into: i32,    # 1 for VACUUM INTO 'file'
+    into: NameBuf     # the INTO filename (quotes stripped)
 }
 
 # PRAGMA [schema.]name [= value | (value)] — the schema is only main/temp

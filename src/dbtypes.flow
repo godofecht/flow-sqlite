@@ -24,7 +24,7 @@ import sqlite.ast {
 import sqlite.parser { Parser, p_arena_alloc }
 import sqlite.dynarr {
     SZ_VALUE, SZ_ROW, SZ_TABLE, SZ_INDEX, SZ_VIEW, SZ_TRIGGER, SZ_CORRFRAME,
-    SZ_COLDEF, SZ_ATTACH, i32arr_alloc, i32arr_grow, coldefarr_grow,
+    SZ_COLDEF, SZ_ATTACH, SZ_STATROW, i32arr_alloc, i32arr_grow, coldefarr_grow,
     namearr_grow, mem_free
 }
 
@@ -145,6 +145,19 @@ export struct Savepoint {
     has_snap: i32
 }
 
+# one ANALYZE result row, mirroring sqlite_stat1(tbl, idx, stat): tbl is the
+# table name, idx is the index name (empty = the table's row-count row), and
+# stat is the space-separated histogram text (row count + distinct-prefix
+# estimates). Rows live on the Database and are materialized as the
+# sqlite_stat1 pseudo-table when a query names it; ANALYZE replaces them,
+# DROP TABLE sqlite_stat1 clears them, and they persist in the catalog as a
+# "stat1" schema record (see db_load_catalog / exec_analyze).
+export struct StatRow {
+    tbl: NameBuf,
+    idx: NameBuf,
+    stat: NameBuf
+}
+
 export struct Database {
     table_count: i32,
     tables: ptr<Table>,
@@ -186,6 +199,15 @@ export struct Database {
     attach_count: i32,  # number of ATTACHed schemas (attached[0..n-1])
     attached: ptr<AttachDb>,
     attach_cap: i32,
+    # ---- VACUUM / ANALYZE (milestone 30) ----
+    main_path: array<u8, 260>,  # main db file path (for the in-place VACUUM swap)
+    stats: ptr<StatRow>,        # sqlite_stat1 rows (ANALYZE output)
+    stats_count: i32,
+    stats_cap: i32,
+    stat1_exists: i32,          # 1 once ANALYZE has run (sqlite_stat1 exists,
+                                # even with zero rows); DROP TABLE clears it
+    stat1_rid: i64,             # catalog rowid of the stat1 record (replaced
+                                # on write / cleared on DROP)
     err: array<u8, 128>
 }
 
@@ -217,6 +239,28 @@ export function attacharr_grow(db: ptr<Database>, need: i32) {
         i = i + 1
     }
     db[0].attach_cap = nc
+}
+
+export function statarr_grow(db: ptr<Database>, need: i32) {
+    if need <= db[0].stats_cap {
+        return
+    }
+    let mut nc: i32 = db[0].stats_cap * 2
+    if nc < 4 {
+        nc = 4
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    db[0].stats = realloc(db[0].stats as ptr<void>, (nc as i64) * SZ_STATROW) as ptr<StatRow>
+    let mut i: i32 = db[0].stats_cap
+    while i < nc {
+        db[0].stats[i].tbl = NameBuf { b: [] }
+        db[0].stats[i].idx = NameBuf { b: [] }
+        db[0].stats[i].stat = NameBuf { b: [] }
+        i = i + 1
+    }
+    db[0].stats_cap = nc
 }
 
 # the display name of a schema code: "main" / "temp" / the attach name
@@ -296,6 +340,9 @@ export function db_init(db: ptr<Database>) {
     db[0].trig_depth = 0
     db[0].foreign_keys = 0
     db[0].attach_count = 0
+    db[0].stats_count = 0
+    db[0].stat1_exists = 0
+    db[0].main_path[0] = 0
     let mut t0: i64 = 0
     time(&t0)
     db[0].rng = t0 * 2654435761 + 1
@@ -695,6 +742,92 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, schema: i
             r = r + 1
         }
         tr = tr + 1
+    }
+    # sqlite_stat1 (main schema only, once ANALYZE has run)
+    if schema == SCHEMA_MAIN and db[0].stat1_exists == 1 {
+        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+        let mut row5: Row = row_alloc(5)
+        let mut s1: array<u8, 8> = []
+        buf_set_str(s1, 7, "table")
+        let mut s1n: array<u8, 16> = []
+        buf_set_str(s1n, 15, "sqlite_stat1")
+        row5.cells[0] = v_text(s1, 0, 5)
+        row5.cells[1] = v_text(s1n, 0, 12)
+        row5.cells[2] = v_text(s1n, 0, 12)
+        row5.cells[3] = v_int(0)
+        row5.cells[4] = v_text(emp, 0, 0)
+        row5.rowid = (r + 1) as i64
+        db[0].tables[t].rows[r] = row5
+        r = r + 1
+    }
+    db[0].tables[t].row_count = r
+    db[0].tables[t].next_rowid = r as i64 + 1
+    return t
+}
+
+# Materialize the sqlite_stat1 pseudo-table: 3 columns (tbl, idx, stat)
+# filled from the ANALYZE stats. Only callable when db.stat1_exists is set
+# (sqlite_stat1 does not exist before the first ANALYZE); idempotent like
+# db_temp_make_schema. Returns the temp-table index, or -1 with db.err set.
+export function db_temp_make_stat1(db: ptr<Database>, p: ptr<Parser>) -> i32 {
+    let mut nm: NameBuf = NameBuf { b: [] }
+    buf_set_str(nm.b, 127, "sqlite_stat1")
+    let mut i: i32 = db[0].temp_start
+    while i < db[0].table_count {
+        if buf_eq_ci(db[0].tables[i].name.b, nm.b) == 1 {
+            return i
+        }
+        i = i + 1
+    }
+    tabarr_grow(db, db[0].table_count + 1)
+    let t: i32 = db[0].table_count
+    db[0].table_count = t + 1
+    buf_set_str(db[0].tables[t].name.b, 127, "")
+    buf_copy(db[0].tables[t].name.b, 127, nm.b, 128)
+    db[0].tables[t].temp = 0   # statement temp table
+    db[0].tables[t].schema = SCHEMA_ANY
+    db[0].tables[t].col_count = 3
+    db[0].tables[t].cols = null
+    db[0].tables[t].col_cap = 0
+    db[0].tables[t].row_count = 0
+    db[0].tables[t].rows = null
+    db[0].tables[t].row_cap = 0
+    db[0].tables[t].next_rowid = 1
+    db[0].tables[t].rootpage = 0
+    db[0].tables[t].schema_rowid = 0
+    db[0].tables[t].check_count = 0
+    db[0].tables[t].checks = null
+    db[0].tables[t].checks_cap = 0
+    db[0].tables[t].strict = 0
+    coldefarr_grow(&db[0].tables[t].cols, &db[0].tables[t].col_cap, 3)
+    let mut c3: i32 = 0
+    while c3 < 3 {
+        buf_set_str(db[0].tables[t].cols[c3].name.b, 127, "")
+        db[0].tables[t].cols[c3].aff = AFF_NONE
+        db[0].tables[t].cols[c3].pk = 0
+        db[0].tables[t].cols[c3].notnull = 0
+        db[0].tables[t].cols[c3].pk_rowid = 0
+        db[0].tables[t].cols[c3].unique = 0
+        db[0].tables[t].cols[c3].has_default = 0
+        db[0].tables[t].cols[c3].coll = 1
+        c3 = c3 + 1
+    }
+    buf_set_str(db[0].tables[t].cols[0].name.b, 127, "tbl")
+    buf_set_str(db[0].tables[t].cols[1].name.b, 127, "idx")
+    buf_set_str(db[0].tables[t].cols[2].name.b, 127, "stat")
+    let mut r: i32 = 0
+    while r < db[0].stats_count {
+        rowarr_grow(&db[0].tables[t].rows, &db[0].tables[t].row_cap, r + 1)
+        let mut row: Row = row_alloc(3)
+        let tl: i32 = buf_len(db[0].stats[r].tbl.b)
+        row.cells[0] = v_text(db[0].stats[r].tbl.b, 0, tl)
+        let il: i32 = buf_len(db[0].stats[r].idx.b)
+        row.cells[1] = v_text(db[0].stats[r].idx.b, 0, il)
+        let sl: i32 = buf_len(db[0].stats[r].stat.b)
+        row.cells[2] = v_text(db[0].stats[r].stat.b, 0, sl)
+        row.rowid = (r + 1) as i64
+        db[0].tables[t].rows[r] = row
+        r = r + 1
     }
     db[0].tables[t].row_count = r
     db[0].tables[t].next_rowid = r as i64 + 1

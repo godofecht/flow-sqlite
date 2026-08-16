@@ -36,7 +36,7 @@ import sqlite.ast {
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER, ST_CREATE_TRIGGER, ST_DROP_TRIGGER,
     ST_PRAGMA, ST_ATTACH, ST_DETACH, ST_SAVEPOINT, ST_RELEASE, ST_ROLLBACK_TO,
-    ST_EXPLAIN, PragStmt,
+    ST_EXPLAIN, ST_VACUUM, ST_ANALYZE, ST_REINDEX, PragStmt, MaintStmt,
     ALTER_RENAME_TABLE, ALTER_ADD_COLUMN, ALTER_RENAME_COLUMN, ALTER_DROP_COLUMN,
     OR_NONE, OR_REPLACE, OR_IGNORE, OR_ABORT, OR_FAIL, OR_ROLLBACK,
     CONFLICT_NONE, CONFLICT_NOTHING, CONFLICT_UPDATE,
@@ -99,6 +99,10 @@ import sqlite.idxtree {
 extern {
     function printf(fmt: string, val: i64) -> i32
     function malloc(size: i64) -> ptr<void>
+    function remove(path: string) -> i32
+    function rename(oldp: string, newp: string) -> i32
+    function fopen(path: string, mode: string) -> ptr<u8>
+    function fclose(fp: ptr<u8>) -> i32
 }
 
 # ============================================================================
@@ -118,6 +122,18 @@ extern {
 # Open (fresh == 1: create/truncate) or reload a database file.
 export function db_open(db: ptr<Database>, path: string, fresh: i32) -> i32 {
     db_init(db)
+    # remember the main db file path: in-place VACUUM swaps the rebuilt file
+    # over it (milestone 30)
+    let mut pl: i32 = path.len()
+    if pl > 259 {
+        pl = 259
+    }
+    let mut pi: i32 = 0
+    while pi < pl {
+        db[0].main_path[pi] = path[pi]
+        pi = pi + 1
+    }
+    db[0].main_path[pl] = 0
     let rc: i32 = pager_open(&db[0].file, path, fresh)
     if rc != 0 {
         let e: string = db[0].file.err
@@ -165,6 +181,8 @@ export function db_load_catalog(db: ptr<Database>, file: ptr<DbFile>, schema: i3
             lr = load_table(db, file, vals, rid, schema, nv)
         } elif vals[0].txt[0] == 105 {   # 'i' -> "index"
             lr = load_index(db, file, vals, rid, schema)
+        } elif vals[0].txt[0] == 115 {   # 's' -> "stat1" (ANALYZE output)
+            lr = load_stat1(db, vals, nv)
         }
             if lr != 0 {
                 mem_free(vals as ptr<void>)
@@ -556,6 +574,737 @@ export function exec_detach(db: ptr<Database>, d: ptr<DetachStmt>) -> i32 {
     return 0
 }
 
+# ============================================================================
+# VACUUM / ANALYZE / REINDEX (milestone 30)
+# ============================================================================
+
+# VACUUM — a real page-file rebuild. The in-memory catalog + rows are the
+# source of truth: everything is re-serialized into a brand-new file (fresh
+# page-1 header, compactly allocated table/index roots, re-inserted rows and
+# index entries), so free pages and fragmentation disappear. For an in-place
+# VACUUM the new file is swapped over the database path and the catalog is
+# reloaded; VACUUM INTO 'file' writes the compacted copy without touching the
+# live database. sqlite semantics: VACUUM is illegal inside a transaction
+# ("cannot VACUUM from within a transaction"), and a non-main schema is
+# accepted and silently ignored (observed on 3.51 for attached databases).
+export function exec_vacuum(db: ptr<Database>, m: ptr<MaintStmt>) -> i32 {
+    if db[0].txn == 1 {
+        db_set_err(db, "cannot VACUUM from within a transaction")
+        return 1
+    }
+    if m[0].schema != SCHEMA_ANY and m[0].schema != SCHEMA_MAIN {
+        return 0
+    }
+    # the target path: VACUUM INTO's file, or <main_path>-vacuum-tmp for the
+    # in-place swap
+    let mut target: array<u8, 260> = []
+    let mut tlen: i32 = 0
+    if m[0].has_into == 1 {
+        tlen = buf_len(m[0].into.b)
+        let mut ci: i32 = 0
+        while ci < tlen {
+            target[ci] = m[0].into.b[ci]
+            ci = ci + 1
+        }
+    } else {
+        tlen = buf_len(db[0].main_path)
+        let mut pi: i32 = 0
+        while pi < tlen and pi < 244 {
+            target[pi] = db[0].main_path[pi]
+            pi = pi + 1
+        }
+        let mut sfx: array<u8, 14> = []
+        buf_set_str(sfx, 13, "-vacuum-tmp")
+        let mut si: i32 = 0
+        while si < 12 and pi + si < 259 {
+            target[pi + si] = sfx[si]
+            si = si + 1
+        }
+        tlen = pi + 12
+    }
+    target[tlen] = 0
+    if m[0].has_into == 1 {
+        # sqlite refuses to overwrite an existing VACUUM INTO target
+        let tstr0: string = target
+        let probe: ptr<u8> = fopen(tstr0, "rb")
+        if probe != null {
+            fclose(probe)
+            db_set_err(db, "output file already exists")
+            return 1
+        }
+    }
+    let mut nf: DbFile = DbFile { fp: null, ok: 0, ncache: 0, next_slot: 0, page_count: 0, freelist: 0, nfree: 0, cookie: 0, largest: 0, change: 0, user_version: 0, jmode: 0, seq: 1, err: [], pages: [], in_tx: 0, jfp: null, jn: 0, stmt: 0, jpath: [], jflag: [] }
+    pager_init(&nf)
+    let tstr: string = target
+    let orc: i32 = pager_open(&nf, tstr, 1)
+    if orc != 0 {
+        let em: string = "unable to open database: " + tstr + " (14)"
+        db_set_err(db, em)
+        return 1
+    }
+    let wrc: i32 = vacuum_write_all(db, &nf)
+    pager_close(&nf)
+    if wrc != 0 {
+        remove(tstr)
+        return 1
+    }
+    if m[0].has_into == 1 {
+        return 0   # the copy is done; the live database is untouched
+    }
+    # in-place: close the live pager, move the rebuilt file into place,
+    # reopen and reload the catalog from the new file
+    let orig: string = db[0].main_path
+    let jp: string = db[0].file.jpath
+    pager_close(&db[0].file)
+    remove(orig)
+    let rrc: i32 = rename(tstr, orig)
+    if rrc != 0 {
+        db_set_err(db, "vacuum rename failed")
+        return 1
+    }
+    # a stale journal must not outlive the swap (VACUUM can't be in a
+    # transaction, but a crashed run may have left one)
+    remove(jp)
+    let rc2: i32 = pager_open(&db[0].file, orig, 0)
+    if rc2 != 0 {
+        db_set_err(db, "vacuum reopen failed")
+        return 1
+    }
+    # reload every schema (main + attached): db_reload alone drops the
+    # attached objects from the in-memory catalog while their pagers stay
+    # open, leaving "no such table" on aux references after VACUUM
+    return db_reload_all(db)
+}
+
+# re-serialize every main-schema object into the fresh pager nf: the page-1
+# catalog (tables, indexes, views, triggers, the stat1 record) plus each
+# table's rows and each index's entries, allocated compactly in catalog
+# order. The in-memory rootpage fields are temporarily replaced (schema_record
+# reads them) and restored, so VACUUM INTO leaves the live database untouched.
+function vacuum_write_all(db: ptr<Database>, nf: ptr<DbFile>) -> i32 {
+    let mut seq: i64 = 1
+    # tables: fresh root page, rows, then the catalog row
+    let mut ti: i32 = 0
+    while ti < db[0].temp_start {
+        if db[0].tables[ti].schema == SCHEMA_MAIN and db[0].tables[ti].temp == 0 {
+            # a root split during the row burst returns the NEW root page
+            # (the old page keeps only its lower half); re-point rp so every
+            # subsequent insert goes into the real root and the catalog
+            # record below records the final root — otherwise the split
+            # pages leak as "never used" and the catalog tree points at a
+            # truncated table
+            let mut rp: i32 = pager_alloc(nf)
+            let mut r: i32 = 0
+            while r < db[0].tables[ti].row_count {
+                let row: Row = db[0].tables[ti].rows[r]
+                let mut rec: array<u8, 4096> = []
+                let rl: i32 = record_encode(row.cells, db[0].tables[ti].col_count, rec, 4096)
+                let ir: i32 = btree_insert(nf, rp, row.rowid, rec, rl)
+                if ir < 0 {
+                    return 1
+                }
+                rp = ir
+                r = r + 1
+            }
+            let saved: i32 = db[0].tables[ti].rootpage
+            db[0].tables[ti].rootpage = rp
+            let mut srec: array<u8, 4096> = []
+            let sl: i32 = schema_record(db, ti, srec, 4096)
+            db[0].tables[ti].rootpage = saved
+            if sl < 0 {
+                return 1
+            }
+            let sr: i32 = btree_insert(nf, 1, seq, srec, sl)
+            if sr < 0 {
+                return 1
+            }
+            seq = seq + 1
+        }
+        ti = ti + 1
+    }
+    # indexes: fresh root page, entries for every row of the table
+    let mut ii: i32 = 0
+    while ii < db[0].index_count {
+        if db[0].indexes[ii].schema == SCHEMA_MAIN and db[0].indexes[ii].temp == 0 {
+            # same root-split re-pointing as the table loop: idx_insert
+            # returns the new root when the index tree splits
+            let mut rp2: i32 = pager_alloc(nf)
+            let tti: i32 = find_table(db, db[0].indexes[ii].table.b)
+            if tti >= 0 {
+                let mut r2: i32 = 0
+                while r2 < db[0].tables[tti].row_count {
+                    let mut key: array<u8, 700> = []
+                    let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r2], key, 700)
+                    let ir2: i32 = idx_insert(nf, rp2, key, klen)
+                    if ir2 < 0 {
+                        return 1
+                    }
+                    rp2 = ir2
+                    r2 = r2 + 1
+                }
+            }
+            let saved2: i32 = db[0].indexes[ii].rootpage
+            db[0].indexes[ii].rootpage = rp2
+            let mut srec2: array<u8, 4096> = []
+            let sl2: i32 = index_schema_record(db, ii, srec2, 4096)
+            db[0].indexes[ii].rootpage = saved2
+            if sl2 < 0 {
+                return 1
+            }
+            let sr2: i32 = btree_insert(nf, 1, seq, srec2, sl2)
+            if sr2 < 0 {
+                return 1
+            }
+            seq = seq + 1
+        }
+        ii = ii + 1
+    }
+    # views: ["view", name, sql]
+    let mut vi: i32 = 0
+    while vi < db[0].view_count {
+        if db[0].views[vi].schema == SCHEMA_MAIN and db[0].views[vi].temp == 0 {
+            let mut sv: ptr<Value> = valarr_alloc(3)
+            let mut vb: array<u8, 8> = []
+            buf_set_str(vb, 7, "view")
+            sv[0] = v_text(vb, 0, 4)
+            let nlen: i32 = buf_len(db[0].views[vi].name.b)
+            sv[1] = v_text(db[0].views[vi].name.b, 0, nlen)
+            let slen: i32 = db[0].views[vi].sql_len
+            sv[2] = v_text(db[0].views[vi].sql, 0, slen)
+            let mut srec3: array<u8, 4096> = []
+            let sl3: i32 = record_encode(sv, 3, srec3, 4096)
+            mem_free(sv as ptr<void>)
+            if sl3 < 0 or btree_insert(nf, 1, seq, srec3, sl3) < 0 {
+                return 1
+            }
+            seq = seq + 1
+        }
+        vi = vi + 1
+    }
+    # triggers: ["trigger", name, tbl_name, sql, body]
+    let mut gi: i32 = 0
+    while gi < db[0].trigger_count {
+        if db[0].triggers[gi].schema == SCHEMA_MAIN and db[0].triggers[gi].temp == 0 {
+            let mut sv2: ptr<Value> = valarr_alloc(5)
+            let mut tg: array<u8, 8> = []
+            buf_set_str(tg, 7, "trigger")
+            sv2[0] = v_text(tg, 0, 7)
+            let nlen2: i32 = buf_len(db[0].triggers[gi].name.b)
+            sv2[1] = v_text(db[0].triggers[gi].name.b, 0, nlen2)
+            let tlen2: i32 = buf_len(db[0].triggers[gi].tbl_name.b)
+            sv2[2] = v_text(db[0].triggers[gi].tbl_name.b, 0, tlen2)
+            let slen2: i32 = db[0].triggers[gi].sql_len
+            sv2[3] = v_text(db[0].triggers[gi].sql, 0, slen2)
+            # the in-memory trigger keeps only the full CREATE text (the body
+            # is re-derived at fire time); the record's body slot is empty,
+            # which the loader already ignores
+            let mut eb: array<u8, 2> = []
+            buf_set_str(eb, 1, "")
+            sv2[4] = v_text(eb, 0, 0)
+            let mut srec4: array<u8, 4096> = []
+            let sl4: i32 = record_encode(sv2, 5, srec4, 4096)
+            mem_free(sv2 as ptr<void>)
+            if sl4 < 0 or btree_insert(nf, 1, seq, srec4, sl4) < 0 {
+                return 1
+            }
+            seq = seq + 1
+        }
+        gi = gi + 1
+    }
+    # the ANALYZE record, if any
+    if stat1_write_record(db, nf, seq) != 0 {
+        return 1
+    }
+    hdr_write(nf)
+    return 0
+}
+
+# serialize the sqlite_stat1 rows as a catalog record ["stat1", nrows,
+# (tbl, idx, stat)*n]. With nf non-null this writes into a fresh file at
+# rowid seq (VACUUM); with nf null it replaces the live main schema's record
+# (creating it if absent). Returns 0 on success.
+function stat1_write_record(db: ptr<Database>, nf: ptr<DbFile>, seq: i64) -> i32 {
+    if db[0].stats_count == 0 and db[0].stat1_exists == 0 {
+        return 0
+    }
+    let n: i32 = db[0].stats_count
+    let nv: i32 = 2 + 3 * n
+    let mut sv: ptr<Value> = valarr_alloc(nv)
+    let mut sb: array<u8, 8> = []
+    buf_set_str(sb, 7, "stat1")
+    sv[0] = v_text(sb, 0, 5)
+    sv[1] = v_int(n as i64)
+    let mut i: i32 = 0
+    while i < n {
+        let tl: i32 = buf_len(db[0].stats[i].tbl.b)
+        sv[2 + 3 * i] = v_text(db[0].stats[i].tbl.b, 0, tl)
+        let il: i32 = buf_len(db[0].stats[i].idx.b)
+        sv[3 + 3 * i] = v_text(db[0].stats[i].idx.b, 0, il)
+        let sl: i32 = buf_len(db[0].stats[i].stat.b)
+        sv[4 + 3 * i] = v_text(db[0].stats[i].stat.b, 0, sl)
+        i = i + 1
+    }
+    let mut srec: array<u8, 8192> = []
+    let slen: i32 = record_encode(sv, nv, srec, 8192)
+    mem_free(sv as ptr<void>)
+    if slen < 0 {
+        db_set_err(db, "schema record too large")
+        return 1
+    }
+    let mut rid: i64 = seq
+    let mut f: ptr<DbFile> = null
+    if nf != null {
+        f = nf
+    } else {
+        f = db_schema_file(db, SCHEMA_MAIN)
+        if stat1_catalog_rowid(db, f) == 1 {
+            rid = db[0].stat1_rid
+            btree_delete(f, 1, rid)
+        } else {
+            let mut sp: ptr<i64> = db_schema_seq(db, SCHEMA_MAIN)
+            rid = sp[0]
+            sp[0] = sp[0] + 1
+        }
+    }
+    let sr: i32 = btree_insert(f, 1, rid, srec, slen)
+    if sr < 0 {
+        db_set_err(db, "schema write failed")
+        return 1
+    }
+    return 0
+}
+
+# ANALYZE [schema.]table | ANALYZE index | ANALYZE schema — collect row counts
+# and per-index distinct-prefix counts into the sqlite_stat1 pseudo-table
+# (persisted as a catalog record), matching sqlite's row shapes: a table with
+# no indexes gets (tbl, NULL, rowcount); each index gets (tbl, idx, "N d1
+# d2 ..."). ANALYZE on an index name writes only that index's row. The stat
+# numbers are exact distinct counts (sqlite's are page-sampled estimates), so
+# the corpus normalizes them.
+export function exec_analyze(db: ptr<Database>, m: ptr<MaintStmt>) -> i32 {
+    # resolve a pinned schema (temp. / aux. / main.)
+    let mut schema: i32 = SCHEMA_MAIN
+    if m[0].schema == SCHEMA_TEMP {
+        schema = SCHEMA_TEMP
+    } elif m[0].schema >= SCHEMA_ATTACH {
+        schema = m[0].schema
+    }
+    if m[0].has_name == 0 {
+        if m[0].schema == SCHEMA_ANY {
+            schema = SCHEMA_MAIN   # bare ANALYZE: the main schema
+        }
+        return analyze_schema(db, schema)
+    }
+    # a bare name may be a schema ("main" / "temp" / an attach name), a
+    # table, or an index; a dotted name pins the schema
+    if m[0].schema == SCHEMA_ANY {
+        let mut mn: array<u8, 8> = []
+        buf_set_str(mn, 7, "main")
+        let mut tn: array<u8, 8> = []
+        buf_set_str(tn, 7, "temp")
+        if buf_eq_ci(m[0].name.b, mn) == 1 {
+            return analyze_schema(db, SCHEMA_MAIN)
+        }
+        if buf_eq_ci(m[0].name.b, tn) == 1 {
+            return analyze_schema(db, SCHEMA_TEMP)
+        }
+        let aidx: i32 = db_find_attach(db, m[0].name.b)
+        if aidx >= 0 {
+            return analyze_schema(db, SCHEMA_ATTACH + aidx)
+        }
+    }
+    let ti: i32 = find_table_sc(db, m[0].name.b, m[0].schema)
+    if ti >= 0 {
+        return analyze_table(db, ti, 0 - 1)
+    }
+    # an index name analyzes just that index
+    let ii: i32 = find_index_sc(db, m[0].name.b, m[0].schema)
+    if ii >= 0 {
+        return analyze_table(db, 0 - 1, ii)
+    }
+    let n3: string = m[0].name.b
+    db_set_err(db, "no such table: " + n3)
+    return 1
+}
+
+# analyze every table of one schema (bare ANALYZE / ANALYZE main / aux / temp)
+function analyze_schema(db: ptr<Database>, schema: i32) -> i32 {
+    let mut t: i32 = 0
+    while t < db[0].temp_start {
+        if db[0].tables[t].schema == schema {
+            if analyze_table(db, t, 0 - 1) != 0 {
+                return 1
+            }
+        }
+        t = t + 1
+    }
+    # persist the (possibly replaced) stat rows
+    if stat1_write_record(db, null, 0) != 0 {
+        return 1
+    }
+    db[0].stat1_exists = 1
+    return 0
+}
+
+# compute stats for one table (or one index when idx_only >= 0) and merge
+# them into db.stats, replacing the table's previous rows (or that one
+# index's row for the index form)
+function analyze_table(db: ptr<Database>, ti: i32, idx_only: i32) -> i32 {
+    let mut t2: i32 = ti
+    if t2 < 0 {
+        let tti: i32 = find_table(db, db[0].indexes[idx_only].table.b)
+        t2 = tti
+    }
+    if t2 < 0 {
+        return 0
+    }
+    let mut tname: NameBuf = NameBuf { b: [] }
+    buf_set_str(tname.b, 127, "")
+    buf_copy(tname.b, 127, db[0].tables[t2].name.b, 128)
+    # remove the table's old rows (or just the named index's row)
+    let mut r: i32 = 0
+    while r < db[0].stats_count {
+        let mut remove_row: i32 = 0
+        if buf_eq_ci(db[0].stats[r].tbl.b, tname.b) == 1 {
+            if idx_only < 0 or buf_eq_ci(db[0].stats[r].idx.b, db[0].indexes[idx_only].name.b) == 1 {
+                remove_row = 1
+            }
+        }
+        if remove_row == 1 {
+            let mut k: i32 = r
+            while k + 1 < db[0].stats_count {
+                db[0].stats[k] = db[0].stats[k + 1]
+                k = k + 1
+            }
+            db[0].stats_count = db[0].stats_count - 1
+        } else {
+            r = r + 1
+        }
+    }
+    let mut has_idx: i32 = 0
+    let mut j: i32 = 0
+    while j < db[0].index_count {
+        if db[0].indexes[j].temp == 0 and buf_eq_ci(db[0].indexes[j].table.b, tname.b) == 1 and
+           (idx_only < 0 or j == idx_only) {
+            has_idx = 1
+            # the stat text: row count then avg rows per distinct prefix
+            # (sqlite's "N avg1 avg2 ..." format; use fmt_i64's returned
+            # length — string conversion would widen to sizeof(char*))
+            let mut stat: array<u8, 128> = []
+            let mut pos: i32 = 0
+            let mut nb: array<u8, 32> = []
+            let nl: i32 = fmt_i64(nb, 32, db[0].tables[t2].row_count as i64)
+            let mut si: i32 = 0
+            while si < nl and pos < 126 {
+                stat[pos] = nb[si]
+                pos = pos + 1
+                si = si + 1
+            }
+            # sqlite's stat column is "N avg1 avg2 ...": the index row count
+            # then the average rows per distinct prefix of each column
+            # (rounded up), not the raw distinct counts
+            let mut c: i32 = 0
+            while c < db[0].indexes[j].col_count and pos < 126 {
+                stat[pos] = 32
+                pos = pos + 1
+                let dc: i64 = index_prefix_distinct(db, j, c)
+                let mut avg: i64 = 0
+                if dc > 0 {
+                    avg = (db[0].tables[t2].row_count as i64 + dc - 1) / dc
+                }
+                let mut cb: array<u8, 32> = []
+                let cl: i32 = fmt_i64(cb, 32, avg)
+                let mut ci2: i32 = 0
+                while ci2 < cl and pos < 126 {
+                    stat[pos] = cb[ci2]
+                    pos = pos + 1
+                    ci2 = ci2 + 1
+                }
+                c = c + 1
+            }
+            stat[pos] = 0
+            statarr_grow(db, db[0].stats_count + 1)
+            buf_set_str(db[0].stats[db[0].stats_count].tbl.b, 127, "")
+            buf_copy(db[0].stats[db[0].stats_count].tbl.b, 127, tname.b, 128)
+            buf_set_str(db[0].stats[db[0].stats_count].idx.b, 127, "")
+            buf_copy(db[0].stats[db[0].stats_count].idx.b, 127, db[0].indexes[j].name.b, 128)
+            buf_set_str(db[0].stats[db[0].stats_count].stat.b, 127, "")
+            buf_copy(db[0].stats[db[0].stats_count].stat.b, 127, stat, 127)
+            db[0].stats_count = db[0].stats_count + 1
+        }
+        j = j + 1
+    }
+    if has_idx == 0 and idx_only < 0 {
+        # a table with no indexes gets one (tbl, NULL, rowcount) row
+        statarr_grow(db, db[0].stats_count + 1)
+        buf_set_str(db[0].stats[db[0].stats_count].tbl.b, 127, "")
+        buf_copy(db[0].stats[db[0].stats_count].tbl.b, 127, tname.b, 128)
+        buf_set_str(db[0].stats[db[0].stats_count].idx.b, 127, "")
+        let mut nb2: array<u8, 32> = []
+        fmt_i64(nb2, 32, db[0].tables[t2].row_count as i64)
+        buf_set_str(db[0].stats[db[0].stats_count].stat.b, 127, nb2)
+        db[0].stats_count = db[0].stats_count + 1
+    }
+    if idx_only < 0 {
+        if stat1_write_record(db, null, 0) != 0 {
+            return 1
+        }
+    }
+    db[0].stat1_exists = 1
+    return 0
+}
+
+# count the distinct values of index columns 0..c (exact, in-memory; the
+# corpus normalizes these numbers since sqlite's are page-sampled estimates)
+function index_prefix_distinct(db: ptr<Database>, ii: i32, c: i32) -> i64 {
+    let tti: i32 = find_table(db, db[0].indexes[ii].table.b)
+    if tti < 0 {
+        return 0
+    }
+    let n: i32 = db[0].tables[tti].row_count
+    if n == 0 {
+        return 0
+    }
+    let w: i32 = c + 1
+    let mut seen: ptr<Value> = valarr_alloc(n * w)
+    let mut nseen: i32 = 0
+    let mut r: i32 = 0
+    while r < n {
+        let row: Row = db[0].tables[tti].rows[r]
+        let mut dup: i32 = 0
+        let mut s: i32 = 0
+        while s < nseen and dup == 0 {
+            let mut eq: i32 = 1
+            let mut cc: i32 = 0
+            while cc <= c and eq == 1 {
+                let ci: i32 = db[0].indexes[ii].cols[cc]
+                if v_compare(row.cells[ci], seen[s * w + cc]) != 0 {
+                    eq = 0
+                }
+                cc = cc + 1
+            }
+            if eq == 1 {
+                dup = 1
+            }
+            s = s + 1
+        }
+        if dup == 0 {
+            let mut k2: i32 = 0
+            while k2 <= c {
+                seen[nseen * w + k2] = row.cells[db[0].indexes[ii].cols[k2]]
+                k2 = k2 + 1
+            }
+            nseen = nseen + 1
+        }
+        r = r + 1
+    }
+    mem_free(seen as ptr<void>)
+    return nseen as i64
+}
+
+# find the catalog rowid of the stat1 record in f; sets db.stat1_rid and
+# returns 1 when present
+function stat1_catalog_rowid(db: ptr<Database>, f: ptr<DbFile>) -> i32 {
+    let mut cur: BtreeCursor = BtreeCursor { stk: [], depth: 0 }
+    btree_first(f, 1, &cur)
+    while btree_cur_valid(&cur) == 1 {
+        let mut rid: i64 = 0
+        btree_cur_key(f, &cur, &rid)
+        let mut rec: array<u8, 8192> = []
+        let mut rl: i32 = 0
+        btree_cur_payload(f, &cur, rec, 8192, &rl)
+        let mut vals: ptr<Value> = valarr_alloc(64)
+        let nv: i32 = record_decode(rec, rl, vals, 64)
+        if nv >= 2 and vals[0].t == TYPE_TEXT and vals[0].tlen == 5 and vals[0].txt[0] == 115 {
+            db[0].stat1_rid = rid
+            mem_free(vals as ptr<void>)
+            return 1
+        }
+        mem_free(vals as ptr<void>)
+        btree_next(f, &cur)
+    }
+    return 0
+}
+
+# DROP TABLE sqlite_stat1: clear every stat row, remove the catalog record,
+# and mark the pseudo-table gone (ANALYZE recreates it)
+function stat1_clear(db: ptr<Database>) {
+    if db[0].stat1_exists == 1 {
+        let mut f: ptr<DbFile> = db_schema_file(db, SCHEMA_MAIN)
+        if stat1_catalog_rowid(db, f) == 1 {
+            btree_delete(f, 1, db[0].stat1_rid)
+        }
+    }
+    db[0].stats_count = 0
+    db[0].stat1_exists = 0
+}
+
+# remove every stat row for a dropped table and re-persist
+function stat1_remove_tbl(db: ptr<Database>, tbl: ptr<u8>) {
+    let mut w: i32 = 0
+    let mut r: i32 = 0
+    while r < db[0].stats_count {
+        if buf_eq_ci(db[0].stats[r].tbl.b, tbl) == 1 {
+            r = r + 1
+        } else {
+            if w != r {
+                db[0].stats[w] = db[0].stats[r]
+            }
+            w = w + 1
+            r = r + 1
+        }
+    }
+    if w != db[0].stats_count {
+        db[0].stats_count = w
+        stat1_write_record(db, null, 0)
+    }
+}
+
+# remove every stat row for a dropped index and re-persist
+function stat1_remove_idx(db: ptr<Database>, idx: ptr<u8>) {
+    let mut w: i32 = 0
+    let mut r: i32 = 0
+    while r < db[0].stats_count {
+        if buf_eq_ci(db[0].stats[r].idx.b, idx) == 1 {
+            r = r + 1
+        } else {
+            if w != r {
+                db[0].stats[w] = db[0].stats[r]
+            }
+            w = w + 1
+            r = r + 1
+        }
+    }
+    if w != db[0].stats_count {
+        db[0].stats_count = w
+        stat1_write_record(db, null, 0)
+    }
+}
+
+# REINDEX [schema.]name? — rebuild index b-trees. With no name, every index
+# of the main schema is rebuilt; a table name rebuilds its indexes; an index
+# name rebuilds it; a collation name rebuilds indexes that use it. Anything
+# else is sqlite's "unable to identify the object to be reindexed".
+export function exec_reindex(db: ptr<Database>, m: ptr<MaintStmt>) -> i32 {
+    if m[0].has_name == 0 {
+        let mut ii: i32 = 0
+        while ii < db[0].index_count {
+            if db[0].indexes[ii].temp == 0 and db[0].indexes[ii].schema == SCHEMA_MAIN {
+                if reindex_one(db, ii) != 0 {
+                    return 1
+                }
+            }
+            ii = ii + 1
+        }
+        return 0
+    }
+    # a bare name: index, then table, then collation
+    let ii2: i32 = find_index_sc(db, m[0].name.b, m[0].schema)
+    if ii2 >= 0 {
+        return reindex_one(db, ii2)
+    }
+    let ti: i32 = find_table_sc(db, m[0].name.b, m[0].schema)
+    if ti >= 0 {
+        let mut j2: i32 = 0
+        while j2 < db[0].index_count {
+            if db[0].indexes[j2].temp == 0 and buf_eq_ci(db[0].indexes[j2].table.b, db[0].tables[ti].name.b) == 1 {
+                if reindex_one(db, j2) != 0 {
+                    return 1
+                }
+            }
+            j2 = j2 + 1
+        }
+        return 0
+    }
+    # a collation name: BINARY / NOCASE / RTRIM reindexes indexes declaring it
+    let mut coll: i32 = 0
+    let mut cb2: array<u8, 16> = []
+    buf_set_str(cb2, 15, "BINARY")
+    let mut cn: array<u8, 16> = []
+    buf_set_str(cn, 15, "NOCASE")
+    let mut cr: array<u8, 16> = []
+    buf_set_str(cr, 15, "RTRIM")
+    if buf_eq_ci(m[0].name.b, cb2) == 1 {
+        coll = COLL_BINARY
+    } elif buf_eq_ci(m[0].name.b, cn) == 1 {
+        coll = COLL_NOCASE
+    } elif buf_eq_ci(m[0].name.b, cr) == 1 {
+        coll = COLL_RTRIM
+    }
+    if coll != 0 {
+        let mut k2: i32 = 0
+        while k2 < db[0].index_count {
+            if db[0].indexes[k2].temp == 0 and db[0].indexes[k2].schema == SCHEMA_MAIN and index_uses_coll(db, k2, coll) == 1 {
+                if reindex_one(db, k2) != 0 {
+                    return 1
+                }
+            }
+            k2 = k2 + 1
+        }
+        return 0
+    }
+    db_set_err(db, "unable to identify the object to be reindexed")
+    return 1
+}
+
+# does index ii have a column declared with collation coll?
+function index_uses_coll(db: ptr<Database>, ii: i32, coll: i32) -> i32 {
+    let tti: i32 = find_table(db, db[0].indexes[ii].table.b)
+    if tti < 0 {
+        return 0
+    }
+    let mut j: i32 = 0
+    while j < db[0].indexes[ii].col_count {
+        let ci: i32 = db[0].indexes[ii].cols[j]
+        if db[0].tables[tti].cols[ci].coll == coll {
+            return 1
+        }
+        j = j + 1
+    }
+    return 0
+}
+
+# rebuild one index b-tree: allocate a fresh root, re-insert an entry for
+# every row of the table, then update the catalog row's root page. The old
+# pages are left in the file (no freelist recycling) — sqlite's REINDEX also
+# leaves garbage until the next VACUUM.
+function reindex_one(db: ptr<Database>, ii: i32) -> i32 {
+    if db[0].indexes[ii].temp == 1 {
+        return 0
+    }
+    let mut f: ptr<DbFile> = db_schema_file(db, db[0].indexes[ii].schema)
+    let tti: i32 = find_table(db, db[0].indexes[ii].table.b)
+    if tti < 0 {
+        return 0
+    }
+    let oldroot: i32 = db[0].indexes[ii].rootpage
+    # a root split during the entry burst returns the NEW root page; track it
+    # so the catalog update below records the real root and the split pages
+    # don't dangle as unreferenced ("Page N: never used")
+    let mut newroot: i32 = pager_alloc(f)
+    let mut r: i32 = 0
+    while r < db[0].tables[tti].row_count {
+        let mut key: array<u8, 700> = []
+        let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r], key, 700)
+        let ir: i32 = idx_insert(f, newroot, key, klen)
+        if ir < 0 {
+            db_set_err(db, "index write failed")
+            return 1
+        }
+        newroot = ir
+        r = r + 1
+    }
+    db[0].indexes[ii].rootpage = newroot
+    if update_index_rootpage(db, ii) != 0 {
+        return 1
+    }
+    # release the old index b-tree so its pages can be reused (otherwise
+    # they dangle as allocated-but-unreferenced pages, which integrity_check
+    # reports as "Page N: never used")
+    idx_free_pages(f, oldroot)
+    return 0
+}
+
 # free every table's / index's heap storage (rows, cells, column arrays) and
 # the database's table/index arrays themselves
 function db_free_storage(db: ptr<Database>) {
@@ -605,6 +1354,10 @@ function db_free_storage(db: ptr<Database>) {
     mem_free(db[0].triggers as ptr<void>)
     db[0].triggers = null
     db[0].trigger_cap = 0
+    mem_free(db[0].stats as ptr<void>)
+    db[0].stats = null
+    db[0].stats_cap = 0
+    db[0].stats_count = 0
     # NOTE: the attached array is NOT freed here — db_reload_all calls this
     # on every rollback and must keep the open attached pagers. Only the
     # full teardown (db_close) frees it.
@@ -841,6 +1594,33 @@ function load_table(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
     return 0
 }
 
+# load the sqlite_stat1 catalog record (ANALYZE output, main schema only):
+# ["stat1", INT nrows, then per row TEXT tbl, TEXT idx, TEXT stat]. Only
+# loads when the db has no stats yet (a stray duplicate is ignored).
+function load_stat1(db: ptr<Database>, vals: ptr<Value>, nv: i32) -> i32 {
+    if db[0].stats_count > 0 {
+        return 0
+    }
+    db[0].stat1_exists = 1
+    let n: i32 = vals[1].i as i32
+    if n < 0 or n > 4096 or nv < 2 + 3 * n {
+        return 1
+    }
+    let mut i: i32 = 0
+    while i < n {
+        statarr_grow(db, db[0].stats_count + 1)
+        buf_set_str(db[0].stats[db[0].stats_count].tbl.b, 127, "")
+        buf_copy(db[0].stats[db[0].stats_count].tbl.b, 127, vals[2 + 3 * i].txt, vals[2 + 3 * i].tlen)
+        buf_set_str(db[0].stats[db[0].stats_count].idx.b, 127, "")
+        buf_copy(db[0].stats[db[0].stats_count].idx.b, 127, vals[3 + 3 * i].txt, vals[3 + 3 * i].tlen)
+        buf_set_str(db[0].stats[db[0].stats_count].stat.b, 127, "")
+        buf_copy(db[0].stats[db[0].stats_count].stat.b, 127, vals[4 + 3 * i].txt, vals[4 + 3 * i].tlen)
+        db[0].stats_count = db[0].stats_count + 1
+        i = i + 1
+    }
+    return 0
+}
+
 # ============================================================================
 # DDL / DML
 # ============================================================================
@@ -850,8 +1630,15 @@ function exec_create(db: ptr<Database>, c: ptr<CreateStmt>) -> i32 {
     buf_set_str(smc.b, 127, "sqlite_master")
     let mut stm: NameBuf = NameBuf { b: [] }
     buf_set_str(stm.b, 127, "sqlite_temp_master")
+    let mut s1c: NameBuf = NameBuf { b: [] }
+    buf_set_str(s1c.b, 127, "sqlite_stat1")
     if buf_eq_ci(c[0].table.b, smc.b) == 1 or buf_eq_ci(c[0].table.b, stm.b) == 1 {
         db_set_err(db, "table sqlite_master may not be created")
+        return 1
+    }
+    if buf_eq_ci(c[0].table.b, s1c.b) == 1 {
+        let q4: string = c[0].table.b
+        db_set_err(db, "object name reserved for internal use: " + q4)
         return 1
     }
     # existence is schema-scoped: main and temp can hold same-named tables,
@@ -1852,9 +2639,25 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
     buf_set_str(smd.b, 127, "sqlite_master")
     let mut stm2: NameBuf = NameBuf { b: [] }
     buf_set_str(stm2.b, 127, "sqlite_temp_master")
+    let mut s1n2: NameBuf = NameBuf { b: [] }
+    buf_set_str(s1n2.b, 127, "sqlite_stat1")
     if buf_eq_ci(d[0].table.b, smd.b) == 1 or buf_eq_ci(d[0].table.b, stm2.b) == 1 {
         db_set_err(db, "table sqlite_master may not be dropped")
         return 1
+    }
+    # DROP TABLE sqlite_stat1 removes the ANALYZE output (the pseudo-table
+    # exists only after ANALYZE; dropping a nonexistent one is "no such
+    # table" like any other)
+    if buf_eq_ci(d[0].table.b, s1n2.b) == 1 {
+        if db[0].stat1_exists == 0 {
+            if d[0].if_not_exists == 1 {
+                return 0
+            }
+            db_set_err(db, "no such table")
+            return 1
+        }
+        stat1_clear(db)
+        return 0
     }
     let ti: i32 = find_table_sc(db, d[0].table.b, d[0].schema)
     if ti < 0 {
@@ -1936,6 +2739,8 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         }
         gi = gi + 1
     }
+    # ANALYZE rows for the dropped table vanish (SQLite cleans sqlite_stat1)
+    stat1_remove_tbl(db, d[0].table.b)
     return 0
 }
 
@@ -2230,6 +3035,8 @@ function exec_drop_index(db: ptr<Database>, d: ptr<DropIndexStmt>) -> i32 {
         return 1
     }
     index_drop_at(db, ii)
+    # ANALYZE rows for the dropped index vanish (SQLite cleans sqlite_stat1)
+    stat1_remove_idx(db, d[0].name.b)
     return 0
 }
 
@@ -8268,6 +9075,13 @@ function pragma_table_list(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<Result
                 vi = vi - 1
             }
         }
+        # sqlite_stat1 exists once ANALYZE has run (sqlite lists it as an
+        # ordinary 3-column table; the difftest sorts these rows anyway)
+        if db[0].stat1_exists == 1 {
+            let mut s1n: array<u8, 16> = []
+            buf_set_str(s1n, 15, "sqlite_stat1")
+            r = pragma_tl_row(db, pg, res, r, "main", s1n, "table", 3, 0)
+        }
         # the sqlite_schema row (created before every user object, so it is last)
         let mut sc: array<u8, 16> = []
         buf_set_str(sc, 15, "sqlite_schema")
@@ -9480,6 +10294,15 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     }
     if s[0].kind == ST_DETACH {
         return exec_detach(db, &s[0].detach)
+    }
+    if s[0].kind == ST_VACUUM {
+        return exec_vacuum(db, &s[0].maint)
+    }
+    if s[0].kind == ST_ANALYZE {
+        return exec_analyze(db, &s[0].maint)
+    }
+    if s[0].kind == ST_REINDEX {
+        return exec_reindex(db, &s[0].maint)
     }
     if s[0].kind == ST_EXPLAIN {
         return exec_explain(db, p, s, res, nres, mode)
@@ -12540,6 +13363,14 @@ function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> 
             if db_temp_make_schema(db, p, SCHEMA_TEMP, sel.from_tables[f].b) < 0 {
                 return 1
             }
+        } elif find_table_sc(db, sel.from_tables[f].b, fsch) < 0 and
+              db[0].stat1_exists == 1 and
+              buf_eq_ci(sel.from_tables[f].b, "sqlite_stat1") == 1 {
+            # sqlite_stat1 exists only after ANALYZE; it materializes as a
+            # 3-column table of the collected stats
+            if db_temp_make_stat1(db, p) < 0 {
+                return 1
+            }
         }
         f = f + 1
     }
@@ -13071,6 +13902,10 @@ export function zero_stmt() -> Stmt {
         },
         detach: DetachStmt { name: NameBuf { b: [] } },
         spname: NameBuf { b: [] },
-        explain: ExplainStmt { query_plan: 0, inner_kind: 0 }
+        explain: ExplainStmt { query_plan: 0, inner_kind: 0 },
+        maint: MaintStmt {
+            schema: SCHEMA_ANY, has_name: 0, name: NameBuf { b: [] },
+            has_into: 0, into: NameBuf { b: [] }
+        }
     }
 }

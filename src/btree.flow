@@ -364,8 +364,10 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
         let np: i32 = pager_alloc(db)
         pg = pager_get(db, pageno)
         let mut npg: ptr<u8> = pager_get(db, np)
-        # npg's load may have evicted pg's cache slot — re-fetch before use
+        # either load may evict the other's cache slot — re-fetch both
+        # before use (the split's whole content copy depends on it)
         pg = pager_get(db, pageno)
+        npg = pager_get(db, np)
         let noff: i32 = b_off(np)
         npg[noff] = TYPE_LEAF_TABLE
         let content2: i32 = copy_cells(npg, noff, pg, off, hs, 1, mid, n)
@@ -512,6 +514,7 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
             pg = pager_get(db, pageno)
             let mut rpg: ptr<u8> = pager_get(db, rp)
             pg = pager_get(db, pageno)
+            rpg = pager_get(db, rp)
             rpg[off] = TYPE_INT_TABLE
             let rpos: i32 = build_seq(rpg, off, pg, off, hs, k, 0, m, cellA, clenA, cellB, clenB)
             b_set_content(rpg, off, rpos)
@@ -526,6 +529,7 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
             pg = pager_get(db, pageno)
             let mut npg: ptr<u8> = pager_get(db, np)
             pg = pager_get(db, pageno)
+            npg = pager_get(db, np)
             let noff: i32 = b_off(np)
             npg[noff] = TYPE_INT_TABLE
             let npos: i32 = build_seq(npg, noff, pg, off, hs, k, m + 1, nseq, cellA, clenA, cellB, clenB)
@@ -568,8 +572,9 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
         let np: i32 = pager_alloc(db)
         pg = pager_get(db, pageno)
         let mut npg: ptr<u8> = pager_get(db, np)
-        # npg's load may have evicted pg's cache slot — re-fetch before use
+        # either load may evict the other's cache slot — re-fetch both
         pg = pager_get(db, pageno)
+        npg = pager_get(db, np)
         let noff: i32 = b_off(np)
         npg[noff] = TYPE_INT_TABLE
         let right: i32 = b_right(pg, off)
@@ -621,9 +626,12 @@ export function btree_insert(db: ptr<DbFile>, root: i32, rowid: i64, rec: ptr<u8
             # sqlite_schema always keeps root page 1: move the surviving cells
             # to a new child page and convert page 1 into an interior root.
             let lp: i32 = pager_alloc(db)
-            let mut lpg: ptr<u8> = pager_get(db, lp)
-            let loff: i32 = b_off(lp)
             let mut pg1: ptr<u8> = pager_get(db, 1)
+            let mut lpg: ptr<u8> = pager_get(db, lp)
+            # either load may evict the other's cache slot — re-fetch both
+            pg1 = pager_get(db, 1)
+            lpg = pager_get(db, lp)
+            let loff: i32 = b_off(lp)
             let off1: i32 = b_off(1)
             let typ1: i32 = pg1[off1]
             let hs1: i32 = b_hs(typ1)

@@ -12,6 +12,7 @@ extern {
     function printf(fmt: string, val: i64) -> i32
     function fopen(path: string, mode: string) -> ptr<u8>
     function fclose(fp: ptr<u8>) -> i32
+    function remove(path: string) -> i32
 }
 
 # run one SELECT-bearing check; returns 1 on pass
@@ -2644,6 +2645,54 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "INSERT INTO st_persist VALUES ('x');", "strict persists across reopen")
     db_exec(dbp, "DROP TABLE st_persist;")
+
+    # ---- VACUUM / ANALYZE / REINDEX (milestone 30) ----
+    db_exec(dbp, "CREATE TABLE m30_t(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "CREATE INDEX m30_b ON m30_t(b);")
+    db_exec(dbp, "INSERT INTO m30_t VALUES (1,'x'),(2,'x'),(3,'x');")
+    db_exec(dbp, "CREATE INDEX m30_ab ON m30_t(a, b);")
+    db_exec(dbp, "ANALYZE m30_t;")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT tbl FROM sqlite_stat1 WHERE tbl = 'm30_t' LIMIT 1", "m30_t", "analyze stat1 table")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT idx FROM sqlite_stat1 WHERE tbl = 'm30_t' ORDER BY idx LIMIT 1", "m30_ab", "analyze stat1 idx first")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT idx FROM sqlite_stat1 WHERE tbl = 'm30_t' ORDER BY idx DESC LIMIT 1", "m30_b", "analyze stat1 idx last")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_stat1 WHERE tbl = 'm30_t'", 2, "analyze stat1 rows")
+    # stat values follow the "N avg" shape (2+ fields for a 1-col index)
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT instr(stat, ' ') > 0 FROM sqlite_stat1 WHERE idx = 'm30_b'", 1, "analyze stat has avg")
+    # VACUUM preserves data and keeps the file consistent
+    db.err[0] = 0
+    let mut vrc2: i32 = db_exec(dbp, "VACUUM;")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT count(*) FROM m30_t", "3", "vacuum keeps rows")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "PRAGMA integrity_check", "ok", "vacuum integrity")
+    # VACUUM INTO a fresh file (sqlite refuses existing targets)
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "VACUUM INTO 'flow_test_vac.db'", "vacuum into ok")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "VACUUM INTO 'flow_test_vac.db'", "vacuum into existing err")
+    # REINDEX all forms keep indexed lookups correct
+    db_exec(dbp, "REINDEX;")
+    db_exec(dbp, "REINDEX m30_t;")
+    db_exec(dbp, "REINDEX m30_b;")
+    db_exec(dbp, "REINDEX BINARY;")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM m30_t WHERE a = 2", "x", "reindex lookup")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "PRAGMA integrity_check", "ok", "reindex integrity")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "REINDEX nope", "reindex unknown err")
+    # VACUUM inside a transaction is an error
+    total = total + 1
+    pass = pass + run_check_err(dbp, "BEGIN; VACUUM;", "vacuum in tx err")
+    db_exec(dbp, "ROLLBACK;")
+    db_exec(dbp, "DROP TABLE m30_t;")
+    # clean up the VACUUM INTO target (persisted next to the test db)
+    remove("flow_test_vac.db")
 
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")

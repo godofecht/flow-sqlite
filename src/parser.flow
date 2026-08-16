@@ -25,7 +25,7 @@ import sqlite.ast {
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER, ST_PRAGMA, ST_ATTACH, ST_DETACH,
-    ST_EXPLAIN,
+    ST_EXPLAIN, ST_VACUUM, ST_ANALYZE, ST_REINDEX,
     JT_INNER, JT_LEFT, JT_RIGHT, JT_FULL,
     ALTER_RENAME_TABLE, ALTER_ADD_COLUMN, ALTER_RENAME_COLUMN, ALTER_DROP_COLUMN,
     OR_NONE, OR_REPLACE, OR_IGNORE, OR_ABORT, OR_FAIL, OR_ROLLBACK,
@@ -3506,8 +3506,126 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_kw(p, "DETACH") == 1 {
         return parse_detach(p, s)
     }
+    if p_kw(p, "VACUUM") == 1 {
+        return parse_vacuum(p, s)
+    }
+    if p_kw(p, "ANALYZE") == 1 {
+        return parse_analyze(p, s)
+    }
+    if p_kw(p, "REINDEX") == 1 {
+        return parse_reindex(p, s)
+    }
     p_set_err(p, "unsupported statement")
     return 0
+}
+
+# VACUUM [schema-name] [INTO 'file'] — schema must be main in sqlite; a
+# non-main schema is accepted and silently ignored by the executor (matching
+# the reference build's behavior). INTO is the compacted copy target.
+function parse_vacuum(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    p_advance(p)   # VACUUM
+    s[0].kind = ST_VACUUM
+    s[0].maint.schema = SCHEMA_ANY
+    s[0].maint.has_name = 0
+    s[0].maint.has_into = 0
+    buf_set_str(s[0].maint.name.b, 127, "")
+    buf_set_str(s[0].maint.into.b, 127, "")
+    # optional schema name (a bare word that is not INTO)
+    if p_peek(p).kind == TK_WORD and p_kw(p, "INTO") == 0 {
+        let mut nb: NameBuf = NameBuf { b: [] }
+        if p_read_name(p, nb.b, 127) == 0 {
+            return 0
+        }
+        if buf_eq_str_ci(nb.b, "main") == 1 {
+            s[0].maint.schema = SCHEMA_MAIN
+        } elif buf_eq_str_ci(nb.b, "temp") == 1 or buf_eq_str_ci(nb.b, "temporary") == 1 {
+            s[0].maint.schema = SCHEMA_TEMP
+        } else {
+            s[0].maint.schema = SCHEMA_ATTACH
+            buf_set_str(s[0].sname.b, 127, "")
+            buf_copy(s[0].sname.b, 127, nb.b, 128)
+        }
+    }
+    if p_accept_kw(p, "INTO") == 1 {
+        s[0].maint.has_into = 1
+        let t: Token = p_peek(p)
+        if t.kind != TK_STRING {
+            p_set_err(p, "expected a string literal")
+            return 0
+        }
+        let fv: Value = string_literal_value(p, &t)
+        buf_set_str(s[0].maint.into.b, 127, "")
+        buf_copy(s[0].maint.into.b, 127, fv.txt, fv.tlen)
+        p_advance(p)
+    }
+    if p_at_end(p) == 0 and p_op(p, ";") == 0 {
+        p_set_err(p, "syntax error")
+        return 0
+    }
+    return 1
+}
+
+# ANALYZE [schema.]name? — the name is a table, an index, or a schema
+# (ANALYZE main analyzes the whole main schema). A single unqualified name
+# is left schema-ANY for the executor to resolve against tables, indexes,
+# and schema names.
+function parse_analyze(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    return parse_maint_name(p, s, ST_ANALYZE)
+}
+
+# REINDEX [schema.]name? — the name is an index, a table, or a collation
+function parse_reindex(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    return parse_maint_name(p, s, ST_REINDEX)
+}
+
+function parse_maint_name(p: ptr<Parser>, s: ptr<Stmt>, kind: i32) -> i32 {
+    p_advance(p)   # ANALYZE / REINDEX
+    s[0].kind = kind
+    s[0].maint.schema = SCHEMA_ANY
+    s[0].maint.has_name = 0
+    s[0].maint.has_into = 0
+    buf_set_str(s[0].maint.name.b, 127, "")
+    buf_set_str(s[0].maint.into.b, 127, "")
+    if p_at_end(p) == 1 or p_op(p, ";") == 1 {
+        return 1   # bare ANALYZE / REINDEX
+    }
+    if p_peek(p).kind != TK_WORD {
+        p_set_err(p, "syntax error")
+        return 0
+    }
+    let mut nb1: NameBuf = NameBuf { b: [] }
+    if p_read_name(p, nb1.b, 127) == 0 {
+        return 0
+    }
+    if p_accept_op(p, ".") == 1 {
+        # schema.name: pin the schema code now (the raw name for attach)
+        if buf_eq_str_ci(nb1.b, "main") == 1 {
+            s[0].maint.schema = SCHEMA_MAIN
+        } elif buf_eq_str_ci(nb1.b, "temp") == 1 or buf_eq_str_ci(nb1.b, "temporary") == 1 {
+            s[0].maint.schema = SCHEMA_TEMP
+        } else {
+            s[0].maint.schema = SCHEMA_ATTACH
+            buf_set_str(s[0].sname.b, 127, "")
+            buf_copy(s[0].sname.b, 127, nb1.b, 128)
+        }
+        if p_peek(p).kind != TK_WORD {
+            p_set_err(p, "syntax error")
+            return 0
+        }
+        if p_read_name(p, s[0].maint.name.b, 127) == 0 {
+            return 0
+        }
+        s[0].maint.has_name = 1
+    } else {
+        buf_set_str(s[0].maint.name.b, 127, "")
+        buf_copy(s[0].maint.name.b, 127, nb1.b, 128)
+        s[0].maint.has_name = 1
+    }
+    if p_at_end(p) == 0 and p_op(p, ";") == 0 {
+        p_set_err(p, "syntax error")
+        return 0
+    }
+    return 1
 }
 
 # SAVEPOINT name / RELEASE [SAVEPOINT] name / ROLLBACK TO [SAVEPOINT] name

@@ -37,6 +37,7 @@ export const SZ_VIEW: i64 = 160
 export const SZ_TRIGGER: i64 = 296   # 288 + temp flag (8 with alignment)
 export const SZ_ATTACH: i64 = 132216 # NameBuf (128) + DbFile (132088)
 export const SZ_RBUF: i64 = 16
+export const SZ_STATROW: i64 = 384  # three NameBufs (tbl, idx, stat)
 
 export function winspecarr_grow(a: ptr<ptr<WinSpec> >, cap: ptr<i32>, need: i32) {
     if need <= cap[0] {

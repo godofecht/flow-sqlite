@@ -237,6 +237,9 @@ export function pager_open(db: ptr<DbFile>, path: string, fresh: i32) -> i32 {
     db[0].ok = 1
     db[0].ncache = NCACHE
     db[0].next_slot = 0
+    # a reopen (VACUUM's in-place swap, db_close) must not serve pages
+    # cached from the previous file contents — invalidate the whole cache
+    pager_invalidate(db)
     db[0].freelist = 0
     db[0].nfree = 0
     db[0].cookie = 0
