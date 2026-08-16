@@ -535,7 +535,10 @@ function idx_ins(db: ptr<DbFile>, pageno: i32, key: ptr<u8>, klen: i32, sp: ptr<
         let np: i32 = pager_alloc(db)
         pg = pager_get(db, pageno)
         let mut npg: ptr<u8> = pager_get(db, np)
+        # either load may evict the other's cache slot — re-fetch both
+        # before use (the split's whole content copy depends on it)
         pg = pager_get(db, pageno)
+        npg = pager_get(db, np)
         let noff: i32 = 0
         npg[noff] = ITYPE_LEAF
         let content2: i32 = i_copy_cells(npg, noff, pg, off, hs, 1, mid, n)
@@ -679,12 +682,29 @@ function idx_ins(db: ptr<DbFile>, pageno: i32, key: ptr<u8>, klen: i32, sp: ptr<
                 m_klen = iint_key_copy(pg, off, m - 1, m_key, 700)
             }
             let old_right: i32 = i_right(pg, off)
+            # The upper half is built from pg, so it MUST be built before the
+            # memmove below replaces pg's content with the lower half. The
+            # index tree hits this path on every mid-tree key insert.
+            let np: i32 = pager_alloc(db)
+            pg = pager_get(db, pageno)
+            let mut npg: ptr<u8> = pager_get(db, np)
+            # either load may evict the other's cache slot — re-fetch both
+            pg = pager_get(db, pageno)
+            npg = pager_get(db, np)
+            let noff: i32 = 0
+            npg[noff] = ITYPE_INT
+            let npos: i32 = i_build_seq(npg, noff, pg, off, hs, k, m + 1, nseq, cellA, clenA, cellB, clenB)
+            i_set_content(npg, noff, npos)
+            i_set_right(npg, noff, old_right)
+            pager_dirty(db, np)
             # scratch page R mirrors the old page's layout so its content
             # region can be copied straight into the old page
             let rp: i32 = pager_alloc(db)
             pg = pager_get(db, pageno)
             let mut rpg: ptr<u8> = pager_get(db, rp)
+            # either load may evict the other's cache slot — re-fetch both
             pg = pager_get(db, pageno)
+            rpg = pager_get(db, rp)
             rpg[off] = ITYPE_INT
             let rpos: i32 = i_build_seq(rpg, off, pg, off, hs, k, 0, m, cellA, clenA, cellB, clenB)
             i_set_content(rpg, off, rpos)
@@ -694,17 +714,6 @@ function idx_ins(db: ptr<DbFile>, pageno: i32, key: ptr<u8>, klen: i32, sp: ptr<
             pager_dirty(db, pageno)
             i_set_right(pg, off, m_child)
             pager_free(db, rp)
-            # upper half in a fresh page
-            let np: i32 = pager_alloc(db)
-            pg = pager_get(db, pageno)
-            let mut npg: ptr<u8> = pager_get(db, np)
-            pg = pager_get(db, pageno)
-            let noff: i32 = 0
-            npg[noff] = ITYPE_INT
-            let npos: i32 = i_build_seq(npg, noff, pg, off, hs, k, m + 1, nseq, cellA, clenA, cellB, clenB)
-            i_set_content(npg, noff, npos)
-            i_set_right(npg, noff, old_right)
-            pager_dirty(db, np)
             sp[0].did = 1
             sp[0].pg = np
             i_key_copy(sp[0].key, m_key, 700)
@@ -741,7 +750,9 @@ function idx_ins(db: ptr<DbFile>, pageno: i32, key: ptr<u8>, klen: i32, sp: ptr<
         let np: i32 = pager_alloc(db)
         pg = pager_get(db, pageno)
         let mut npg: ptr<u8> = pager_get(db, np)
+        # either load may evict the other's cache slot — re-fetch both
         pg = pager_get(db, pageno)
+        npg = pager_get(db, np)
         let noff: i32 = 0
         npg[noff] = ITYPE_INT
         let right: i32 = i_right(pg, off)
@@ -894,6 +905,10 @@ export function idx_free_pages(db: ptr<DbFile>, pageno: i32) {
         while i < n {
             let child: i32 = iint_child(pg, 0, i)
             idx_free_pages(db, child)
+            # the recursive walk loads child pages through the pager, which
+            # may have evicted this page's cache slot — re-fetch before the
+            # next child read (same stale-pointer discipline as btree)
+            pg = pager_get(db, pageno)
             i = i + 1
         }
         idx_free_pages(db, i_right(pg, 0))

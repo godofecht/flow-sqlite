@@ -21,7 +21,7 @@ import sqlite.pager {
 import sqlite.record { record_encode, record_decode, get_varint }
 import sqlite.btree {
     BtreeCursor, btree_first, btree_next, btree_cur_valid, btree_cur_key,
-    btree_cur_payload, btree_insert, btree_delete, btree_free_pages
+    btree_cur_payload, btree_insert, btree_delete, btree_find, btree_free_pages
 }
 import sqlite.tokenizer {
     tokenize, tok_is_op, tok_kind,
@@ -185,6 +185,16 @@ export function db_load_catalog(db: ptr<Database>, file: ptr<DbFile>, schema: i3
             lr = load_stat1(db, vals, nv)
         }
             if lr != 0 {
+                mem_free(vals as ptr<void>)
+                return 1
+            }
+            if rid >= seq {
+                seq = rid + 1
+            }
+        } elif nv == 4 and vals[0].t == TYPE_TEXT and vals[0].tlen == 5 and vals[0].txt[0] == 115 {
+            # "stat1" row records (one per stat row, ANALYZE output)
+            let mut lr2: i32 = load_stat1(db, vals, nv)
+            if lr2 != 0 {
                 mem_free(vals as ptr<void>)
                 return 1
             }
@@ -819,57 +829,61 @@ function vacuum_write_all(db: ptr<Database>, nf: ptr<DbFile>) -> i32 {
     return 0
 }
 
-# serialize the sqlite_stat1 rows as a catalog record ["stat1", nrows,
-# (tbl, idx, stat)*n]. With nf non-null this writes into a fresh file at
-# rowid seq (VACUUM); with nf null it replaces the live main schema's record
-# (creating it if absent). Returns 0 on success.
+# serialize the sqlite_stat1 rows as one small catalog record per row:
+# ["stat1", tbl, idx, stat] each, mirroring sqlite's sqlite_stat1 layout.
+# One record per row keeps every record far below a b-tree cell's capacity
+# (there are no overflow pages): a single packed record of all stats grows
+# past a page once the schema has ~200 tables+indexes and ANALYZE failed
+# with "schema write failed". With nf non-null this writes into a fresh
+# file at rowids seq.. (VACUUM); with nf null it replaces the live main
+# schema's records (creating them if absent). Returns 0 on success.
 function stat1_write_record(db: ptr<Database>, nf: ptr<DbFile>, seq: i64) -> i32 {
     if db[0].stats_count == 0 and db[0].stat1_exists == 0 {
         return 0
     }
-    let n: i32 = db[0].stats_count
-    let nv: i32 = 2 + 3 * n
-    let mut sv: ptr<Value> = valarr_alloc(nv)
-    let mut sb: array<u8, 8> = []
-    buf_set_str(sb, 7, "stat1")
-    sv[0] = v_text(sb, 0, 5)
-    sv[1] = v_int(n as i64)
+    let mut f: ptr<DbFile> = nf
+    let mut rid: i64 = seq
+    if nf == null {
+        f = db_schema_file(db, SCHEMA_MAIN)
+        # drop every existing stat1 record (one per row now)
+        while stat1_catalog_rowid(db, f) == 1 {
+            btree_delete(f, 1, db[0].stat1_rid)
+        }
+        let mut sp: ptr<i64> = db_schema_seq(db, SCHEMA_MAIN)
+        rid = sp[0]
+    }
     let mut i: i32 = 0
-    while i < n {
+    while i < db[0].stats_count {
+        let mut sv: ptr<Value> = valarr_alloc(4)
+        let mut sb: array<u8, 8> = []
+        buf_set_str(sb, 7, "stat1")
+        sv[0] = v_text(sb, 0, 5)
         let tl: i32 = buf_len(db[0].stats[i].tbl.b)
-        sv[2 + 3 * i] = v_text(db[0].stats[i].tbl.b, 0, tl)
+        sv[1] = v_text(db[0].stats[i].tbl.b, 0, tl)
         let il: i32 = buf_len(db[0].stats[i].idx.b)
-        sv[3 + 3 * i] = v_text(db[0].stats[i].idx.b, 0, il)
+        sv[2] = v_text(db[0].stats[i].idx.b, 0, il)
         let sl: i32 = buf_len(db[0].stats[i].stat.b)
-        sv[4 + 3 * i] = v_text(db[0].stats[i].stat.b, 0, sl)
+        sv[3] = v_text(db[0].stats[i].stat.b, 0, sl)
+        let mut srec: array<u8, 1024> = []
+        let slen: i32 = record_encode(sv, 4, srec, 1024)
+        mem_free(sv as ptr<void>)
+        if slen < 0 {
+            db_set_err(db, "schema record too large")
+            return 1
+        }
+        let sr: i32 = btree_insert(f, 1, rid, srec, slen)
+        if sr < 0 {
+            db_set_err(db, "schema write failed")
+            return 1
+        }
+        rid = rid + 1
         i = i + 1
     }
-    let mut srec: array<u8, 8192> = []
-    let slen: i32 = record_encode(sv, nv, srec, 8192)
-    mem_free(sv as ptr<void>)
-    if slen < 0 {
-        db_set_err(db, "schema record too large")
-        return 1
-    }
-    let mut rid: i64 = seq
-    let mut f: ptr<DbFile> = null
-    if nf != null {
-        f = nf
-    } else {
-        f = db_schema_file(db, SCHEMA_MAIN)
-        if stat1_catalog_rowid(db, f) == 1 {
-            rid = db[0].stat1_rid
-            btree_delete(f, 1, rid)
-        } else {
-            let mut sp: ptr<i64> = db_schema_seq(db, SCHEMA_MAIN)
-            rid = sp[0]
-            sp[0] = sp[0] + 1
+    if nf == null {
+        let mut sp2: ptr<i64> = db_schema_seq(db, SCHEMA_MAIN)
+        if rid > sp2[0] {
+            sp2[0] = rid
         }
-    }
-    let sr: i32 = btree_insert(f, 1, rid, srec, slen)
-    if sr < 0 {
-        db_set_err(db, "schema write failed")
-        return 1
     }
     return 0
 }
@@ -1594,30 +1608,22 @@ function load_table(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
     return 0
 }
 
-# load the sqlite_stat1 catalog record (ANALYZE output, main schema only):
-# ["stat1", INT nrows, then per row TEXT tbl, TEXT idx, TEXT stat]. Only
-# loads when the db has no stats yet (a stray duplicate is ignored).
+# load one sqlite_stat1 catalog record (ANALYZE output, main schema only):
+# ["stat1", TEXT tbl, TEXT idx, TEXT stat] — one record per stat row.
+# Multiple records accumulate; ANALYZE rewrites them all.
 function load_stat1(db: ptr<Database>, vals: ptr<Value>, nv: i32) -> i32 {
-    if db[0].stats_count > 0 {
-        return 0
-    }
-    db[0].stat1_exists = 1
-    let n: i32 = vals[1].i as i32
-    if n < 0 or n > 4096 or nv < 2 + 3 * n {
+    if nv < 4 {
         return 1
     }
-    let mut i: i32 = 0
-    while i < n {
-        statarr_grow(db, db[0].stats_count + 1)
-        buf_set_str(db[0].stats[db[0].stats_count].tbl.b, 127, "")
-        buf_copy(db[0].stats[db[0].stats_count].tbl.b, 127, vals[2 + 3 * i].txt, vals[2 + 3 * i].tlen)
-        buf_set_str(db[0].stats[db[0].stats_count].idx.b, 127, "")
-        buf_copy(db[0].stats[db[0].stats_count].idx.b, 127, vals[3 + 3 * i].txt, vals[3 + 3 * i].tlen)
-        buf_set_str(db[0].stats[db[0].stats_count].stat.b, 127, "")
-        buf_copy(db[0].stats[db[0].stats_count].stat.b, 127, vals[4 + 3 * i].txt, vals[4 + 3 * i].tlen)
-        db[0].stats_count = db[0].stats_count + 1
-        i = i + 1
-    }
+    db[0].stat1_exists = 1
+    statarr_grow(db, db[0].stats_count + 1)
+    buf_set_str(db[0].stats[db[0].stats_count].tbl.b, 127, "")
+    buf_copy(db[0].stats[db[0].stats_count].tbl.b, 127, vals[1].txt, vals[1].tlen)
+    buf_set_str(db[0].stats[db[0].stats_count].idx.b, 127, "")
+    buf_copy(db[0].stats[db[0].stats_count].idx.b, 127, vals[2].txt, vals[2].tlen)
+    buf_set_str(db[0].stats[db[0].stats_count].stat.b, 127, "")
+    buf_copy(db[0].stats[db[0].stats_count].stat.b, 127, vals[3].txt, vals[3].tlen)
+    db[0].stats_count = db[0].stats_count + 1
     return 0
 }
 
@@ -3129,26 +3135,76 @@ function idx_cols_equal(db: ptr<Database>, ii: i32, a: Row, b: Row) -> i32 {
 # a unique-index key match); returns the row's index or -1. On a hit, *ckind
 # is 0 (rowid) or 1 (unique index) and *cii is the index (or -1 for rowid).
 function find_conflict(db: ptr<Database>, ti: i32, row: Row, ckind: ptr<i32>, cii: ptr<i32>) -> i32 {
-    let mut r2: i32 = 0
-    while r2 < db[0].tables[ti].row_count {
-        if db[0].tables[ti].rows[r2].rowid == row.rowid {
-            ckind[0] = 0
-            cii[0] = 0 - 1
-            return r2
+    # fast path: the b-trees answer uniqueness in O(depth), not O(row_count)
+    # — the old linear scans made bulk INSERTs quadratic (100k monotonic
+    # rowids = ~5 billion comparisons). The index b-trees mirror every row
+    # (db_insert_row / idx_maintain_insert write them before the in-memory
+    # array), so a miss here is authoritative. Only on a HIT do we fall back
+    # to the linear scan, because the caller needs the existing row's index
+    # for conflict resolution and hits are rare in practice. Temp tables
+    # (rootpage 0) have no b-tree and keep the linear scan.
+    if db[0].tables[ti].rootpage != 0 {
+        let mut f: ptr<DbFile> = db_schema_file(db, db[0].tables[ti].schema)
+        if btree_find(f, db[0].tables[ti].rootpage, row.rowid) == 1 {
+            let mut r2: i32 = 0
+            while r2 < db[0].tables[ti].row_count {
+                if db[0].tables[ti].rows[r2].rowid == row.rowid {
+                    ckind[0] = 0
+                    cii[0] = 0 - 1
+                    return r2
+                }
+                r2 = r2 + 1
+            }
         }
-        r2 = r2 + 1
+    } else {
+        let mut r2b: i32 = 0
+        while r2b < db[0].tables[ti].row_count {
+            if db[0].tables[ti].rows[r2b].rowid == row.rowid {
+                ckind[0] = 0
+                cii[0] = 0 - 1
+                return r2b
+            }
+            r2b = r2b + 1
+        }
     }
     let mut ki: i32 = 0
     while ki < db[0].index_count {
         if buf_eq_ci(db[0].indexes[ki].table.b, db[0].tables[ti].name.b) == 1 and db[0].indexes[ki].unique == 1 and idx_cols_have_null(db, ki, row) == 0 {
-            let mut r3: i32 = 0
-            while r3 < db[0].tables[ti].row_count {
-                if idx_cols_equal(db, ki, row, db[0].tables[ti].rows[r3]) == 1 {
-                    ckind[0] = 1
-                    cii[0] = ki
-                    return r3
+            if db[0].indexes[ki].rootpage == 0 {
+                # temp index: no b-tree, linear scan (unchanged)
+                let mut r3t: i32 = 0
+                while r3t < db[0].tables[ti].row_count {
+                    if idx_cols_equal(db, ki, row, db[0].tables[ti].rows[r3t]) == 1 {
+                        ckind[0] = 1
+                        cii[0] = ki
+                        return r3t
+                    }
+                    r3t = r3t + 1
                 }
-                r3 = r3 + 1
+            } else {
+                # b-tree point lookup on the index columns (same probe as
+                # idx_maintain_insert); on a hit, scan for the row index
+                let mut f2: ptr<DbFile> = db_schema_file(db, db[0].indexes[ki].schema)
+                let mut pref: array<u8, 700> = []
+                let plen: i32 = idx_cols_key(db, ki, row, pref, 700)
+                let mut cur: IdxCursor = IdxCursor { stk: [], depth: 0 }
+                idx_seek(f2, db[0].indexes[ki].rootpage, pref, plen, &cur)
+                if idx_cur_valid(&cur) == 1 {
+                    let mut ek: array<u8, 700> = []
+                    let mut elen: i32 = 0
+                    idx_cur_key(f2, &cur, ek, 700, &elen)
+                    if ikey_prefix(ek, elen, pref, plen) == 1 {
+                        let mut r3: i32 = 0
+                        while r3 < db[0].tables[ti].row_count {
+                            if idx_cols_equal(db, ki, row, db[0].tables[ti].rows[r3]) == 1 {
+                                ckind[0] = 1
+                                cii[0] = ki
+                                return r3
+                            }
+                            r3 = r3 + 1
+                        }
+                    }
+                }
             }
         }
         ki = ki + 1
@@ -11605,7 +11661,11 @@ function fold_newold(p: ptr<Parser>, db: ptr<Database>, ti: i32, eidx: i32, has_
             return 0   # not a NEW/OLD reference
         }
         if present == 0 {
-            db_set_err(db, "no such column: " + tname + "." + e.colname.b)
+            # bind the buffers to strings before concatenating (direct
+            # array-in-concat mis-formats them as %g and reads a dead temp)
+            let ts: string = tname
+            let cs: string = e.colname.b
+            db_set_err(db, "no such column: " + ts + "." + cs)
             return 1
         }
         let mut ridx: array<u8, 8> = []
@@ -11633,7 +11693,9 @@ function fold_newold(p: ptr<Parser>, db: ptr<Database>, ti: i32, eidx: i32, has_
                 }
                 k = k + 1
             }
-            db_set_err(db, "no such column: " + tname + "." + e.colname.b)
+            let ts2: string = tname
+            let cs2: string = e.colname.b
+            db_set_err(db, "no such column: " + ts2 + "." + cs2)
             return 1
         }
         # view trigger validation: fold to a literal placeholder
@@ -11997,11 +12059,13 @@ function exec_create_trigger(db: ptr<Database>, t: ptr<TriggerStmt>) -> i32 {
         return 1
     }
     if t[0].timing == TRG_INSTEAD and ti >= 0 {
-        db_set_err(db, "cannot create INSTEAD OF trigger on table: " + t[0].table.b)
+        let tb1: string = t[0].table.b
+        db_set_err(db, "cannot create INSTEAD OF trigger on table: " + tb1)
         return 1
     }
     if t[0].timing != TRG_INSTEAD and is_view >= 0 {
-        db_set_err(db, "cannot create trigger on view: " + t[0].table.b)
+        let tb2: string = t[0].table.b
+        db_set_err(db, "cannot create trigger on view: " + tb2)
         return 1
     }
     # NEW/OLD availability by event
@@ -12200,7 +12264,8 @@ function view_has_instead(db: ptr<Database>, name: ptr<u8>, event: i32) -> i32 {
 # never modified).
 function exec_insert_view(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>) -> i32 {
     if view_has_instead(db, ins[0].table.b, TRG_EV_INSERT) == 0 {
-        db_set_err(db, "cannot modify " + ins[0].table.b + " because it is a view")
+        let ib3: string = ins[0].table.b
+        db_set_err(db, "cannot modify " + ib3 + " because it is a view")
         return 1
     }
     if materialize_view(db, p, ins[0].table.b) != 0 {
@@ -12296,7 +12361,8 @@ function exec_insert_view(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt
 # run the trigger with OLD = the row and NEW = the row after the SET list.
 function exec_update_view(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>) -> i32 {
     if view_has_instead(db, u[0].table.b, TRG_EV_UPDATE) == 0 {
-        db_set_err(db, "cannot modify " + u[0].table.b + " because it is a view")
+        let ub3: string = u[0].table.b
+        db_set_err(db, "cannot modify " + ub3 + " because it is a view")
         return 1
     }
     if materialize_view(db, p, u[0].table.b) != 0 {
@@ -12369,7 +12435,8 @@ function exec_update_view(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>)
 # run the trigger with OLD = the row.
 function exec_delete_view(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>) -> i32 {
     if view_has_instead(db, d[0].table.b, TRG_EV_DELETE) == 0 {
-        db_set_err(db, "cannot modify " + d[0].table.b + " because it is a view")
+        let db3: string = d[0].table.b
+        db_set_err(db, "cannot modify " + db3 + " because it is a view")
         return 1
     }
     if materialize_view(db, p, d[0].table.b) != 0 {

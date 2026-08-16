@@ -1,17 +1,27 @@
 # repl.flow — interactive sqlite3-style shell
 # Reads SQL from stdin and executes it against the persistent engine
 # (tables survive across runs in repl.db).
+#
+# The line buffer is a 4 MiB heap block, not a stack array: the flow
+# runtime's fiber stack is only 64 KiB, and the point of a big buffer is
+# multi-statement lines (a line may hold several INSERTs or a whole
+# BEGIN..COMMIT batch). db_exec_p runs every statement in the string, so
+# line-count overhead scales with the script, not with each statement.
 
 import sqlite.dbtypes { Database }
 import sqlite.engine { db_open, db_close, db_exec_p }
 import sqlite.parser { Parser, new_parser, parser_free }
 import sqlite.value { buf_set_str, buf_copy }
+import sqlite.dynarr { mem_free }
 
 extern {
     function printf(fmt: string, val: i64) -> i32
     function getchar() -> i32
     function strcmp(a: string, b: string) -> i32
+    function malloc(size: i64) -> ptr<void>
 }
+
+export const LINE_CAP: i32 = 4194304
 
 function read_line(buf: ptr<u8>, cap: i32) -> i32 {
     let mut i: i32 = 0
@@ -50,15 +60,15 @@ function main() -> i32 {
     # one parser for the whole session: db_exec_p resets and reuses its
     # token/expr pools instead of malloc+zeroing ~62 KB per statement
     let mut p: Parser = new_parser()
+    let linebuf: ptr<u8> = malloc(LINE_CAP as i64) as ptr<u8>
     printf("%s\n", "flow-sqlite shell (persistent repl.db) — type SQL, Ctrl-D to exit")
     while true {
         printf("%s", "sqlite> ")
-        let mut linebuf: array<u8, 4096> = []
-        let n: i32 = read_line(linebuf, 4096)
+        let n: i32 = read_line(linebuf, LINE_CAP)
         if n < 0 {
             break
         }
-        let sql: string = linebuf
+        let sql: string = linebuf as string
         if strcmp(sql, ".exit") == 0 or strcmp(sql, ".quit") == 0 {
             break
         }
@@ -73,6 +83,7 @@ function main() -> i32 {
     }
     parser_free(&p)
     db_close(dbp)
+    mem_free(linebuf as ptr<void>)
     printf("%s\n", "bye")
     return 0
 }

@@ -26,6 +26,8 @@ import sqlite.record { put_varint, get_varint }
 
 extern {
     function memmove(dst: ptr<u8>, src: ptr<u8>, n: i64) -> ptr<u8>
+    function malloc(size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
 }
 
 const TYPE_LEAF_TABLE: i32 = 13
@@ -344,11 +346,18 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
             b_err(db, "UNIQUE constraint failed: rowid")
             return 1
         }
-        let mut cell: array<u8, 1100> = []
-        let clen: i32 = leaf_cell_build(cell, 1100, rowid, rec, rec_len)
+        # the cell holds the whole record (payload + 2 varints), so its
+        # scratch buffer must grow with rec_len — a fixed 1100-byte stack
+        # array silently truncated big records (e.g. ANALYZE's stat1 record
+        # for 200+ tables), corrupting the cell and eventually failing with
+        # "schema write failed". Records still must fit one page (no
+        # overflow-page support), which the split logic enforces.
+        let mut cell: ptr<u8> = malloc((rec_len + 16) as i64) as ptr<u8>
+        let clen: i32 = leaf_cell_build(cell, rec_len + 16, rowid, rec, rec_len)
         let content: i32 = b_content(pg, off)
         if content - clen >= off + hs + 2 * (n + 1) + 2 {
             let r: i32 = insert_cell(pg, off, hs, k, cell, clen, n)
+            free(cell as ptr<void>)
             if r != 0 {
                 b_err(db, "page overflow")
                 return 1
@@ -401,6 +410,7 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
                 k2 = k2 + 1
             }
             let r: i32 = insert_cell(pg, off, hs, k2, cell, clen, n2)
+            free(cell as ptr<void>)
             if r != 0 {
                 b_err(db, "page overflow")
                 return 1
@@ -419,6 +429,7 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
                 k3 = k3 + 1
             }
             let r: i32 = insert_cell(npg, noff, hs, k3, cell, clen, n3)
+            free(cell as ptr<void>)
             if r != 0 {
                 b_err(db, "page overflow")
                 return 1
@@ -508,6 +519,22 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
                 interior_cell_key(pg, off, m - 1, &m_key)
             }
             let old_right: i32 = b_right(pg, off)
+            # The upper half is built from pg, so it MUST be built before the
+            # memmove below replaces pg's content with the lower half. For
+            # tables this path is normally dead (monotonic rowids always take
+            # the right-most-child branch), but out-of-order rowid inserts or
+            # a future balance algorithm would corrupt otherwise.
+            let np: i32 = pager_alloc(db)
+            pg = pager_get(db, pageno)
+            let mut npg: ptr<u8> = pager_get(db, np)
+            pg = pager_get(db, pageno)
+            npg = pager_get(db, np)
+            let noff: i32 = b_off(np)
+            npg[noff] = TYPE_INT_TABLE
+            let npos: i32 = build_seq(npg, noff, pg, off, hs, k, m + 1, nseq, cellA, clenA, cellB, clenB)
+            b_set_content(npg, noff, npos)
+            b_set_right(npg, noff, old_right)
+            pager_dirty(db, np)
             # scratch page R mirrors the old page's layout (same b_off) so
             # its content region can be copied straight into the old page
             let rp: i32 = pager_alloc(db)
@@ -524,18 +551,6 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
             pager_dirty(db, pageno)
             b_set_right(pg, off, m_child)
             pager_free(db, rp)
-            # upper half in a fresh page
-            let np: i32 = pager_alloc(db)
-            pg = pager_get(db, pageno)
-            let mut npg: ptr<u8> = pager_get(db, np)
-            pg = pager_get(db, pageno)
-            npg = pager_get(db, np)
-            let noff: i32 = b_off(np)
-            npg[noff] = TYPE_INT_TABLE
-            let npos: i32 = build_seq(npg, noff, pg, off, hs, k, m + 1, nseq, cellA, clenA, cellB, clenB)
-            b_set_content(npg, noff, npos)
-            b_set_right(npg, noff, old_right)
-            pager_dirty(db, np)
             sp[0].did = 1
             sp[0].pg = np
             sp[0].key = m_key
@@ -753,6 +768,52 @@ export function btree_delete(db: ptr<DbFile>, root: i32, rowid: i64) -> i32 {
     return 1
 }
 
+# point lookup: does a row with this rowid exist? O(depth) walk (the leaf
+# scan stops at the first key >= rowid, and the interior descent matches
+# btree_ins / btree_delete exactly). Returns 1 if found, 0 if not.
+export function btree_find(db: ptr<DbFile>, root: i32, rowid: i64) -> i32 {
+    let mut pageno: i32 = root
+    while true {
+        let pg: ptr<u8> = pager_get(db, pageno)
+        let off: i32 = b_off(pageno)
+        let typ: i32 = pg[off]
+        if typ == TYPE_INT_TABLE {
+            let n: i32 = b_count(pg, off)
+            let mut child: i32 = -1
+            let mut k: i32 = 0
+            while k < n {
+                let mut kk: i64 = 0
+                interior_cell_key(pg, off, k, &kk)
+                if rowid <= kk {
+                    child = rd32(pg, b_ptr(pg, off, 12, k))
+                    break
+                }
+                k = k + 1
+            }
+            if child < 0 {
+                child = b_right(pg, off)
+            }
+            pageno = child
+        } else {
+            let n: i32 = b_count(pg, off)
+            let mut i: i32 = 0
+            while i < n {
+                let mut kk: i64 = 0
+                leaf_cell_key(pg, off, i, &kk)
+                if kk == rowid {
+                    return 1
+                }
+                if kk > rowid {
+                    return 0
+                }
+                i = i + 1
+            }
+            return 0
+        }
+    }
+    return 0
+}
+
 # Free every page of the tree (used by DROP TABLE).
 export function btree_free_pages(db: ptr<DbFile>, pageno: i32) {
     let pg: ptr<u8> = pager_get(db, pageno)
@@ -765,6 +826,11 @@ export function btree_free_pages(db: ptr<DbFile>, pageno: i32) {
         while i < n {
             let child: i32 = rd32(pg, b_ptr(pg, off, hs, i))
             btree_free_pages(db, child)
+            # the recursive walk loads child pages through the pager, which
+            # may have evicted this page's cache slot — re-fetch before the
+            # next child read (otherwise stale pointers make the walk miss
+            # pages, leaving them as orphaned "never used" pages)
+            pg = pager_get(db, pageno)
             i = i + 1
         }
         btree_free_pages(db, b_right(pg, off))

@@ -100,14 +100,86 @@ def nstatements(sql: str) -> int:
     return n
 
 
+def gen_deepsplit(rows: int = 100_000, batch: int = 40,
+                  per_line: int = 8) -> (str, int):
+    """Synthetic deep-split workload: one table, `rows` padded rows inserted
+    in rowid order, then VACUUM. Ascending INTEGER PRIMARY KEY inserts always
+    land on the right-most leaf, so a tree this size (with a ~40-byte text
+    column forcing many rows per page) grows deep enough to split the root
+    several times — the workload the corpus scripts never reach.
+
+    The inserts are wrapped in BEGIN/COMMIT so both engines pay one journal
+    transaction instead of a per-statement fsync (how a real bulk load
+    drives the engine), and several INSERT statements are packed per line:
+    the REPL's line buffer is 4 MiB and db_exec_p runs every statement in a
+    string, so line-loop overhead is amortized away and the benchmark times
+    engine work. Rows go in as multi-row VALUES INSERTs of `batch` tuples
+    each. Returns (sql, nstatements)."""
+    pad = "'abcdefghijklmnopqrstuvwxyz0123456789'"
+    ninsert = rows // batch + (1 if rows % batch else 0)
+    lines = ["CREATE TABLE big(n INTEGER PRIMARY KEY, pad TEXT);", "BEGIN;"]
+    stmts = []
+    for start in range(0, rows, batch):
+        end = min(start + batch, rows)
+        tuples = ",".join(
+            "(%d, %s)" % (n, pad) for n in range(start, end))
+        stmts.append("INSERT INTO big VALUES %s;" % tuples)
+        if len(stmts) == per_line:
+            lines.append(" ".join(stmts))
+            stmts = []
+    if stmts:
+        lines.append(" ".join(stmts))
+    # COMMIT and VACUUM must be separate: sqlite forbids VACUUM inside a
+    # transaction, and the commit is what flushes the journal
+    lines.append("COMMIT;")
+    lines.append("VACUUM;")
+    nstmt = 1 + 1 + ninsert + 1 + 1  # CREATE + BEGIN + inserts + COMMIT + VACUUM
+    return "\n".join(lines) + "\n", nstmt
+
+
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=9, help="timed runs per engine per script")
     ap.add_argument("--quick", action="store_true", help="only scripts under 200 statements")
+    ap.add_argument("--workload", choices=["deepsplit"],
+                    help="synthetic workload instead of the corpus")
+    ap.add_argument("--rows", type=int, default=100_000,
+                    help="rows for --workload deepsplit")
     ap.add_argument("scripts", nargs="*")
     args = ap.parse_args(argv)
 
     ensure_built()
+    if args.workload == "deepsplit":
+        sql, ns = gen_deepsplit(args.rows)
+        name = "deepsplit_%dk" % (args.rows // 1000)
+        nlines = len(sql.splitlines())
+        print("workload %s: %d statements (%d rows + VACUUM) in %d lines, "
+              "BEGIN/COMMIT batched" % (name, ns, args.rows, nlines))
+        print("-" * 92)
+        print("%-30s %8s %8s %7s | %8s %8s %7s" % (
+            "script", "flow ms", "sqlite ms", "ratio",
+            "f/stmt", "s/stmt", "ratio"))
+        print("-" * 92)
+        sq_dir = tempfile.mkdtemp(prefix="sqbm-")
+        s0 = timed(run_sqlite, b"", os.path.join(sq_dir, "b.db"), reps=args.reps)
+        f0 = timed(run_flow, b"", tempfile.mkdtemp(prefix="flowbm-"), reps=args.reps)
+        wd = tempfile.mkdtemp(prefix="flowbm-")
+        flow = timed(run_flow, sql.encode(), wd, reps=args.reps)
+        sq = timed(run_sqlite, sql.encode(), os.path.join(sq_dir, "s.db"), reps=args.reps)
+        s1 = timed(run_sqlite, b"", os.path.join(sq_dir, "b.db"), reps=args.reps)
+        f1 = timed(run_flow, b"", tempfile.mkdtemp(prefix="flowbm-"), reps=args.reps)
+        flow = max(flow - (f0 + f1) / 2.0, 0.0)
+        sq = max(sq - (s0 + s1) / 2.0, 0.0)
+        ratio = flow / sq if sq > 0 else float("inf")
+        f_s = flow / ns
+        s_s = sq / ns
+        print("%s%-29s %8.2f %8.2f %7.1fx | %8.3f %8.3f %7.1fx" % (
+            "", name, flow, sq, ratio, f_s, s_s, f_s / s_s if s_s > 0 else float("inf")))
+        print("-" * 92)
+        print("deep-split workload: flow %.1fx slower than sqlite3 (net work, startup removed)"
+              % ratio)
+        return 0
+
     scripts = sorted(glob.glob(os.path.join(CORPUS, "*.sql")))
     if args.scripts:
         scripts = [s for s in scripts if os.path.basename(s) in args.scripts]

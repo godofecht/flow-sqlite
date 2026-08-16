@@ -1,0 +1,222 @@
+# vacuum_stress.flow — VACUUM/REINDEX correctness at scale (milestone 30)
+#
+# 25 tables x 400 rows = 10,000 rows, 8 of the tables with indexes, long text
+# padding so every table b-tree spans many pages (real leaf/interior splits).
+# Runs repeated VACUUM + REINDEX cycles; after every cycle verifies each
+# table's row count, PRAGMA integrity_check, and a spot query. Finally
+# closes and reopens the file and re-verifies everything (persistence).
+#
+# Exit 0 only if every check passes.
+
+import sqlite.dbtypes { Database }
+import sqlite.engine { db_open, db_close, db_exec, db_query_i64, db_query_str }
+import sqlite.value { fmt_i64 }
+
+extern {
+    function printf(fmt: string, val: i64) -> i32
+}
+
+const NTABLES: i32 = 25
+const NROWS: i32 = 2000
+
+# write "t<n>" (n < 1000) into buf
+function tname(buf: ptr<u8>, n: i32) {
+    buf[0] = 116  # 't'
+    let h: i32 = n / 100
+    let t: i32 = (n / 10) % 10
+    let o: i32 = n % 10
+    let mut i: i32 = 1
+    if h > 0 {
+        buf[i] = (48 + h) as u8
+        i = i + 1
+    }
+    if h > 0 or t > 0 {
+        buf[i] = (48 + t) as u8
+        i = i + 1
+    }
+    buf[i] = (48 + o) as u8
+    buf[i + 1] = 0
+}
+
+function chk(ok: i64, name: string, p: ptr<i64>, t: ptr<i64>) {
+    t[0] = t[0] + 1
+    let msg: string = "  CHECK " + name
+    if ok == 1 {
+        p[0] = p[0] + 1
+        msg = msg + " ok"
+    } else {
+        msg = msg + " FAILED"
+    }
+    printf("%s\n", msg)
+}
+
+function count(dbp: ptr<Database>, t: i32) -> i64 {
+    let mut nb: array<u8, 16> = []
+    tname(nb, t)
+    let tn: string = nb
+    let sql: string = "SELECT COUNT(*) FROM " + tn + ";"
+    let mut out: i64 = 0
+    let rc: i32 = db_query_i64(dbp, sql, &out)
+    if rc != 0 {
+        return 0 - 1
+    }
+    return out
+}
+
+function integrity(dbp: ptr<Database>) -> i32 {
+    let mut out: array<u8, 32> = []
+    let rc: i32 = db_query_str(dbp, "PRAGMA integrity_check;", out, 32)
+    if rc != 0 {
+        return 0
+    }
+    # expect the single cell "ok"
+    if out[0] == 111 and out[1] == 107 and out[2] == 0 {
+        return 1
+    }
+    return 0
+}
+
+function verify_all(dbp: ptr<Database>, phase: string, p: ptr<i64>, t: ptr<i64>) {
+    let mut tab: i32 = 0
+    while tab < NTABLES {
+        let mut nb: array<u8, 16> = []
+        tname(nb, tab)
+        let tn: string = nb
+        let c: i64 = count(dbp, tab)
+        let mut cb: array<u8, 16> = []
+        fmt_i64(cb, 16, c)
+        let cs: string = cb
+        let msg: string = phase + " count " + tn + "=" + cs
+        chk((c == NROWS) as i64, msg, p, t)
+        tab = tab + 1
+    }
+    let ic: i64 = integrity(dbp) as i64
+    let imsg: string = phase + " integrity"
+    chk(ic, imsg, p, t)
+    # spot query: every table's row 123 has v = 123 % 97 = 26
+    let mut sp: array<u8, 16> = []
+    tname(sp, 0)
+    let spn: string = sp
+    let sql: string = "SELECT v FROM " + spn + " WHERE id = 123;"
+    let mut out: i64 = 0
+    let rc: i32 = db_query_i64(dbp, sql, &out)
+    let ok: i64 = ((rc == 0) and (out == 26)) as i64
+    let smsg: string = phase + " spot t0 id=123 v=26"
+    chk(ok, smsg, p, t)
+    # expected count of rows with v = 5: (i+1) % 97 == 5 for i in [0, NROWS)
+    let want5: i64 = ((NROWS - 5 + 96) / 97) as i64
+    # index spot query: t0_v index must find all rows with v=5 (t0 has an index)
+    let isql: string = "SELECT COUNT(*) FROM " + spn + " WHERE v = 5;"
+    let mut iout: i64 = 0
+    let irc: i32 = db_query_i64(dbp, isql, &iout)
+    let iok: i64 = ((irc == 0) and (iout == want5)) as i64
+    let imsg1: string = phase + " spot t0 count v=5 (index)"
+    chk(iok, imsg1, p, t)
+    # scan spot query on a non-indexed table: t1 has no index, must still work
+    let mut sp1: array<u8, 16> = []
+    tname(sp1, 1)
+    let spn1: string = sp1
+    let isql1: string = "SELECT COUNT(*) FROM " + spn1 + " WHERE v = 5;"
+    let mut iout1: i64 = 0
+    let irc1: i32 = db_query_i64(dbp, isql1, &iout1)
+    let iok1: i64 = ((irc1 == 0) and (iout1 == want5)) as i64
+    let imsg7: string = phase + " spot t1 count v=5 (scan)"
+    chk(iok1, imsg7, p, t)
+}
+
+function main() -> i32 {
+    let mut db: Database = Database { table_count: 0, tables: null, err: [] }
+    let dbp: ptr<Database> = &db
+    let orc: i32 = db_open(dbp, "vacuum_stress.db", 1)
+    printf("open fresh rc=%lld\n", orc as i64)
+    if orc != 0 {
+        return 1
+    }
+    let mut pass: i64 = 0
+    let mut total: i64 = 0
+    # ---- schema: 25 tables, 8 with indexes (every t % 3 == 0) ----
+    let mut t: i32 = 0
+    while t < NTABLES {
+        let mut nb: array<u8, 16> = []
+        tname(nb, t)
+        let tn: string = nb
+        let sql: string = "CREATE TABLE " + tn + "(id INTEGER PRIMARY KEY, v INTEGER, pad TEXT);"
+        let rc: i32 = db_exec(dbp, sql)
+        if rc != 0 {
+            printf("create %s failed rc=%lld\n", tn, rc as i64)
+            return 1
+        }
+        if t % 3 == 0 {
+            let isql: string = "CREATE INDEX " + tn + "_v ON " + tn + "(v);"
+            let irc: i32 = db_exec(dbp, isql)
+            if irc != 0 {
+                printf("index %s failed\n", tn)
+                return 1
+            }
+        }
+        t = t + 1
+    }
+    # ---- data: 400 rows per table with ~130-byte pads (multi-page trees) ----
+    let mut i: i32 = 0
+    while i < NROWS {
+        let mut t2: i32 = 0
+        while t2 < NTABLES {
+            let mut nb2: array<u8, 16> = []
+            tname(nb2, t2)
+            let tn2: string = nb2
+            let mut ib: array<u8, 16> = []
+            fmt_i64(ib, 16, (i + 1) as i64)
+            let is: string = ib
+            let mut vb: array<u8, 16> = []
+            fmt_i64(vb, 16, ((i + 1) % 97) as i64)
+            let vs: string = vb
+            let sql: string = "INSERT INTO " + tn2 + " VALUES(" + is + ", " + vs + ", 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');"
+            let rc: i32 = db_exec(dbp, sql)
+            if rc != 0 {
+                printf("insert %s row %lld failed rc=%lld\n", tn2, (i + 1) as i64, rc as i64)
+                return 1
+            }
+            t2 = t2 + 1
+        }
+        if i % 100 == 0 {
+            if i % 500 == 0 {
+                printf("inserted %lld/2000 rows x 25 tables\n", (i + 1) as i64)
+            }
+        }
+        i = i + 1
+    }
+    verify_all(dbp, "initial", &pass, &total)
+    # ---- repeated VACUUM + REINDEX cycles ----
+    let mut cyc: i32 = 1
+    while cyc <= 6 {
+        let vrc: i32 = db_exec(dbp, "VACUUM;")
+        printf("cycle %lld VACUUM rc=%lld\n", cyc as i64, vrc as i64)
+        if vrc != 0 {
+            return 1
+        }
+        verify_all(dbp, "post-vacuum", &pass, &total)
+        let rrc: i32 = db_exec(dbp, "REINDEX;")
+        printf("cycle %lld REINDEX rc=%lld\n", cyc as i64, rrc as i64)
+        if rrc != 0 {
+            return 1
+        }
+        verify_all(dbp, "post-reindex", &pass, &total)
+        cyc = cyc + 1
+    }
+    # ---- persistence: close + reopen ----
+    db_close(dbp)
+    let rorc: i32 = db_open(dbp, "vacuum_stress.db", 0)
+    printf("reopen rc=%lld\n", rorc as i64)
+    if rorc != 0 {
+        return 1
+    }
+    verify_all(dbp, "reopened", &pass, &total)
+    db_close(dbp)
+    printf("RESULT: %lld/%lld checks passed\n", pass, total)
+    if pass == total {
+        printf("VACUUM STRESS PASS\n")
+        return 0
+    }
+    printf("VACUUM STRESS FAIL\n")
+    return 1
+}
