@@ -2454,6 +2454,41 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_str(dbp, "PRAGMA quick_check", "ok", "quick check")
 
+    # ---- IS [NOT] DISTINCT FROM, VALUES, named savepoints, pragmas ----
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 1 IS DISTINCT FROM 1", 0, "is distinct false")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 1 IS DISTINCT FROM 2", 1, "is distinct true")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT NULL IS NOT DISTINCT FROM NULL", 1, "is not distinct null")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT NULL IS DISTINCT FROM NULL", 0, "is distinct null")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (VALUES (1),(2),(3)) v", 3, "values from-subquery")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT column1 FROM (VALUES (1,'a'),(2,'b')) v WHERE column1 = 2", "2", "values column naming")
+    db_exec(dbp, "CREATE TABLE sv(a INTEGER PRIMARY KEY);")
+    db_exec(dbp, "INSERT INTO sv VALUES (1);")
+    db_exec(dbp, "SAVEPOINT sp1;")
+    db_exec(dbp, "INSERT INTO sv VALUES (2);")
+    db_exec(dbp, "ROLLBACK TO sp1;")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sv", 1, "savepoint rollback to")
+    db_exec(dbp, "RELEASE sp1;")
+    db_exec(dbp, "INSERT INTO sv VALUES (3);")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sv", 2, "savepoint release keeps tx")
+    db_exec(dbp, "DROP TABLE sv;")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "PRAGMA page_size", "4096", "pragma page_size")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "PRAGMA encoding", "UTF-8", "pragma encoding")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "PRAGMA cache_size", "2000", "pragma cache_size")
+    db_exec(dbp, "PRAGMA cache_size = 5000;")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "PRAGMA cache_size", "5000", "pragma cache_size set")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

@@ -131,6 +131,18 @@ export struct TempSnap {
     trgs: ptr<Trigger>
 }
 
+# a named savepoint (SAVEPOINT name): the journal record index of each
+# open file at creation time (so ROLLBACK TO can undo to exactly that point),
+# plus a TEMP-object snapshot (temp tables are in-memory and not journaled).
+export struct Savepoint {
+    name: NameBuf,
+    sp: i32,               # main-file journal record index at the savepoint
+    nattach: i32,          # attach count at savepoint time (for asps)
+    asps: array<i32, 16>,  # per-attached-file journal index (attach order)
+    snap: TempSnap,
+    has_snap: i32
+}
+
 export struct Database {
     table_count: i32,
     tables: ptr<Table>,
@@ -154,6 +166,11 @@ export struct Database {
     view_depth: i32,    # active view-expansion depth (guards circular refs)
     tx_snap: TempSnap,  # TEMP objects as of BEGIN (for ROLLBACK)
     stmt_snap: TempSnap,# TEMP objects as of the current statement (savepoint)
+    sp_stack: array<Savepoint, 64>,  # named SAVEPOINT stack (innermost last)
+    sp_count: i32,
+    txn_implicit: i32,  # 1 when the open tx was started by SAVEPOINT in
+                        # autocommit (RELEASE of the last savepoint commits it;
+                        # ROLLBACK TO does not)
     last_rowid: i64,    # last_insert_rowid()
     nchanges: i64,      # changes()
     total_changes: i64, # total_changes()
@@ -163,6 +180,7 @@ export struct Database {
                         # count toward total_changes()
     rng: i64,           # random() PRNG state
     foreign_keys: i32,  # PRAGMA foreign_keys flag (connection-scoped)
+    cache_size: i32,    # PRAGMA cache_size (connection-scoped; 0 = unset)
     attach_count: i32,  # number of ATTACHed schemas (attached[0..n-1])
     attached: ptr<AttachDb>,
     attach_cap: i32,

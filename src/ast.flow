@@ -27,6 +27,9 @@ export const ST_DROP_TRIGGER: i32 = 16
 export const ST_PRAGMA: i32 = 17
 export const ST_ATTACH: i32 = 18
 export const ST_DETACH: i32 = 19
+export const ST_SAVEPOINT: i32 = 20
+export const ST_RELEASE: i32 = 21
+export const ST_ROLLBACK_TO: i32 = 22
 
 # ---- Schema codes (milestone 22): how a name's schema was qualified ----
 # Unqualified references search temp first, then main, then attached
@@ -589,7 +592,9 @@ export struct Stmt {
     trigger: TriggerStmt,
     pragma: PragStmt,
     attach: AttachStmt,
-    detach: DetachStmt
+    detach: DetachStmt,
+    # savepoint name for ST_SAVEPOINT / ST_RELEASE / ST_ROLLBACK_TO
+    spname: NameBuf
 }
 
 # PRAGMA [schema.]name [= value | (value)] — the schema is only main/temp

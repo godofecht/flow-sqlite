@@ -354,7 +354,32 @@ SQLite's exact semantics (blob result, `X'0AFF'` quoting, separator
 argument, NULL on odd length or invalid hex). `PRAGMA database_list` and
 other query-mode pragmas now return their rows through the query API.
 Self-checks grew to **779** (unhex + integrity + attach coverage); all 63
-corpus scripts still pass; ASan-clean. Milestone 6 (this tag): **expression
+corpus scripts still pass; ASan-clean. Milestone 27 (this tag): **the
+long-tail statement + pragma surface** — `IS [NOT] DISTINCT FROM` (flips
+onto the existing IS/IS NOT ops, so NULL-vs-NULL is 0/1 exactly like
+sqlite), **named savepoints** (`SAVEPOINT` / `RELEASE` / `ROLLBACK TO` with
+sqlite's exact semantics: an autocommit SAVEPOINT opens an implicit
+transaction that RELEASE of the last savepoint commits but ROLLBACK TO
+leaves open; a duplicate name shadows the existing savepoint; ROLLBACK TO
+releases deeper savepoints; per-file journal record indexes so attached
+schemas roll back their own spans; TEMP-object snapshots per savepoint), and
+**standalone `VALUES`** `(1,2),(3,4)` parsed as a UNION ALL compound of
+constant-row SELECTs with sqlite's `column1/column2...` naming, usable as a
+`FROM` subquery and as a compound arm. The pragma surface grew to match the
+reference build: `table_xinfo`, `index_info`, `index_xinfo` (with the
+implicit rowid entry), `collation_list`, `pragma_list` (all 74 names),
+`compile_options` (all 73 flags), `quick_check`, and the read-only
+connection/format pragmas (`page_size`, `encoding`, `auto_vacuum`,
+`cache_size` — now connection-scoped, so `= N` sticks, `synchronous`,
+`journal_size_limit`, `max_page_count`, `soft_heap_limit`, `secure_delete`,
+`threads`, `trusted_schema`, `count_changes`, `full_column_names`,
+`short_column_names`, `cache_spill`, `application_id`, `busy_timeout`, ...)
+with sqlite-matching column headers (this build's quirks included:
+`busy_timeout` headers as `timeout`, no rows for `case_sensitive_like` /
+`mmap_size`, `cache_spill` = 20000). `db_query_str` now formats integer
+results. The corpus gained `64_values_pragmas.sql` (135 statements);
+self-checks grew to **791**; all 64 corpus scripts pass; ASan-clean.
+Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
 SQLite's integer/real semantics), **scalar functions** (`length`, `upper`,
@@ -502,15 +527,15 @@ original CREATE text; this engine does not).
 | **VDBE (`src/vdbe.flow`)** | ✅ AST → bytecode compiler + stack VM (`OP_Column`, `OP_IfNot`, `OP_AggStep`, `OP_ResultRow`, …), prepared execution, result-buffer sorter |
 | **Bench (`src/bench.flow`)** | ✅ diff harness (VDBE ≡ tree-walker on every query) + timing table |
 | **Pager (`src/pager.flow`)** | ✅ 4096-byte pages, 32-slot page cache with dirty write-back, 100-byte page-1 header, freelist, fresh pages initialized as valid empty leaves (no all-zero pages) |
-| **Transactions (`src/pager.flow`)** | ✅ rollback journal, BEGIN/COMMIT/ROLLBACK, statement savepoints, hot-journal crash recovery at open |
+| **Transactions (`src/pager.flow`)** | ✅ rollback journal, BEGIN/COMMIT/ROLLBACK, statement savepoints, named SAVEPOINT/RELEASE/ROLLBACK TO, hot-journal crash recovery at open |
 | **Record format (`src/record.flow`)** | ✅ varints, SQLite serial types, record encode/decode |
 | **B-tree (`src/btree.flow`)** | ✅ table b-trees: leaf/interior cells, split inserts, leaf delete, in-order cursor |
 | **Indexes (`src/idxtree.flow`)** | ✅ index b-trees (unique + non-unique), `CREATE/DROP INDEX`, backfill, DML maintenance, WHERE lookups |
 | **Persistence** | ✅ tables/rows/indexes survive close/reopen and separate processes |
-| Self-test demo (`src/main.flow`) | ✅ **779/779 checks pass**, exit code 0 |
+| Self-test demo (`src/main.flow`) | ✅ **791/791 checks pass**, exit code 0 |
 | Interactive shell (`src/repl.flow`) | ✅ persistent REPL over stdin (`repl.db`) |
 | **Triggers (`src/engine.flow`)** | ✅ `CREATE/DROP TRIGGER`, BEFORE/AFTER/INSTEAD OF, `NEW`/`OLD`, `WHEN`, `UPDATE OF`, `RAISE(...)`, firing order, recursion limit, persistence |
-| **Differential tests (`tests/`)** | ✅ 63 SQL scripts — 59 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload, ATTACH**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
+| **Differential tests (`tests/`)** | ✅ 64 SQL scripts — 60 hand-written (incl. transactions, indexes, joins, **LEFT/RIGHT/FULL JOIN**, expression-completeness, **subqueries, CTEs, ALTER TABLE, conflict resolution, triggers, correlated subqueries, a realistic e-commerce workload, ATTACH, VALUES/savepoints/pragmas**) + 4 sqllogictest ports (1,700+ statements), output-identical to the system `sqlite3` CLI |
 
 ## Running
 

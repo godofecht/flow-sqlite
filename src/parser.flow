@@ -451,7 +451,11 @@ export function p_arena_alloc(p: ptr<Parser>) -> i32 {
 # The token must be at SELECT or WITH on entry.
 function p_subquery_body(p: ptr<Parser>) -> i32 {
     let mut tmp: Stmt = zero_stmt()
-    if parse_select(p, &tmp) == 0 {
+    if p_kw(p, "VALUES") == 1 {
+        if parse_values(p, &tmp) == 0 {
+            return 0 - 1
+        }
+    } elif parse_select(p, &tmp) == 0 {
         return 0 - 1
     }
     subarr_grow(p, p[0].nsubs + 1)
@@ -467,7 +471,7 @@ function p_parse_subquery(p: ptr<Parser>) -> i32 {
         p_set_err(p, "expected ( before subquery")
         return 0 - 1
     }
-    if p_kw(p, "SELECT") == 0 and p_kw(p, "WITH") == 0 {
+    if p_kw(p, "SELECT") == 0 and p_kw(p, "WITH") == 0 and p_kw(p, "VALUES") == 0 {
         p_set_err(p, "expected SELECT")
         return 0 - 1
     }
@@ -972,6 +976,21 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
             }
             p_advance(p)
             if op == OP_ISNOT {
+                p_advance(p)
+            }
+            # IS [NOT] DISTINCT FROM: sqlite treats `a IS DISTINCT FROM b` as
+            # `a IS NOT b` (NULLs compare equal, result never NULL) and
+            # `a IS NOT DISTINCT FROM b` as `a IS b` — so just flip the op.
+            # After the advance above, pos is at DISTINCT (or at the operand
+            # if this is a plain IS/IS NOT).
+            if p[0].toks[p[0].pos].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos, "DISTINCT") == 1 and
+               p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "FROM") == 1 {
+                if op == OP_IS {
+                    op = OP_ISNOT
+                } else {
+                    op = OP_IS
+                }
+                p_advance(p)
                 p_advance(p)
             }
             let right: i32 = p_parse_expr(p, prec + 1)
@@ -3393,6 +3412,9 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_kw(p, "SELECT") == 1 {
         return parse_select(p, s)
     }
+    if p_kw(p, "VALUES") == 1 {
+        return parse_values(p, s)
+    }
     if p_kw(p, "UPDATE") == 1 {
         return parse_update(p, s)
     }
@@ -3406,7 +3428,26 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         return parse_txn(p, s, ST_COMMIT)
     }
     if p_kw(p, "ROLLBACK") == 1 {
+        # ROLLBACK [TRANSACTION] | ROLLBACK TO [SAVEPOINT] name
+        if p_peek_next(p).kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "TO") == 1 {
+            p_advance(p)   # ROLLBACK
+            p_advance(p)   # TO
+            s[0].kind = ST_ROLLBACK_TO
+            p_accept_kw(p, "SAVEPOINT")
+            return parse_savepoint_name(p, s)
+        }
         return parse_txn(p, s, ST_ROLLBACK)
+    }
+    if p_kw(p, "SAVEPOINT") == 1 {
+        p_advance(p)
+        s[0].kind = ST_SAVEPOINT
+        return parse_savepoint_name(p, s)
+    }
+    if p_kw(p, "RELEASE") == 1 {
+        p_advance(p)
+        s[0].kind = ST_RELEASE
+        p_accept_kw(p, "SAVEPOINT")
+        return parse_savepoint_name(p, s)
     }
     if p_kw(p, "PRAGMA") == 1 {
         return parse_pragma(p, s)
@@ -3419,6 +3460,22 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     }
     p_set_err(p, "unsupported statement")
     return 0
+}
+
+# SAVEPOINT name / RELEASE [SAVEPOINT] name / ROLLBACK TO [SAVEPOINT] name
+function parse_savepoint_name(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    let t: Token = p_peek(p)
+    if t.kind != TK_WORD {
+        p_set_err(p, "expected identifier")
+        return 0
+    }
+    tok_raw_copy(p[0].toks, p[0].pos, s[0].spname.b, 127)
+    p_advance(p)
+    if p_at_end(p) == 0 and p_op(p, ";") == 0 {
+        p_set_err(p, "syntax error")
+        return 0
+    }
+    return 1
 }
 
 # ATTACH [DATABASE] <string-literal> AS <schema-name> [KEY <key>]
@@ -5096,6 +5153,83 @@ function p_parse_with_clause(p: ptr<Parser>, cte: ptr<CteClause>) -> i32 {
     return 1
 }
 
+# VALUES (e, ...), (e, ...), ... — SQLite treats VALUES as a compound whose
+# arms are constant-row SELECTs (no FROM), chained with UNION ALL (plain
+# VALUES preserves duplicates). The first arm fixes the column count; later
+# arms must match ("all VALUES must have the same number of terms").
+function parse_values(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    s[0].kind = ST_SELECT
+    s[0].select.from_bare = 0
+    p_advance(p)   # VALUES
+    let mut arm: i32 = 0
+    let mut ncols: i32 = 0
+    while true {
+        if p_accept_op(p, "(") == 0 {
+            p_set_err(p, "syntax error")
+            return 0
+        }
+        # parse the arm's expressions into the main select (first arm) or a
+        # temp select (later arms, stored as UNION ALL subs)
+        let mut tmp: Stmt = zero_stmt()
+        let mut sel: ptr<SelectStmt> = &s[0].select
+        if arm > 0 {
+            sel = &tmp.select
+        }
+        let mut acols: i32 = 0
+        while true {
+            selarr_grow(&sel[0].cols, &sel[0].col_cap, acols + 1)
+            sel[0].cols[acols].star_tab = NameBuf { b: [] }
+            sel[0].cols[acols].out = NameBuf { b: [] }
+            let e: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            sel[0].cols[acols].is_star = 0
+            sel[0].cols[acols].is_agg = 0
+            sel[0].cols[acols].expr = e
+            # sqlite names VALUES columns column1, column2, ...
+            let mut vnum: array<u8, 8> = []
+            fmt_i64(vnum, 7, (acols + 1) as i64)
+            let vns: string = vnum
+            let vnm: string = "column" + vns
+            buf_set_str(sel[0].cols[acols].out.b, 127, vnm)
+            acols = acols + 1
+            if p_accept_op(p, ",") == 1 {
+                continue
+            }
+            break
+        }
+        if p_accept_op(p, ")") == 0 {
+            p_set_err(p, "expected )")
+            return 0
+        }
+        if arm == 0 {
+            ncols = acols
+            sel[0].col_count = acols
+        } else {
+            if acols != ncols {
+                p_set_err(p, "all VALUES must have the same number of terms")
+                return 0
+            }
+            sel[0].col_count = acols
+            subarr_grow(p, p[0].nsubs + 1)
+            p[0].subs[p[0].nsubs] = tmp.select
+            i32arr_grow(&s[0].select.set_ops, &s[0].select.set_ops_cap, s[0].select.set_count + 1)
+            i32arr_grow(&s[0].select.set_subs, &s[0].select.set_subs_cap, s[0].select.set_count + 1)
+            s[0].select.set_ops[s[0].select.set_count] = SET_UNION_ALL
+            s[0].select.set_subs[s[0].select.set_count] = p[0].nsubs
+            s[0].select.set_count = s[0].select.set_count + 1
+            p[0].nsubs = p[0].nsubs + 1
+        }
+        arm = arm + 1
+        if p_accept_op(p, ",") == 1 {
+            continue
+        }
+        break
+    }
+    return 1
+}
+
 function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     s[0].kind = ST_SELECT
     # WITH [RECURSIVE] name [(col, ...)] AS (subquery) [, ...] — CTEs
@@ -5478,7 +5612,7 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                 op = SET_EXCEPT
             }
         }
-        if p_kw(p, "SELECT") == 0 and p_kw(p, "WITH") == 0 {
+        if p_kw(p, "SELECT") == 0 and p_kw(p, "WITH") == 0 and p_kw(p, "VALUES") == 0 {
             p_set_err(p, "expected SELECT")
             return 0
         }

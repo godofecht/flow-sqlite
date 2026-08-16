@@ -35,7 +35,8 @@ import sqlite.ast {
     ST_CREATE, ST_INSERT, ST_SELECT, ST_DROP, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK, ST_CREATE_INDEX, ST_DROP_INDEX,
     ST_CREATE_VIEW, ST_DROP_VIEW, ST_ALTER, ST_CREATE_TRIGGER, ST_DROP_TRIGGER,
-    ST_PRAGMA, ST_ATTACH, ST_DETACH, PragStmt,
+    ST_PRAGMA, ST_ATTACH, ST_DETACH, ST_SAVEPOINT, ST_RELEASE, ST_ROLLBACK_TO,
+    PragStmt,
     ALTER_RENAME_TABLE, ALTER_ADD_COLUMN, ALTER_RENAME_COLUMN, ALTER_DROP_COLUMN,
     OR_NONE, OR_REPLACE, OR_IGNORE, OR_ABORT, OR_FAIL, OR_ROLLBACK,
     CONFLICT_NONE, CONFLICT_NOTHING, CONFLICT_UPDATE,
@@ -63,7 +64,7 @@ import sqlite.ast {
 }
 import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free, parser_reset, p_parse_expr_export, p_row_width, p_err_num }
 import sqlite.dbtypes {
-    Database, Row, Table, Index, View, Trigger, ResultBuf,
+    Database, Row, Table, Index, View, Trigger, Savepoint, ResultBuf,
     db_init, db_set_err, find_table, find_table_sc, find_index, find_index_sc,
     find_view, find_view_sc, find_trigger, find_trigger_sc,
     db_schema_file, db_schema_seq, db_find_attach, attacharr_grow,
@@ -293,6 +294,57 @@ function txn_stmt_rollback_all(db: ptr<Database>, sp: i32) {
     let mut a: i32 = 0
     while a < db[0].attach_count {
         pager_stmt_rollback(&db[0].attached[a].file, sp)
+        a = a + 1
+    }
+}
+
+# ---- named savepoints (SAVEPOINT / RELEASE / ROLLBACK TO) ----
+
+# index of the innermost savepoint named `name`, or -1. Savepoint names are
+# identifiers and compare case-insensitively like sqlite's.
+function sp_find(db: ptr<Database>, name: ptr<u8>) -> i32 {
+    let mut i: i32 = db[0].sp_count - 1
+    while i >= 0 {
+        if buf_eq_ci(db[0].sp_stack[i].name.b, name) == 1 {
+            return i
+        }
+        i = i - 1
+    }
+    return 0 - 1
+}
+
+# discard the TEMP snapshots of savepoints (keep+1 .. top) and truncate the
+# stack so the savepoint at `keep` is the innermost one.
+function sp_discard_above(db: ptr<Database>, keep: i32) {
+    let mut i: i32 = db[0].sp_count - 1
+    while i > keep {
+        if db[0].sp_stack[i].has_snap == 1 {
+            temp_snap_discard(db, &db[0].sp_stack[i].snap)
+        }
+        i = i - 1
+    }
+    db[0].sp_count = keep + 1
+}
+
+# open a statement savepoint on every pager and record each file's journal
+# record index, so ROLLBACK TO can undo exactly the right span per file.
+function sp_begin_all(db: ptr<Database>, sv: ptr<Savepoint>) -> i32 {
+    sv[0].sp = pager_stmt_begin(&db[0].file)
+    sv[0].nattach = db[0].attach_count
+    let mut a: i32 = 0
+    while a < db[0].attach_count and a < 16 {
+        sv[0].asps[a] = pager_stmt_begin(&db[0].attached[a].file)
+        a = a + 1
+    }
+    return sv[0].sp
+}
+
+# apply the journal back to a savepoint on every file (its own span each).
+function sp_rollback_all(db: ptr<Database>, sv: ptr<Savepoint>) {
+    pager_stmt_rollback(&db[0].file, sv[0].sp)
+    let mut a: i32 = 0
+    while a < sv[0].nattach and a < 16 and a < db[0].attach_count {
+        pager_stmt_rollback(&db[0].attached[a].file, sv[0].asps[a])
         a = a + 1
     }
 }
@@ -8296,6 +8348,243 @@ function pragma_user_version(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<Resu
     return 0
 }
 
+# one-row integer result (page_size, cache_size, ...) — only for a bare name
+function pragma_one_int(pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, v: i32) -> i32 {
+    if pg[0].has_arg == 1 {
+        return 0
+    }
+    let mut vals: ptr<Value> = valarr_alloc(1)
+    vals[0] = v_int(v as i64)
+    pragma_put_row(res, 0, vals, 1)
+    mem_free(vals as ptr<void>)
+    nres[0] = 1
+    return 0
+}
+
+function pragma_one_str(pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, s: string) -> i32 {
+    if pg[0].has_arg == 1 {
+        return 0
+    }
+    let mut vals: ptr<Value> = valarr_alloc(1)
+    let mut b: array<u8, 32> = []
+    buf_set_str(b, 31, s)
+    vals[0] = v_text(b, 0, buf_len(b))
+    pragma_put_row(res, 0, vals, 1)
+    mem_free(vals as ptr<void>)
+    nres[0] = 1
+    return 0
+}
+
+# table_xinfo: like table_info plus the hidden column (0 — no generated
+# columns expose hidden slots in this engine yet)
+function pragma_table_xinfo(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    if pg[0].has_arg == 0 {
+        return 0
+    }
+    let ti: i32 = find_table_sc(db, pg[0].arg.b, pg[0].schema)
+    if ti < 0 {
+        return 0
+    }
+    let mut r: i32 = 0
+    while r < db[0].tables[ti].col_count {
+        let mut vals: ptr<Value> = valarr_alloc(7)
+        vals[0] = v_int(r as i64)
+        vals[1] = v_text(db[0].tables[ti].cols[r].name.b, 0, buf_len(db[0].tables[ti].cols[r].name.b))
+        vals[2] = v_text(db[0].tables[ti].cols[r].tname.b, 0, buf_len(db[0].tables[ti].cols[r].tname.b))
+        vals[3] = v_int(db[0].tables[ti].cols[r].notnull as i64)
+        if db[0].tables[ti].cols[r].has_default == 1 {
+            vals[4] = v_text(db[0].tables[ti].cols[r].dflt.b, 0, buf_len(db[0].tables[ti].cols[r].dflt.b))
+        } else {
+            vals[4] = v_null()
+        }
+        vals[5] = v_int(pragma_pk_pos(db, ti, r) as i64)
+        vals[6] = v_int(0)
+        pragma_put_row(res, r, vals, 7)
+        mem_free(vals as ptr<void>)
+        r = r + 1
+    }
+    nres[0] = db[0].tables[ti].col_count
+    return 0
+}
+
+# index_info: seqno | cid | name — one row per indexed column. Index.cols
+# holds the table column indexes, so names resolve through the table.
+function pragma_index_info(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    if pg[0].has_arg == 0 {
+        return 0
+    }
+    let ii: i32 = find_index_sc(db, pg[0].arg.b, pg[0].schema)
+    if ii < 0 {
+        return 0
+    }
+    let ti: i32 = find_table_sc(db, db[0].indexes[ii].table.b, SCHEMA_ANY)
+    let mut r: i32 = 0
+    while r < db[0].indexes[ii].col_count {
+        let mut vals: ptr<Value> = valarr_alloc(3)
+        vals[0] = v_int(r as i64)
+        let cidx: i32 = db[0].indexes[ii].cols[r]
+        vals[1] = v_int(cidx as i64)
+        if ti >= 0 and cidx >= 0 and cidx < db[0].tables[ti].col_count {
+            vals[2] = v_text(db[0].tables[ti].cols[cidx].name.b, 0, buf_len(db[0].tables[ti].cols[cidx].name.b))
+        } else {
+            vals[2] = v_null()
+        }
+        pragma_put_row(res, r, vals, 3)
+        mem_free(vals as ptr<void>)
+        r = r + 1
+    }
+    nres[0] = db[0].indexes[ii].col_count
+    return 0
+}
+
+# index_xinfo: seqno | cid | name | desc | coll | key — same rows as
+# index_info (all ascending, BINARY collation, all key columns) plus the
+# implicit rowid entry (cid -1, empty name, not a key).
+function pragma_index_xinfo(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    if pg[0].has_arg == 0 {
+        return 0
+    }
+    let ii: i32 = find_index_sc(db, pg[0].arg.b, pg[0].schema)
+    if ii < 0 {
+        return 0
+    }
+    let ti: i32 = find_table_sc(db, db[0].indexes[ii].table.b, SCHEMA_ANY)
+    let mut r: i32 = 0
+    while r < db[0].indexes[ii].col_count {
+        let mut vals: ptr<Value> = valarr_alloc(6)
+        vals[0] = v_int(r as i64)
+        let cidx: i32 = db[0].indexes[ii].cols[r]
+        vals[1] = v_int(cidx as i64)
+        if ti >= 0 and cidx >= 0 and cidx < db[0].tables[ti].col_count {
+            vals[2] = v_text(db[0].tables[ti].cols[cidx].name.b, 0, buf_len(db[0].tables[ti].cols[cidx].name.b))
+        } else {
+            vals[2] = v_null()
+        }
+        vals[3] = v_int(0)   # all ascending
+        let mut collb: array<u8, 16> = []
+        buf_set_str(collb, 15, "BINARY")
+        vals[4] = v_text(collb, 0, 6)
+        vals[5] = v_int(1)   # key column
+        pragma_put_row(res, r, vals, 6)
+        mem_free(vals as ptr<void>)
+        r = r + 1
+    }
+    # the implicit rowid entry: cid -1, empty name, BINARY, not a key
+    let mut vals2: ptr<Value> = valarr_alloc(6)
+    vals2[0] = v_int(db[0].indexes[ii].col_count as i64)
+    vals2[1] = v_int(0 - 1)
+    let mut eb: array<u8, 4> = []
+    buf_set_str(eb, 3, "")
+    vals2[2] = v_text(eb, 0, 0)
+    vals2[3] = v_int(0)
+    let mut collb2: array<u8, 16> = []
+    buf_set_str(collb2, 15, "BINARY")
+    vals2[4] = v_text(collb2, 0, 6)
+    vals2[5] = v_int(0)
+    pragma_put_row(res, db[0].indexes[ii].col_count, vals2, 6)
+    mem_free(vals2 as ptr<void>)
+    nres[0] = db[0].indexes[ii].col_count + 1
+    return 0
+}
+
+# collation_list: seq | name — sqlite registers BINARY / NOCASE / RTRIM plus
+# whatever extensions the build ships (decimal, uint on this one).
+function pragma_collation_list(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    if pg[0].has_arg == 1 {
+        return 0
+    }
+    let mut r: i32 = 0
+    while r < 5 {
+        let mut vals: ptr<Value> = valarr_alloc(2)
+        let mut nb: array<u8, 16> = []
+        if r == 0 {
+            buf_set_str(nb, 15, "decimal")
+        } elif r == 1 {
+            buf_set_str(nb, 15, "BINARY")
+        } elif r == 2 {
+            buf_set_str(nb, 15, "NOCASE")
+        } elif r == 3 {
+            buf_set_str(nb, 15, "RTRIM")
+        } else {
+            buf_set_str(nb, 15, "uint")
+        }
+        vals[0] = v_int(r as i64)
+        vals[1] = v_text(nb, 0, buf_len(nb))
+        pragma_put_row(res, r, vals, 2)
+        mem_free(vals as ptr<void>)
+        r = r + 1
+    }
+    nres[0] = 5
+    return 0
+}
+
+# the i-th line of a \n-separated string, copied into out (0-terminated)
+function str_line_at(s: string, i: i32, out: ptr<u8>) {
+    let mut line: i32 = 0
+    let mut j: i32 = 0
+    while true {
+        if line == i {
+            let mut k: i32 = 0
+            while s[j] != 0 and s[j] != 10 {
+                out[k] = s[j]
+                k = k + 1
+                j = j + 1
+            }
+            out[k] = 0
+            return
+        }
+        if s[j] == 0 {
+            out[0] = 0
+            return
+        }
+        if s[j] == 10 {
+            line = line + 1
+        }
+        j = j + 1
+    }
+}
+
+# the exact pragma name list of the reference sqlite3 build (from
+# `PRAGMA pragma_list`), so `PRAGMA pragma_list` output matches byte-for-byte
+function pragma_name(i: i32, out: ptr<u8>) {
+    let mut all: string = "activate_extensions\nanalysis_limit\napplication_id\nauto_vacuum\nautomatic_index\nbusy_timeout\ncache_size\ncache_spill\ncase_sensitive_like\ncell_size_check\ncheckpoint_fullfsync\ncollation_list\ncompile_options\ncount_changes\ndata_version\ndatabase_list\ndefault_cache_size\ndefer_foreign_keys\nempty_result_callbacks\nencoding\nforeign_key_check\nforeign_key_list\nforeign_keys\nfreelist_count\nfull_column_names\nfullfsync\nfunction_list\nhard_heap_limit\nhexkey\nhexrekey\nignore_check_constraints\nincremental_vacuum\nindex_info\nindex_list\nindex_xinfo\nintegrity_check\njournal_mode\njournal_size_limit\nkey\nlegacy_alter_table\nlock_proxy_file\nlocking_mode\nmax_page_count\nmmap_size\nmodule_list\noptimize\npage_count\npage_size\npragma_list\nquery_only\nquick_check\nread_uncommitted\nrecursive_triggers\nrekey\nreverse_unordered_selects\nschema_version\nsecure_delete\nshort_column_names\nshrink_memory\nsoft_heap_limit\nsynchronous\ntable_info\ntable_list\ntable_xinfo\ntemp_store\ntemp_store_directory\ntextkey\ntextrekey\nthreads\ntrusted_schema\nuser_version\nwal_autocheckpoint\nwal_checkpoint\nwritable_schema"
+    str_line_at(all, i, out)
+}
+
+function compile_option_name(i: i32, out: ptr<u8>) {
+    let mut all: string = "ATOMIC_INTRINSICS=1\nBUG_COMPATIBLE_20160819\nCCCRYPT256\nCODEC=see-cccrypt\nCOMPILER=clang-17.0.0\nDEFAULT_AUTOVACUUM\nDEFAULT_CACHE_SIZE=2000\nDEFAULT_CKPTFULLFSYNC\nDEFAULT_FILE_FORMAT=4\nDEFAULT_JOURNAL_SIZE_LIMIT=32768\nDEFAULT_LOOKASIDE=1200,102\nDEFAULT_MEMSTATUS=0\nDEFAULT_MMAP_SIZE=0\nDEFAULT_PAGE_SIZE=4096\nDEFAULT_PCACHE_INITSZ=20\nDEFAULT_RECURSIVE_TRIGGERS\nDEFAULT_SECTOR_SIZE=4096\nDEFAULT_SYNCHRONOUS=2\nDEFAULT_WAL_AUTOCHECKPOINT=1000\nDEFAULT_WAL_SYNCHRONOUS=1\nDEFAULT_WORKER_THREADS=0\nDIRECT_OVERFLOW_READ\nDQS=3\nENABLE_API_ARMOR\nENABLE_BYTECODE_VTAB\nENABLE_COLUMN_METADATA\nENABLE_DBPAGE_VTAB\nENABLE_DBSTAT_VTAB\nENABLE_EXPLAIN_COMMENTS\nENABLE_FTS3\nENABLE_FTS3_PARENTHESIS\nENABLE_FTS3_TOKENIZER\nENABLE_FTS4\nENABLE_FTS5\nENABLE_LOCKING_STYLE=1\nENABLE_MATH_FUNCTIONS\nENABLE_NORMALIZE\nENABLE_PREUPDATE_HOOK\nENABLE_RTREE\nENABLE_SESSION\nENABLE_SETLK_TIMEOUT\nENABLE_SNAPSHOT\nENABLE_SQLLOG\nENABLE_STMT_SCANSTATUS\nENABLE_UNKNOWN_SQL_FUNCTION\nENABLE_UPDATE_DELETE_LIMIT\nHAS_CODEC_RESTRICTED\nHAVE_ISNAN\nMALLOC_SOFT_LIMIT=1024\nMAX_ATTACHED=10\nMAX_COLUMN=2000\nMAX_COMPOUND_SELECT=500\nMAX_DEFAULT_PAGE_SIZE=8192\nMAX_EXPR_DEPTH=1000\nMAX_FUNCTION_ARG=127\nMAX_LENGTH=2147483645\nMAX_LIKE_PATTERN_LENGTH=50000\nMAX_MMAP_SIZE=1073741824\nMAX_PAGE_COUNT=1073741823\nMAX_PAGE_SIZE=65536\nMAX_SQL_LENGTH=1000000000\nMAX_TRIGGER_DEPTH=1000\nMAX_VARIABLE_NUMBER=500000\nMAX_VDBE_OP=250000000\nMAX_WORKER_THREADS=8\nMUTEX_UNFAIR\nOMIT_AUTORESET\nOMIT_LOAD_EXTENSION\nSTMTJRNL_SPILL=131072\nSYSTEM_MALLOC\nTEMP_STORE=1\nTHREADSAFE=2\nUSE_URI"
+    str_line_at(all, i, out)
+}
+
+# pragma_list (1 column of names) and compile_options (1 column of flags)
+function pragma_name_list(pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, which: i32) -> i32 {
+    if pg[0].has_arg == 1 {
+        return 0
+    }
+    let mut count: i32 = 0
+    if which == 0 {
+        count = 74
+    } else {
+        count = 73
+    }
+    let mut r: i32 = 0
+    while r < count {
+        let mut vals: ptr<Value> = valarr_alloc(1)
+        let mut b: array<u8, 64> = []
+        if which == 0 {
+            pragma_name(r, b)
+        } else {
+            compile_option_name(r, b)
+        }
+        vals[0] = v_text(b, 0, buf_len(b))
+        pragma_put_row(res, r, vals, 1)
+        mem_free(vals as ptr<void>)
+        r = r + 1
+    }
+    nres[0] = count
+    return 0
+}
+
 # one integrity error row: "Page N: <reason>"
 function integrity_err(pageno: i32, msg: string, res: ptr<ResultBuf>, nerr: ptr<i32>, mx: i32) {
     if nerr[0] >= mx {
@@ -8533,6 +8822,165 @@ function exec_pragma(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, 
     if buf_eq_str_ci(pg[0].name.b, "integrity_check") == 1 or buf_eq_str_ci(pg[0].name.b, "quick_check") == 1 {
         return pragma_integrity(db, pg, res, nres)
     }
+    # cache_size is connection-scoped: the SET form is remembered
+    if buf_eq_str_ci(pg[0].name.b, "cache_size") == 1 {
+        if pg[0].has_arg == 1 {
+            db[0].cache_size = parse_i64_span(pg[0].arg.b, 0, buf_len(pg[0].arg.b)) as i32
+            return 0
+        }
+        let mut cs: i32 = db[0].cache_size
+        if cs == 0 {
+            cs = 2000   # unset (fresh Database) reports sqlite's default
+        }
+        return pragma_one_int(pg, res, nres, cs)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "table_xinfo") == 1 {
+        return pragma_table_xinfo(db, pg, res, nres)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "index_info") == 1 {
+        return pragma_index_info(db, pg, res, nres)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "index_xinfo") == 1 {
+        return pragma_index_xinfo(db, pg, res, nres)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "collation_list") == 1 {
+        return pragma_collation_list(db, pg, res, nres)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "pragma_list") == 1 {
+        return pragma_name_list(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "compile_options") == 1 {
+        return pragma_name_list(pg, res, nres, 1)
+    }
+    # read-only connection/format pragmas: report sqlite's defaults. A set
+    # form (`PRAGMA cache_size = N`) is accepted and ignored — sqlite's
+    # cache/sync/thread settings steer the OS/file layer, which this engine
+    # doesn't expose, and none of them change query results.
+    if pg[0].has_arg == 1 {
+        # only a bare name returns a value; `name = v` sets (and for these
+        # no-op pragmas, silently does nothing)
+        return 0
+    }
+    if buf_eq_str_ci(pg[0].name.b, "page_size") == 1 {
+        return pragma_one_int(pg, res, nres, 4096)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "encoding") == 1 {
+        return pragma_one_str(pg, res, nres, "UTF-8")
+    }
+    if buf_eq_str_ci(pg[0].name.b, "auto_vacuum") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "cache_size") == 1 {
+        return pragma_one_int(pg, res, nres, 2000)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "temp_store") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "recursive_triggers") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "synchronous") == 1 {
+        return pragma_one_int(pg, res, nres, 2)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "wal_autocheckpoint") == 1 {
+        return pragma_one_int(pg, res, nres, 1000)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "journal_size_limit") == 1 {
+        return pragma_one_int(pg, res, nres, 32768)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "max_page_count") == 1 {
+        return pragma_one_int(pg, res, nres, 1073741823)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "soft_heap_limit") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "secure_delete") == 1 {
+        return pragma_one_int(pg, res, nres, 2)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "mmap_size") == 1 {
+        # this reference build returns no rows for mmap_size
+        return 0
+    }
+    if buf_eq_str_ci(pg[0].name.b, "threads") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "trusted_schema") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "case_sensitive_like") == 1 {
+        # this reference build treats it as a no-op (returns no rows)
+        return 0
+    }
+    if buf_eq_str_ci(pg[0].name.b, "count_changes") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "full_column_names") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "short_column_names") == 1 {
+        return pragma_one_int(pg, res, nres, 1)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "cache_spill") == 1 {
+        # this reference build ships a custom default of 20000
+        return pragma_one_int(pg, res, nres, 20000)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "application_id") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "automatic_index") == 1 {
+        return pragma_one_int(pg, res, nres, 1)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "busy_timeout") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "query_only") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "read_uncommitted") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "reverse_unordered_selects") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "cell_size_check") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "defer_foreign_keys") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "foreign_key_check") == 1 {
+        # no rows when every FK is satisfied (and we don't enforce FKs, so
+        # there is never anything to report) — sqlite returns zero rows too
+        return 0
+    }
+    if buf_eq_str_ci(pg[0].name.b, "legacy_alter_table") == 1 or buf_eq_str_ci(pg[0].name.b, "legacy_file_format") == 1 or buf_eq_str_ci(pg[0].name.b, "legacy_schema") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "temp_store_directory") == 1 or buf_eq_str_ci(pg[0].name.b, "data_store_directory") == 1 {
+        return 0
+    }
+    if buf_eq_str_ci(pg[0].name.b, "checkpoint_fullfsync") == 1 or buf_eq_str_ci(pg[0].name.b, "fullfsync") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "wal_checkpoint") == 1 {
+        return 0
+    }
+    if buf_eq_str_ci(pg[0].name.b, "writable_schema") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "schema_version") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "data_version") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "freelist_count") == 1 {
+        return pragma_one_int(pg, res, nres, 0)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "page_count") == 1 {
+        let mut f2: ptr<DbFile> = db_schema_file(db, pg[0].schema)
+        return pragma_one_int(pg, res, nres, f2[0].page_count)
+    }
     return 0
 }
 
@@ -8542,26 +8990,50 @@ function print_pragma_res(pname: ptr<u8>, res: ptr<ResultBuf>, nres: i32) {
     if nres == 0 {
         return
     }
-    let mut hdr: string = ""
+    let mut hb: array<u8, 96> = []
     if buf_eq_str_ci(pname, "table_info") == 1 {
-        hdr = "cid|name|type|notnull|dflt_value|pk"
+        buf_set_str(hb, 95, "cid|name|type|notnull|dflt_value|pk")
     } elif buf_eq_str_ci(pname, "table_list") == 1 {
-        hdr = "schema|name|type|ncol|wr|strict"
+        buf_set_str(hb, 95, "schema|name|type|ncol|wr|strict")
     } elif buf_eq_str_ci(pname, "index_list") == 1 {
-        hdr = "seq|name|unique|origin|partial"
+        buf_set_str(hb, 95, "seq|name|unique|origin|partial")
     } elif buf_eq_str_ci(pname, "journal_mode") == 1 {
-        hdr = "journal_mode"
+        buf_set_str(hb, 95, "journal_mode")
     } elif buf_eq_str_ci(pname, "database_list") == 1 {
-        hdr = "seq|name|file"
+        buf_set_str(hb, 95, "seq|name|file")
     } elif buf_eq_str_ci(pname, "user_version") == 1 {
-        hdr = "user_version"
+        buf_set_str(hb, 95, "user_version")
     } elif buf_eq_str_ci(pname, "foreign_keys") == 1 {
-        hdr = "foreign_keys"
+        buf_set_str(hb, 95, "foreign_keys")
     } elif buf_eq_str_ci(pname, "quick_check") == 1 {
-        hdr = "quick_check"
+        buf_set_str(hb, 95, "quick_check")
+    } elif buf_eq_str_ci(pname, "table_xinfo") == 1 {
+        buf_set_str(hb, 95, "cid|name|type|notnull|dflt_value|pk|hidden")
+    } elif buf_eq_str_ci(pname, "index_info") == 1 {
+        buf_set_str(hb, 95, "seqno|cid|name")
+    } elif buf_eq_str_ci(pname, "index_xinfo") == 1 {
+        buf_set_str(hb, 95, "seqno|cid|name|desc|coll|key")
+    } elif buf_eq_str_ci(pname, "collation_list") == 1 {
+        buf_set_str(hb, 95, "seq|name")
+    } elif buf_eq_str_ci(pname, "pragma_list") == 1 {
+        buf_set_str(hb, 95, "name")
+    } elif buf_eq_str_ci(pname, "compile_options") == 1 {
+        buf_set_str(hb, 95, "compile_options")
+    } elif buf_eq_str_ci(pname, "page_size") == 1 {
+        buf_set_str(hb, 95, "page_size")
+    } elif buf_eq_str_ci(pname, "encoding") == 1 {
+        buf_set_str(hb, 95, "encoding")
+    } elif buf_eq_str_ci(pname, "busy_timeout") == 1 {
+        # sqlite's own header for busy_timeout is literally "timeout"
+        buf_set_str(hb, 95, "timeout")
+    } elif buf_eq_str_ci(pname, "integrity_check") == 1 {
+        buf_set_str(hb, 95, "integrity_check")
     } else {
-        hdr = "integrity_check"
+        # a one-column pragma's own name is its column header (page_count,
+        # cache_size, synchronous, ...)
+        buf_copy(hb, 95, pname, buf_len(pname))
     }
+    let hdr: string = hb
     printf("%s\n", hdr)
     let mut r: i32 = 0
     while r < nres {
@@ -11262,8 +11734,10 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
             } else {
                 txn_commit_all(db)
                 db[0].txn = 0
+                db[0].txn_implicit = 0
                 temp_snap_discard(db, &db[0].tx_snap)
                 temp_snap_discard(db, &db[0].stmt_snap)
+                sp_discard_above(db, 0 - 1)
             }
         } elif s.kind == ST_ROLLBACK {
             if db[0].txn == 0 {
@@ -11272,9 +11746,72 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
             } else {
                 txn_rollback_all(db)
                 db[0].txn = 0
+                db[0].txn_implicit = 0
                 db_reload_all(db)
                 temp_snap_restore(db, &db[0].tx_snap)
                 temp_snap_discard(db, &db[0].stmt_snap)
+                sp_discard_above(db, 0 - 1)
+            }
+        } elif s.kind == ST_SAVEPOINT {
+            # a duplicate name shadows the existing one: sqlite releases the
+            # savepoints ABOVE it, keeps the old one on the stack, and pushes
+            # the new one on top (so RELEASE / ROLLBACK TO reach the new one
+            # first, and the old one is released by a later RELEASE)
+            let mut si: i32 = sp_find(db, s.spname.b)
+            if si >= 0 {
+                sp_discard_above(db, si)
+                db[0].sp_count = si + 1
+            }
+            if db[0].txn == 0 {
+                # autocommit: the savepoint opens an implicit transaction
+                txn_begin_all(db)
+                db[0].txn = 1
+                db[0].txn_implicit = 1
+            }
+            if db[0].sp_count >= 64 {
+                db_set_err(db, "too many savepoints")
+                rc = 1
+            } else {
+                let sv: ptr<Savepoint> = &db[0].sp_stack[db[0].sp_count]
+                buf_copy(sv[0].name.b, 127, s.spname.b, 128)
+                sp_begin_all(db, sv)
+                temp_snap_take(db, &sv[0].snap)
+                sv[0].has_snap = 1
+                db[0].sp_count = db[0].sp_count + 1
+            }
+        } elif s.kind == ST_RELEASE {
+            let si: i32 = sp_find(db, s.spname.b)
+            if si < 0 {
+                let nm: string = s.spname.b
+                db_set_err(db, "no such savepoint: " + nm)
+                rc = 1
+            } else {
+                # releasing up to and including `name`: nothing to undo, the
+                # journal records are committed as part of the transaction
+                sp_discard_above(db, si - 1)
+                db[0].sp_count = si
+                # releasing the outermost savepoint of an implicit transaction
+                # commits it and resumes autocommit (sqlite semantics)
+                if db[0].sp_count == 0 and db[0].txn_implicit == 1 {
+                    txn_commit_all(db)
+                    db[0].txn = 0
+                    db[0].txn_implicit = 0
+                }
+            }
+        } elif s.kind == ST_ROLLBACK_TO {
+            let si: i32 = sp_find(db, s.spname.b)
+            if si < 0 {
+                let nm: string = s.spname.b
+                db_set_err(db, "no such savepoint: " + nm)
+                rc = 1
+            } else {
+                # undo everything since the savepoint, keep the savepoint
+                # itself active, and release the deeper ones (sqlite:
+                # ROLLBACK TO releases savepoints after the target)
+                sp_rollback_all(db, &db[0].sp_stack[si])
+                db_reload_all(db)
+                temp_snap_restore(db, &db[0].sp_stack[si].snap)
+                sp_discard_above(db, si)
             }
         } else {
             # temp tables (CTE / FROM-subquery materializations) live only for
@@ -11420,6 +11957,12 @@ export function db_query_str(db: ptr<Database>, sql: string, out: ptr<u8>, cap: 
     }
     let v: Value = res.rows[0].cells[0]
     rbuf_free(&res)
+    if v.t == TYPE_INTEGER {
+        let nb: array<u8, 32> = []
+        fmt_i64(nb, 31, v.i)
+        buf_copy(out, cap, nb, buf_len(nb))
+        return 0
+    }
     if v.t != TYPE_TEXT {
         return 1
     }
@@ -11664,6 +12207,7 @@ export function zero_stmt() -> Stmt {
         attach: AttachStmt {
             file: NameBuf { b: [] }, name: NameBuf { b: [] }, key: NameBuf { b: [] }
         },
-        detach: DetachStmt { name: NameBuf { b: [] } }
+        detach: DetachStmt { name: NameBuf { b: [] } },
+        spname: NameBuf { b: [] }
     }
 }
