@@ -166,10 +166,20 @@ def ensure_built():
     _build_hermetic()
 
 
+def _clean_attach_files():
+    # corpus scripts may ATTACH auxiliary databases (tests/corpus/*_attach.sql
+    # uses a63_aux.db); they must not leak between runs or the second run
+    # sees a stale schema
+    for f in glob.glob(os.path.join(ROOT, "*_aux.db")) + glob.glob(os.path.join(ROOT, "*_aux.db-journal")):
+        if os.path.exists(f):
+            os.remove(f)
+
+
 def run_flow(sql: str) -> str:
     for f in (DB, DB + "-journal"):
         if os.path.exists(f):
             os.remove(f)
+    _clean_attach_files()
     # decode with errors="replace": blob columns can hold arbitrary bytes
     # (e.g. SELECT x'DEADBEEF' prints raw binary), which strict UTF-8 rejects
     p = subprocess.run([BUILD], input=sql.encode(), capture_output=True, cwd=ROOT)
@@ -177,6 +187,9 @@ def run_flow(sql: str) -> str:
 
 
 def run_sqlite(sql: str) -> str:
+    # the aux file must be fresh for sqlite too: flow may have just written
+    # it in flow's own on-disk format, which sqlite cannot read
+    _clean_attach_files()
     # run under a pty so stdout and stderr interleave in real time (errors
     # stay at their statement's position in the script, like the flow side)
     import pty

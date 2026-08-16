@@ -64,6 +64,10 @@ export struct DbFile {
     cookie: i32,       # schema cookie (header offset 40)
     largest: i32,      # largest root b-tree page (header offset 52)
     change: i32,       # file change counter (header offset 24)
+    user_version: i32, # PRAGMA user_version (header offset 60)
+    jmode: i32,        # PRAGMA journal_mode: 0 delete, 1 truncate, 2 persist,
+                       # 3 memory, 4 wal, 5 off (connection-scoped flag; the
+                       # pager always uses the rollback journal)
     seq: i64,          # next sqlite_schema rowid (recomputed on open)
     err: array<u8, 128>,
     pages: array<Page, 32>,
@@ -144,6 +148,8 @@ export function pager_init(db: ptr<DbFile>) {
     db[0].cookie = 0
     db[0].largest = 0
     db[0].change = 0
+    db[0].user_version = 0
+    db[0].jmode = 0
     db[0].seq = 1
     db[0].err[0] = 0
     db[0].in_tx = 0
@@ -278,6 +284,7 @@ export function pager_read_hdr(db: ptr<DbFile>) {
     db[0].cookie = rd32(pg1, 40)
     db[0].largest = rd32(pg1, 52)
     db[0].change = rd32(pg1, 24)
+    db[0].user_version = rd32(pg1, 60)
 }
 
 # Write the 100-byte database header into page 1 (marks it dirty).
@@ -308,7 +315,7 @@ export function hdr_write(db: ptr<DbFile>) {
     wr32(pg1, 48, 0)          # suggested cache size
     wr32(pg1, 52, db[0].largest)
     wr32(pg1, 56, 1)          # text encoding: UTF-8
-    wr32(pg1, 60, 0)          # user version
+    wr32(pg1, 60, db[0].user_version)  # user version
     wr32(pg1, 64, 0)          # incremental vacuum
     wr32(pg1, 68, 0)          # application id
     wr32(pg1, 92, db[0].change)  # version-valid-for matches change counter
@@ -394,6 +401,11 @@ export function pager_alloc(db: ptr<DbFile>) -> i32 {
         db[0].largest = db[0].page_count
     }
     hdr_write(db)
+    # mark the fresh page dirty so it reaches the file: without this, an
+    # empty table root (allocated but never written) is missing from the
+    # file while the header claims page_count pages — a latent corruption
+    # PRAGMA integrity_check must not gloss over
+    pager_dirty(db, db[0].page_count)
     return db[0].page_count
 }
 

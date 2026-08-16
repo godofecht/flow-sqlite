@@ -21,20 +21,21 @@ import sqlite.ast { Expr, ColDef, NameBuf, SelCol, WinSpec }
 # ---- struct sizes (must match the generated C; verify on struct changes) ----
 export const SZ_VALUE: i64 = 544
 export const SZ_ROW: i64 = 24
-export const SZ_COLDEF: i64 = 284
+export const SZ_COLDEF: i64 = 412
 export const SZ_NAMEBUF: i64 = 128
 export const SZ_SELCOL: i64 = 268
 export const SZ_TOKEN: i64 = 144
-export const SZ_EXPR: i64 = 840
+export const SZ_EXPR: i64 = 968
 export const SZ_CORRFRAME: i64 = 56
 export const SZ_INSTR: i64 = 16
 export const SZ_AGGACC: i64 = 592
-export const SZ_TABLE: i64 = 216
-export const SZ_INDEX: i64 = 296
+export const SZ_TABLE: i64 = 224
+export const SZ_INDEX: i64 = 304
 export const SZ_SELECT: i64 = 328
 export const SZ_WINSPEC: i64 = 216
-export const SZ_VIEW: i64 = 152
+export const SZ_VIEW: i64 = 160
 export const SZ_TRIGGER: i64 = 296   # 288 + temp flag (8 with alignment)
+export const SZ_ATTACH: i64 = 132216 # NameBuf (128) + DbFile (132088)
 export const SZ_RBUF: i64 = 16
 
 export function winspecarr_grow(a: ptr<ptr<WinSpec> >, cap: ptr<i32>, need: i32) {
@@ -186,6 +187,7 @@ export function exparr_grow(a: ptr<ptr<Expr> >, cap: ptr<i32>, need: i32) {
         a[0][i] = Expr {
             kind: 0, op: 0, fnc: 0, col: 0,
             colname: NameBuf { b: [] }, tabname: NameBuf { b: [] },
+            schname: NameBuf { b: [] },
             lit: Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: [] },
             left: 0, right: 0, ti: 0, filter_expr: 0 - 1, more: 0 - 1
         }
@@ -208,7 +210,7 @@ export function coldefarr_grow(a: ptr<ptr<ColDef> >, cap: ptr<i32>, need: i32) {
     a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_COLDEF) as ptr<ColDef>
     let mut i: i32 = cap[0]
     while i < nc {
-        a[0][i] = ColDef { name: NameBuf { b: [] }, aff: 0, pk: 0, notnull: 0, pk_rowid: 0, unique: 0, has_default: 0, dflt_lit: 0, dflt: NameBuf { b: [] } }
+        a[0][i] = ColDef { name: NameBuf { b: [] }, tname: NameBuf { b: [] }, aff: 0, pk: 0, notnull: 0, pk_rowid: 0, unique: 0, has_default: 0, dflt_lit: 0, dflt: NameBuf { b: [] } }
         i = i + 1
     }
     cap[0] = nc

@@ -24,14 +24,22 @@ export const ST_DROP_VIEW: i32 = 13
 export const ST_ALTER: i32 = 14
 export const ST_CREATE_TRIGGER: i32 = 15
 export const ST_DROP_TRIGGER: i32 = 16
+export const ST_PRAGMA: i32 = 17
+export const ST_ATTACH: i32 = 18
+export const ST_DETACH: i32 = 19
 
 # ---- Schema codes (milestone 22): how a name's schema was qualified ----
-# Unqualified references search temp first, then main (SQLite's rule).
-# Explicit main./temp. prefixes pin the schema; DDL without a prefix creates
-# in main unless the TEMP/TEMPORARY keyword was used.
+# Unqualified references search temp first, then main, then attached
+# databases in attach order (SQLite's rule). Explicit main./temp./aux.
+# prefixes pin the schema; DDL without a prefix creates in main unless the
+# TEMP/TEMPORARY keyword was used. For an attached prefix the parser emits
+# SCHEMA_ATTACH plus the raw schema name text (Stmt.sname / from_sname),
+# and the engine resolves it against the attached-database list at exec
+# time (the parser has no access to the connection's ATTACH state).
 export const SCHEMA_ANY: i32 = 0
 export const SCHEMA_MAIN: i32 = 1
 export const SCHEMA_TEMP: i32 = 2
+export const SCHEMA_ATTACH: i32 = 3
 
 # ---- ALTER TABLE operations ----
 export const ALTER_RENAME_TABLE: i32 = 1
@@ -226,6 +234,8 @@ export struct Expr {
     col: i32,
     colname: NameBuf,
     tabname: NameBuf,   # table qualifier of a t.col reference (empty if none)
+    schname: NameBuf,   # schema qualifier of a schema.table.col reference
+                        # (empty unless the reference was 3-part qualified)
     lit: Value,
     left: i32,
     right: i32,
@@ -287,6 +297,9 @@ export struct CorrFrame {
 
 export struct ColDef {
     name: NameBuf,
+    tname: NameBuf,   # raw declared type text as written, incl. args
+                      # (VARCHAR(10), DOUBLE PRECISION; empty if no type) —
+                      # what PRAGMA table_info's `type` column shows
     aff: i32,
     pk: i32,          # 1 if this column is in the PRIMARY KEY (column-level or table-level)
     notnull: i32,
@@ -398,8 +411,12 @@ export struct SelectStmt {
     from_tables: ptr<NameBuf>,
     from_cap: i32,
     from_schema: ptr<i32>,  # parallel to from_tables: SCHEMA_ANY (unqualified)
-                            # / SCHEMA_MAIN (main.) / SCHEMA_TEMP (temp.)
+                            # / SCHEMA_MAIN (main.) / SCHEMA_TEMP (temp.) /
+                            # SCHEMA_ATTACH (other schema name -> from_sname)
     from_schema_cap: i32,
+    from_sname: ptr<NameBuf>,  # parallel to from_tables: raw schema name for
+                               # SCHEMA_ATTACH entries (empty otherwise)
+    from_sname_cap: i32,
     from_jtype: ptr<i32>,   # parallel to from_tables: join type of entry t
                             # (JT_INNER = comma/INNER/CROSS; JT_LEFT = LEFT
                             # [OUTER] JOIN). Entry 0 is always JT_INNER.
@@ -539,9 +556,25 @@ export struct DeleteStmt {
     cte: CteClause          # WITH clause preceding the DELETE (3.35+)
 }
 
+export struct AttachStmt {
+    file: NameBuf,   # database filename (string literal text, quotes stripped)
+    name: NameBuf,   # schema name to attach it as
+    key: NameBuf     # ATTACH ... KEY '...' (accepted, not enforced — sqlite
+                     # only enforces keys with sqlcipher; kept for parsing parity)
+}
+
+export struct DetachStmt {
+    name: NameBuf    # schema name to detach
+}
+
 # A statement is a tagged union by value (all variants nested).
 export struct Stmt {
     kind: i32,
+    # for SCHEMA_ATTACH references: the raw schema name (main./temp. are
+    # pinned at parse time; any other `name.` prefix lands here). One buffer
+    # is enough: a single statement's dotted references share the schema
+    # name in practice — multi-schema FROM lists use SelectStmt.from_sname.
+    sname: NameBuf,
     create: CreateStmt,
     insert: InsertStmt,
     select: SelectStmt,
@@ -552,13 +585,30 @@ export struct Stmt {
     drop_index: DropIndexStmt,
     create_view: CreateViewStmt,
     alter: AlterStmt,
-    trigger: TriggerStmt
+    trigger: TriggerStmt,
+    pragma: PragStmt,
+    attach: AttachStmt,
+    detach: DetachStmt
+}
+
+# PRAGMA [schema.]name [= value | (value)] — the schema is only main/temp
+# (no ATTACH), the value is kept as raw text (empty + has_arg=0 for a query).
+export struct PragStmt {
+    name: NameBuf,
+    schema: i32,          # SCHEMA_MAIN / SCHEMA_TEMP
+    has_arg: i32,         # 1 if an argument was given (= v or (v))
+    arg: NameBuf          # raw value text (quotes stripped for string literals)
 }
 
 export struct TriggerStmt {
     name: NameBuf,
     schema: i32,          # SCHEMA_MAIN / SCHEMA_TEMP (TEMP keyword or temp. prefix)
     table: NameBuf,
+    table_schema: i32,    # SCHEMA_ANY (unqualified ON table) / SCHEMA_MAIN /
+                          # SCHEMA_TEMP / SCHEMA_ATTACH (raw name in
+                          # table_sname) — the ON table, resolved within the
+                          # trigger's schema like SQLite's DbFixer
+    table_sname: NameBuf, # raw schema name for a SCHEMA_ATTACH ON table
     timing: i32,          # TRG_BEFORE / TRG_AFTER / TRG_INSTEAD
     event: i32,           # TRG_EV_INSERT / UPDATE / DELETE
     of_count: i32,        # UPDATE OF col, ... (0 = any column)

@@ -168,6 +168,32 @@ export function buf_len(p: ptr<u8>) -> i32 {
     return 0
 }
 
+# case-insensitive compare of a NUL-terminated buffer against a string
+# literal (the transpiler cannot resolve buf_eq_ci against a literal, so
+# pragma-name / keyword matching goes through this, like tok_is_kw)
+export function buf_eq_str_ci(a: ptr<u8>, b: string) -> i32 {
+    let kp: ptr<u8> = b
+    let mut j: i32 = 0
+    while true {
+        let mut ca: i32 = a[j] as i32
+        let mut cb: i32 = kp[j] as i32
+        if ca >= 65 and ca <= 90 {
+            ca = ca + 32
+        }
+        if cb >= 65 and cb <= 90 {
+            cb = cb + 32
+        }
+        if ca != cb {
+            return 0
+        }
+        if ca == 0 {
+            return 1
+        }
+        j = j + 1
+    }
+    return 0
+}
+
 # ============================================================================
 # Number parsing from byte spans
 # ============================================================================

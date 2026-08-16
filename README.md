@@ -317,7 +317,28 @@ as sqlite's). The corpus gained `62_functions.sql` (95 statements, including
 `X'DEADBEEF'` raw-blob output); self-checks grew to 762; ASan-clean; struct
 sizes verified. Also hardened `tests/difftest.py` to decode engine output
 with `errors="replace"` so raw blob bytes can't crash the harness.
-Milestone 6 (this tag): **expression
+
+Milestone 25 (this tag): **ATTACH DATABASE / multi-database support** — a
+second independent pager per attached database, schema-qualified name
+resolution (`aux.t`, `main.t`, `temp.t`), per-schema catalogs and
+`sqlite_schema` materialization (with the `sqlite_master` alias), and
+schema-aware DDL/DML routing. `PRAGMA database_list` now matches sqlite's
+output shape (temp hidden until a temp object exists) and returns its rows
+through the query API like sqlite's prepared statements. DbFixer semantics
+ported from the amalgamation: a non-temp view or trigger errors at CREATE
+time if any FROM item or trigger step carries an explicit qualifier naming a
+different database ("view X cannot reference objects in database Y",
+checked deeply through FROM subqueries, CTE bodies, compound arms, and
+expression subqueries), while unqualified references are pinned to the
+object's own schema so they can never resolve to a same-named table in
+another database; temp objects may reference anything. The ON clause of
+`CREATE TRIGGER` resolves within the trigger's schema (`CREATE TRIGGER
+aux.tr ... ON p` means aux.p). `DETACH` closes the file and re-tags the
+remaining schemas; an unknown schema in a FROM clause now fails with "no
+such table" instead of silently resolving to the first attached database
+(the attach-0 collision fix). Statement rollbacks no longer wipe the attach
+list. The corpus gained `63_attach.sql` (65 statements); self-checks grew to
+770. Milestone 6 (this tag): **expression
 completeness** — `LIKE`/`GLOB`/`ESCAPE`, `IN`/`NOT IN`, `BETWEEN`,
 `IS`/`IS NOT`, searched and simple `CASE`, `CAST`, `%` (modulo, with
 SQLite's integer/real semantics), **scalar functions** (`length`, `upper`,

@@ -4,9 +4,9 @@
 # on-disk format: page-1 header + catalog b-tree, record serialization,
 # multi-page tables (leaf + root splits), and cross-run persistence.
 
-import sqlite.dbtypes { Database }
-import sqlite.engine { db_open, db_close, db_exec, db_query_i64, db_query_str }
-import sqlite.value { fmt_i64, str_eq }
+import sqlite.dbtypes { Database, ResultBuf, rbuf_new, rbuf_free }
+import sqlite.engine { db_open, db_close, db_exec, db_query_i64, db_query_str, db_run }
+import sqlite.value { fmt_i64, str_eq, TYPE_TEXT }
 
 extern {
     function printf(fmt: string, val: i64) -> i32
@@ -2391,6 +2391,47 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_str(dbp, "SELECT timediff('2024-03-05 12:00:00', '2024-03-05 13:30:00')", "-0000-00-00 01:30:00.000", "timediff negative hms")
     db_exec(dbp, "DROP TABLE vc;")
+
+    # ---- ATTACH DATABASE: second pager, schema-qualified names ----
+    db_exec(dbp, "ATTACH 'flow_test_aux.db' AS aux;")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE aux.items(id INTEGER PRIMARY KEY, name TEXT);", "attach create table")
+    db_exec(dbp, "INSERT INTO aux.items VALUES (1, 'widget');")
+    db_exec(dbp, "INSERT INTO aux.items VALUES (2, 'gadget');")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM aux.items", 2, "attach count")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT name FROM aux.items WHERE id = 2", "gadget", "attach qualified select")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM main.users", 7, "main-qualified select")
+    # PRAGMA database_list yields one row per schema: main + aux (temp is
+    # hidden until a temp object exists). Check the row count and that the
+    # aux row names the attach.
+    let mut dlres: ResultBuf = rbuf_new()
+    let mut dln: i32 = 0
+    let dlrc: i32 = db_run(dbp, "PRAGMA database_list", &dlres, &dln, 1)
+    let mut dl_ok: i32 = 0
+    if dlrc == 0 and dln == 2 and dlres.rows[1].cells[1].t == TYPE_TEXT {
+        # cells[1].txt is a fixed 512-byte buffer holding "aux"
+        if dlres.rows[1].cells[1].txt[0] == 97 and dlres.rows[1].cells[1].txt[1] == 117 and dlres.rows[1].cells[1].txt[2] == 120 {
+            dl_ok = 1
+        }
+    }
+    rbuf_free(&dlres)
+    total = total + 1
+    if dl_ok == 1 {
+        pass = pass + 1
+        header("  CHECK attach database_list rows rc=0")
+    } else {
+        header("  CHECK attach database_list rows rc=1")
+    }
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT * FROM nosuch.items", "unknown schema error")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM aux.items", 2, "aux survives failed stmt")
+    db_exec(dbp, "DETACH DATABASE aux;")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT * FROM aux.items", "detached schema gone")
 
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
