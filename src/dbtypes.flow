@@ -7,16 +7,17 @@
 # are gone).
 
 import sqlite.value {
-    Value, v_null, v_int, v_real, v_text, buf_eq_ci, buf_set_str, buf_copy,
-    buf_len, span_is_int, span_is_num_text, parse_i64_span, parse_f64_span,
-    TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, AFF_NONE
+    Value, v_null, v_int, v_real, v_text, buf_eq_ci, buf_eq_str_ci, buf_set_str,
+    buf_copy, buf_len, span_is_int, span_is_num_text, parse_i64_span,
+    parse_f64_span,
+    TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, AFF_NONE, AFF_INTEGER
 }
 import sqlite.pager { DbFile, pager_init }
 import sqlite.ast {
     NameBuf, ColDef, Expr, CorrFrame, SelectStmt, WinSpec,
     SCHEMA_ANY, SCHEMA_MAIN, SCHEMA_TEMP, SCHEMA_ATTACH,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR, EX_CASE,
-    EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN, SUBQ_IN,
+    EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN, EX_ROWID, SUBQ_IN,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX, FN_GROUP_CONCAT,
     FN_ROW_NUMBER, FN_RANK, FN_DENSE_RANK, FN_NTILE, FN_LAG, FN_LEAD,
     FN_FIRST_VALUE, FN_LAST_VALUE, FN_NTH_VALUE, FN_CUME_DIST, FN_PERCENT_RANK
@@ -45,7 +46,12 @@ extern {
 export struct Row {
     cells: ptr<Value>,
     cap: i32,
-    rowid: i64
+    rowid: i64,
+    # per-FROM-table rowids for joined rows: rids[k] is the rowid of the k-th
+    # FROM table (v_null() when a LEFT/RIGHT/FULL join padded that table with
+    # no match). null for ordinary (single-table / result) rows; nrid = 0.
+    rids: ptr<Value>,
+    nrid: i32
 }
 
 export struct Table {
@@ -1292,7 +1298,7 @@ export function find_index(db: ptr<Database>, name: ptr<u8>) -> i32 {
 # Fields are written individually and txt is left untouched (tlen=0 means no
 # reader looks at it).
 export function row_alloc(ncells: i32) -> Row {
-    let mut r: Row = Row { cells: null, cap: 0, rowid: 0 }
+    let mut r: Row = Row { cells: null, cap: 0, rowid: 0, rids: null, nrid: 0 }
     if ncells > 0 {
         r.cells = malloc((ncells as i64) * SZ_VALUE) as ptr<Value>
         r.cap = ncells
@@ -1308,11 +1314,32 @@ export function row_alloc(ncells: i32) -> Row {
     return r
 }
 
+# like row_alloc, plus a per-FROM-table rowid slot per joined table (used by
+# the join executors so t.rowid resolves for every FROM table)
+export function row_alloc_j(ncells: i32, nrid: i32) -> Row {
+    let mut r: Row = row_alloc(ncells)
+    if nrid > 0 {
+        r.rids = malloc((nrid as i64) * SZ_VALUE) as ptr<Value>
+        r.nrid = nrid
+        let mut k: i32 = 0
+        while k < nrid {
+            r.rids[k] = v_null()
+            k = k + 1
+        }
+    }
+    return r
+}
+
 # free a row's cells (null-safe); the row struct itself is not freed
 export function row_free(r: ptr<Row>) {
     mem_free(r[0].cells as ptr<void>)
     r[0].cells = null
     r[0].cap = 0
+    if r[0].rids != null {
+        mem_free(r[0].rids as ptr<void>)
+        r[0].rids = null
+        r[0].nrid = 0
+    }
 }
 
 # deep copy: fresh cells with src's values (src and dst do not share storage)
@@ -1324,6 +1351,15 @@ export function row_clone(src: Row, ncells: i32) -> Row {
         k = k + 1
     }
     r.rowid = src.rowid
+    if src.rids != null {
+        r.rids = malloc((src.nrid as i64) * SZ_VALUE) as ptr<Value>
+        r.nrid = src.nrid
+        k = 0
+        while k < src.nrid {
+            r.rids[k] = src.rids[k]
+            k = k + 1
+        }
+    }
     return r
 }
 
@@ -1603,6 +1639,9 @@ export function num_val(v: Value) -> f64 {
 export function expr_has_col(p: ptr<Parser>, eidx: i32) -> i32 {
     let e: Expr = p[0].arena[eidx]
     if e.kind == EX_COLUMN {
+        return 1
+    }
+    if e.kind == EX_ROWID {
         return 1
     }
     if e.kind == EX_BINARY {
@@ -2822,6 +2861,39 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
             p[0].arena[eidx].ti = 0
             return 0
         }
+        # rowid / _rowid_ / oid: the implicit rowid of a FROM table. A real
+        # column of that name wins (already searched above, so reaching this
+        # means no real column matched). SQLite's rules: unqualified rowid
+        # needs exactly one FROM table (2+ is ambiguous, reported before any
+        # outer-scope lookup); qualified t.rowid resolves on that table (t is
+        # its FROM slot); with no FROM tables it falls through to the outer
+        # scope / no-such-column handling below.
+        if rowid_alias(e.colname.b) == 1 {
+            if e.tabname.b[0] != 0 {
+                if t >= 0 {
+                    p[0].arena[eidx].kind = EX_ROWID
+                    p[0].arena[eidx].col = t
+                    p[0].arena[eidx].op = AFF_INTEGER
+                    p[0].arena[eidx].ti = 0
+                    # sqlite names every rowid-alias result column "rowid"
+                    buf_set_str(p[0].arena[eidx].colname.b, 127, "rowid")
+                    return 0
+                }
+            } else {
+                if ntis == 1 {
+                    p[0].arena[eidx].kind = EX_ROWID
+                    p[0].arena[eidx].col = 0
+                    p[0].arena[eidx].op = AFF_INTEGER
+                    p[0].arena[eidx].ti = 0
+                    buf_set_str(p[0].arena[eidx].colname.b, 127, "rowid")
+                    return 0
+                }
+                if ntis > 1 {
+                    db_set_err(db, "ambiguous column name")
+                    return 1
+                }
+            }
+        }
         # not in this scope: a correlated reference to an enclosing query
         # (or an error, which corr_scope_lookup reports exactly like SQLite)
         let mut od: i32 = 0
@@ -2934,6 +3006,14 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
             cn4 = p[0].arena[cn4].right
         }
         return 0
+    }
+    return 0
+}
+
+# is the name one of SQLite's rowid aliases (case-insensitive)?
+function rowid_alias(nm: ptr<u8>) -> i32 {
+    if buf_eq_str_ci(nm, "rowid") == 1 or buf_eq_str_ci(nm, "_rowid_") == 1 or buf_eq_str_ci(nm, "oid") == 1 {
+        return 1
     }
     return 0
 }
@@ -3334,6 +3414,29 @@ export function resolve_select_full(db: ptr<Database>, p: ptr<Parser>, sel: Sele
             } else {
                 if resolve_expr_cols_multi(p, db, tis, ntis[0], bases, sel.from_alias, sel.from_schema, sel.cols[cc].expr) != 0 {
                     return 1
+                }
+                # sqlite names a rowid result column after the table's
+                # INTEGER PRIMARY KEY column when there is one (rowid IS that
+                # column); the parser defaulted the header to "rowid". Only
+                # when the header is still the bare default — an AS alias or
+                # an explicit `AS rowid` keeps its own name... (AS rowid is
+                # indistinguishable here; sqlite shows the PK name for it too
+                # since the expression IS the rowid, so this matches).
+                let rw: Expr = p[0].arena[sel.cols[cc].expr]
+                if rw.kind == EX_ROWID and rw.ti == 0 and rw.col >= 0 and rw.col < ntis[0] and
+                   buf_eq_str_ci(sel.cols[cc].out.b, "rowid") == 1 {
+                    let tt: i32 = tis[rw.col]
+                    let mut pk2: i32 = 0 - 1
+                    let mut kk2: i32 = 0
+                    while kk2 < db[0].tables[tt].col_count {
+                        if db[0].tables[tt].cols[kk2].pk == 1 and db[0].tables[tt].cols[kk2].pk_rowid == 1 {
+                            pk2 = kk2
+                        }
+                        kk2 = kk2 + 1
+                    }
+                    if pk2 >= 0 {
+                        buf_copy(sel.cols[cc].out.b, 127, db[0].tables[tt].cols[pk2].name.b, 127)
+                    }
                 }
             }
         } elif sel.cols[cc].is_star == 1 {

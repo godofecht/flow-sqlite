@@ -116,6 +116,10 @@ export const EX_WIN: i32 = 11   # a window function call (aggregate or
                                 # op = index into Parser.wins (the WinSpec);
                                 # the fnc field keeps the underlying
                                 # function code (FN_*)
+export const EX_ROWID: i32 = 12  # the implicit rowid of a FROM table,
+                                # written rowid / _rowid_ / oid (or
+                                # t.rowid). col = FROM slot index (0..ntis-1);
+                                # op = AFF_INTEGER, like SQLite's TK_ROWID
 
 # ---- Window frame codes (WinSpec.start_kind / end_kind) ----
 export const WF_UNBOUNDED_PRECEDING: i32 = 0

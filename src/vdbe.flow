@@ -34,7 +34,7 @@ import sqlite.dbtypes {
 import sqlite.ast {
     Expr, SelectStmt,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW,
+    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_ROWID,
     SUBQ_VALUE, SUBQ_EXISTS, SUBQ_IN, SUBQ_NOTIN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
     OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
@@ -85,6 +85,7 @@ export const OP_ACC_RESET: i32 = 119
 export const OP_NOT: i32 = 120
 export const OP_SCALAR: i32 = 121
 export const OP_CAST: i32 = 122
+export const OP_ROWID: i32 = 123  # push the current scan row's rowid (integer)
 
 export struct Instr {
     op: i32,
@@ -494,6 +495,13 @@ function emit_expr(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx: i
             return emit(prog, OP_GROUP_COLUMN, e.col, 0, 0)
         }
         return emit(prog, OP_MEMBER_COLUMN, e.col, 0, 0)
+    }
+    if e.kind == EX_ROWID {
+        # the VDBE never runs joins (multi-table SELECTs force the
+        # tree-walker), so slot 0 is the only reachable case. Like OP_COLUMN,
+        # the source row depends on the column context: scan / group
+        # representative / aggregate member (p1 carries the ctx).
+        return emit(prog, OP_ROWID, ctx, 0, 0)
     }
     if e.kind == EX_UNARY {
         if emit_expr(p, prog, aggmap, e.right, ctx) != 0 {
@@ -1848,6 +1856,19 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             }
         } elif op == OP_COLUMN {
             stk_push(vm, db[0].tables[ti].rows[vm[0].cur].cells[ins.p1])
+            vm[0].pc = vm[0].pc + 1
+        } elif op == OP_ROWID {
+            # p1 = column context, mirroring OP_COLUMN / OP_GROUP_COLUMN /
+            # OP_MEMBER_COLUMN: 0 = scan row, 1 = group representative,
+            # 2 = current aggregate member
+            if ins.p1 == 1 {
+                let rep: i32 = vm[0].grep[vm[0].gperm[vm[0].cur_group]]
+                stk_push(vm, v_int(db[0].tables[ti].rows[rep].rowid))
+            } elif ins.p1 == 2 {
+                stk_push(vm, v_int(db[0].tables[ti].rows[vm[0].mrow].rowid))
+            } else {
+                stk_push(vm, v_int(db[0].tables[ti].rows[vm[0].cur].rowid))
+            }
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_JUMP {
             vm[0].pc = ins.p1

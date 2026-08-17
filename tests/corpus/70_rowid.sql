@@ -1,0 +1,54 @@
+-- 70_rowid.sql — rowid / _rowid_ / oid column references (milestone 33).
+-- Regression: rowid was 'no such column' everywhere; now it resolves like SQLite,
+-- including joins (per-table rowids), LEFT/FULL NULL padding, column-name shadowing,
+-- INTEGER PRIMARY KEY aliasing, GROUP BY/HAVING/aggregates, and INSERT/UPDATE into rowid.
+CREATE TABLE a(x INTEGER); CREATE TABLE b(y INTEGER);
+INSERT INTO a VALUES (10), (11); INSERT INTO b VALUES (21), (22), (23);
+SELECT rowid FROM a;
+SELECT a.rowid, b.rowid, b.y FROM a, b ORDER BY a.rowid, b.rowid;
+SELECT rowid, typeof(rowid), rowid + 1 FROM a;
+SELECT oid FROM a ORDER BY oid DESC;
+SELECT rowid FROM a WHERE rowid = 2;
+SELECT count(rowid), sum(rowid) FROM a;
+SELECT rowid FROM a GROUP BY rowid HAVING rowid > 1;
+SELECT x, rowid FROM a ORDER BY rowid LIMIT 1;
+CREATE TABLE c(rowid TEXT);
+INSERT INTO c VALUES ('shadow'), ('shadow2');
+SELECT rowid, _rowid_, oid FROM c;
+SELECT c.rowid, c._rowid_ FROM c ORDER BY c._rowid_;
+CREATE TABLE d(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO d VALUES (5, 'five');
+SELECT rowid, a FROM d;
+SELECT d.rowid, d._rowid_, oid FROM d;
+SELECT a.x, b.rowid FROM a LEFT JOIN b ON a.x = b.y ORDER BY a.x, b.rowid;
+SELECT a.rowid, b.rowid FROM a LEFT JOIN b ON a.x = b.y ORDER BY a.x, b.rowid;
+SELECT b.rowid FROM a FULL JOIN b ON a.x = b.y ORDER BY 1;
+CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO p(v) VALUES ('a'), ('b');
+INSERT INTO p(rowid, v) VALUES (100, 'z');
+SELECT rowid, v FROM p ORDER BY rowid;
+INSERT INTO p(rowid) VALUES (NULL);
+SELECT count(*) FROM p;
+CREATE TABLE q(x INTEGER, y INTEGER);
+INSERT INTO q(x) VALUES (1);
+INSERT INTO q(rowid, x) VALUES (50, 2);
+SELECT rowid, x, y FROM q ORDER BY rowid;
+UPDATE q SET rowid = 60 WHERE x = 2;
+SELECT rowid, x FROM q ORDER BY rowid;
+UPDATE p SET rowid = 200 WHERE v = 'a';
+SELECT rowid, v FROM p ORDER BY rowid;
+UPDATE q SET x = x + 10 WHERE rowid = 60;
+SELECT rowid, x FROM q ORDER BY rowid;
+DELETE FROM q WHERE oid = 50;
+SELECT count(*) FROM q;
+SELECT x FROM q WHERE rowid IN (SELECT rowid FROM q);
+INSERT INTO q(rowid) VALUES ('bad');
+SELECT count(*) FROM q;
+UPDATE q SET rowid = NULL WHERE x = 1;
+SELECT count(*) FROM q;
+UPDATE q SET rowid = 5.0 WHERE x = 1;
+SELECT rowid, typeof(rowid) FROM q WHERE x = 1;
+CREATE TABLE r(a INTEGER, b TEXT);
+INSERT INTO r SELECT rowid, 'r' FROM q ORDER BY rowid;
+SELECT * FROM r ORDER BY a;
+SELECT rowid, count(*) FROM p GROUP BY rowid HAVING count(*) = 1 ORDER BY rowid;

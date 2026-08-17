@@ -411,6 +411,25 @@ on load) and shows in `PRAGMA table_list`. The corpus gained
 `67_collate_strict.sql`; difftest now sorts the (deliberately unordered)
 `table_list` rows and canons `missing datatype`; self-checks grew to **827**;
 all 67 corpus scripts pass; ASan-clean.
+Milestone 33 (this tag): **rowid / _rowid_ / oid column references** — the
+implicit rowid of every table now resolves as a column in SELECT, WHERE,
+ORDER BY, GROUP BY, HAVING, aggregates, subqueries, RETURNING, and
+UPDATE/DELETE WHERE clauses, matching sqlite's exact semantics: a real
+column named rowid/_rowid_/oid shadows the alias; unqualified rowid with 2+
+FROM tables is ambiguous; `t.rowid` works for any FROM table in a join
+(joined rows carry per-table rowids, NULL when a LEFT/RIGHT/FULL join pads
+a table); on an INTEGER PRIMARY KEY table rowid IS that column (result
+headers print the column's name, and SET/INSERT rowid rewrite the column);
+`INSERT INTO t(rowid, ...)` and `UPDATE t SET rowid = ...` work with
+sqlite's type rules (NULL auto-assigns on insert, NULL/non-integral is a
+datatype mismatch, collisions report `UNIQUE constraint failed: t.rowid`,
+integral REALs convert). Row grew a per-join `rids` array (40B struct, SZ_ROW
+bumped), the VDBE gained `OP_ROWID` (with group-representative and
+aggregate-member contexts so rowid reads the right row under GROUP BY), and
+explain names it Rowid. Self-checks grew to **879**; the corpus gained
+`70_rowid.sql` and passes 70/70; ASan-clean on a rowid join/churn workload
+(the map-array sizing for rowid column lists was caught and fixed under
+ASan).
 Milestone 32 (this tag): **long text end-to-end + a feasible leaf split** —
 text is no longer truncated anywhere in the pipeline: literals are read
 straight from the original SQL via the token's start/len (the old 64-byte

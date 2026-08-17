@@ -2453,6 +2453,9 @@ function main() -> i32 {
     db_exec(dbp, "DROP TABLE vc;")
 
     # ---- ATTACH DATABASE: second pager, schema-qualified names ----
+    # the aux file persists across runs; a stale copy makes the CREATE below
+    # fail with "table already exists", so drop it before attaching
+    remove("flow_test_aux.db")
     db_exec(dbp, "ATTACH 'flow_test_aux.db' AS aux;")
     total = total + 1
     pass = pass + run_check_ok(dbp, "CREATE TABLE aux.items(id INTEGER PRIMARY KEY, name TEXT);", "attach create table")
@@ -2716,6 +2719,68 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "SELECT length(replace(b, 'aaa', 'Q')) FROM lt", 334, "long text replace")
     total = total + 1
     pass = pass + run_check_ok(dbp, "DROP TABLE lt;", "long text drop")
+
+    # ---- rowid / _rowid_ / oid column references (milestone 33) ----
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE rwid(a INTEGER PRIMARY KEY, b TEXT);", "rowid create")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO rwid VALUES (1, 'one'), (2, 'two');", "rowid insert")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT rowid FROM rwid WHERE a = 2", 2, "rowid value")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM rwid WHERE rowid = 1", "one", "rowid where")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT typeof(rowid) FROM rwid LIMIT 1", "integer", "rowid typeof")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT max(oid) FROM rwid", 2, "rowid oid alias")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "UPDATE rwid SET b = 'B' WHERE _rowid_ = 2;", "rowid update where")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM rwid WHERE b = 'B'", 1, "rowid update effect")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO rwid(rowid, b) VALUES (100, 'hundred');", "rowid explicit insert")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT a FROM rwid WHERE rowid = 100", 100, "rowid explicit value")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "UPDATE rwid SET rowid = 200 WHERE a = 100;", "rowid update set")
+    # on an INTEGER PRIMARY KEY table rowid IS the pk column, so SET rowid
+    # rewrites it (a becomes 200), matching SQLite
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT a FROM rwid WHERE rowid = 200", 200, "rowid update value")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO rwid(rowid) VALUES ('x');", "rowid bad type")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE rwq(x INTEGER);", "rowid q create")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO rwq VALUES (10), (20);", "rowid q insert")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE rwj(x INTEGER);", "rowid j create")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO rwj VALUES (1), (2);", "rowid j insert")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT rowid FROM rwq, rwj;", "rowid ambiguous join")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT rwj.rowid FROM rwq, rwj ORDER BY rwj.rowid LIMIT 1", 1, "rowid qualified join")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM rwq WHERE rowid IN (SELECT rowid FROM rwj)", 2, "rowid in subquery")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE rws(rowid TEXT);", "rowid shadow create")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO rws VALUES ('shadow');", "rowid shadow insert")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT rowid FROM rws", "shadow", "rowid shadowed")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT _rowid_ FROM rws", 1, "rowid alias on shadow table")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM rwq GROUP BY rowid HAVING rowid > 1", 1, "rowid group having")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE rwid;", "rowid cleanup 1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE rwq;", "rowid cleanup 2")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE rwj;", "rowid cleanup 3")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE rws;", "rowid cleanup 4")
 
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")

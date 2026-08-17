@@ -5587,15 +5587,22 @@ function parse_select(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                 }
             } elif p[0].arena[e].kind == EX_COLUMN and p_expr_is_bare_col(p, tstart, tend) == 1 {
                 # bare column reference (optionally `t.col`-qualified and/or
-                # paren-wrapped): the sqlite3 CLI prints just the column name
-                let mut k: i32 = 0
-                while k < 128 {
-                    let c: i32 = p[0].arena[e].colname.b[k] as i32
-                    s[0].select.cols[ncols].out.b[k] = p[0].arena[e].colname.b[k]
-                    if c == 0 {
-                        break
+                # paren-wrapped): the sqlite3 CLI prints just the column name.
+                # The rowid aliases (_rowid_ / oid) all print as "rowid".
+                if buf_eq_str_ci(p[0].arena[e].colname.b, "rowid") == 1 or
+                   buf_eq_str_ci(p[0].arena[e].colname.b, "_rowid_") == 1 or
+                   buf_eq_str_ci(p[0].arena[e].colname.b, "oid") == 1 {
+                    buf_set_str(s[0].select.cols[ncols].out.b, 127, "rowid")
+                } else {
+                    let mut k: i32 = 0
+                    while k < 128 {
+                        let c: i32 = p[0].arena[e].colname.b[k] as i32
+                        s[0].select.cols[ncols].out.b[k] = p[0].arena[e].colname.b[k]
+                        if c == 0 {
+                            break
+                        }
+                        k = k + 1
                     }
-                    k = k + 1
                 }
             } else {
                 # everything else (unary ops, parens around operators, binary

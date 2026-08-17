@@ -45,7 +45,7 @@ import sqlite.ast {
     SET_UNION_ALL, SET_UNION, SET_INTERSECT_ALL, SET_INTERSECT,
     SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
-    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN, SUBQ_VALUE, SUBQ_EXISTS,
+    EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN, EX_ROWID, SUBQ_VALUE, SUBQ_EXISTS,
     SUBQ_IN, SUBQ_NOTIN, JT_INNER, JT_LEFT,
     WinSpec,
     WF_UNBOUNDED_PRECEDING, WF_OFFSET_PRECEDING, WF_CURRENT_ROW,
@@ -77,7 +77,7 @@ import sqlite.dbtypes {
     star_range, limit_apply,
     sel_tree_has_join, sel_tree_has_subq, db_temp_make, db_temp_make_schema, db_drop_temps,
     sel_mentions_name, expr_mentions_name,
-    corrarr_grow, row_alloc, row_free, row_clone, row_ensure_cells,
+    corrarr_grow, row_alloc, row_alloc_j, row_free, row_clone, row_ensure_cells,
     rowarr_grow, rowarr_free,
     rbuf_new, rbuf_put, rbuf_free, rbuf_grow, tabarr_grow, idxarr_grow,
     viewarr_grow, trigarr_grow
@@ -3815,8 +3815,20 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, re
         return 1
     }
     let ncols: i32 = db[0].tables[ti].col_count
-    # resolve the destination column for each provided value
-    let mut map: ptr<i32> = i32arr_alloc(ncols)
+    # the rowid-alias column: exactly INTEGER PRIMARY KEY (column-level)
+    let mut pk_idx: i32 = 0 - 1
+    let mut k: i32 = 0
+    while k < ncols {
+        if db[0].tables[ti].cols[k].pk == 1 and db[0].tables[ti].cols[k].pk_rowid == 1 {
+            pk_idx = k
+        }
+        k = k + 1
+    }
+    # resolve the destination column for each provided value. The map needs
+    # room for the whole column list: a rowid entry adds a destination slot
+    # without consuming a real column (INSERT INTO t(rowid, x) on a 1-column
+    # table has col_count 2 > ncols).
+    let mut map: ptr<i32> = i32arr_alloc(ncols + ins[0].col_count + 1)
     let mut nprov: i32 = 0
     if ins[0].is_default_values == 1 {
         nprov = 0
@@ -3842,21 +3854,28 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, re
                 k = k + 1
             }
             if found == 0 {
+                # INSERT INTO t(rowid, ...): a real column named rowid wins
+                # (matched above); otherwise the rowid is the INTEGER PRIMARY
+                # KEY column on such tables, or the implicit rowid elsewhere
+                # (map = -1 marker consumed by insert_row_core)
+                if buf_eq_str_ci(ins[0].colnames[j].b, "rowid") == 1 or
+                   buf_eq_str_ci(ins[0].colnames[j].b, "_rowid_") == 1 or
+                   buf_eq_str_ci(ins[0].colnames[j].b, "oid") == 1 {
+                    if pk_idx >= 0 {
+                        map[j] = pk_idx
+                    } else {
+                        map[j] = 0 - 1
+                    }
+                    found = 1
+                }
+            }
+            if found == 0 {
                 mem_free(map as ptr<void>)
                 db_set_err(db, "no such column")
                 return 1
             }
             j = j + 1
         }
-    }
-    # the rowid-alias column: exactly INTEGER PRIMARY KEY (column-level)
-    let mut pk_idx: i32 = 0 - 1
-    let mut k: i32 = 0
-    while k < ncols {
-        if db[0].tables[ti].cols[k].pk == 1 and db[0].tables[ti].cols[k].pk_rowid == 1 {
-            pk_idx = k
-        }
-        k = k + 1
     }
     # prepare-time check: an ON CONFLICT target must name real columns that
     # exactly match a PK or UNIQUE constraint (SQLite rejects bad targets
@@ -4117,8 +4136,16 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
         c0 = c0 + 1
     }
     let mut j: i32 = 0
+    let mut ridv: Value = v_null()
     while j < nprov {
         let ci: i32 = map[j]
+        if ci < 0 {
+            # explicit rowid (INSERT INTO t(rowid, ...) on a non-INTEGER-PK
+            # table): applied to the rowid after the cells fill
+            ridv = vals[j]
+            j = j + 1
+            continue
+        }
         let aff: i32 = db[0].tables[ti].cols[ci].aff
         row.cells[ci] = apply_affinity(vals[j], aff)
         j = j + 1
@@ -4136,7 +4163,9 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
         }
     }
     # rowid: the INTEGER PRIMARY KEY alias takes the pk value; a NULL pk
-    # auto-assigns (before the NOT NULL pass, like SQLite)
+    # auto-assigns (before the NOT NULL pass, like SQLite). An explicit
+    # rowid (INSERT INTO t(rowid, ...)) overrides the auto-assignment; NULL
+    # still auto-assigns, and a non-integer is a datatype mismatch.
     if pk_idx >= 0 {
         if row.cells[pk_idx].t == TYPE_NULL {
             row.cells[pk_idx] = v_int(db[0].tables[ti].next_rowid)
@@ -4147,8 +4176,17 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
             return 1
         }
         row.rowid = row.cells[pk_idx].i
-    } else {
+    } elif ridv.t == TYPE_NULL {
         row.rowid = db[0].tables[ti].next_rowid
+    } elif ridv.t == TYPE_INTEGER {
+        row.rowid = ridv.i
+    } elif ridv.t == TYPE_REAL and ridv.r == (ridv.r as i64) as f64 {
+        # SQLite accepts an integral REAL as a rowid (converts to INTEGER)
+        row.rowid = ridv.r as i64
+    } else {
+        db_set_err(db, "datatype mismatch")
+        row_free(&row)
+        return 1
     }
     # NOT NULL constraints
     let mut k2: i32 = 0
@@ -4225,9 +4263,15 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
             # rolls back all rows of this statement). FAIL keeps prior rows;
             # ROLLBACK aborts the whole transaction.
             if ckind == 0 {
-                let cnm2: string = db[0].tables[ti].cols[pk_idx].name.b
                 let tnm2: string = db[0].tables[ti].name.b
-                db_set_err(db, "UNIQUE constraint failed: " + tnm2 + "." + cnm2)
+                if pk_idx >= 0 {
+                    let cnm2: string = db[0].tables[ti].cols[pk_idx].name.b
+                    db_set_err(db, "UNIQUE constraint failed: " + tnm2 + "." + cnm2)
+                } else {
+                    # a rowid collision on a non-INTEGER-PK table names the
+                    # rowid alias (SQLite: UNIQUE constraint failed: t.rowid)
+                    db_set_err(db, "UNIQUE constraint failed: " + tnm2 + ".rowid")
+                }
             } else {
                 idx_unique_err(db, ti, cii)
             }
@@ -4309,17 +4353,25 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
 # changed[]/oldrids[]/oldrows[] arrays for the shared persist loop. Returns 0
 # on success; 1 when a BEFORE trigger RAISE(IGNORE)s the row (nothing stored);
 # other nonzero values are error codes with db.err set.
-function update_store_row(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, ti: i32, map: ptr<i32>, pk_idx: i32, pk_updated: i32, r: i32, src: Row, changed: ptr<ptr<i32> >, changed_cap: ptr<i32>, oldrids: ptr<ptr<i64> >, oldrids_cap: ptr<i32>, oldrows: ptr<ptr<Row> >, oldrows_cap: ptr<i32>, nchanged: ptr<i32>) -> i32 {
+function update_store_row(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, ti: i32, map: ptr<i32>, pk_idx: i32, pk_updated: i32, rid_updated: i32, r: i32, src: Row, changed: ptr<ptr<i32> >, changed_cap: ptr<i32>, oldrids: ptr<ptr<i64> >, oldrids_cap: ptr<i32>, oldrows: ptr<ptr<Row> >, oldrows_cap: ptr<i32>, nchanged: ptr<i32>) -> i32 {
     let ncols: i32 = db[0].tables[ti].col_count
     let row: Row = db[0].tables[ti].rows[r]
     # deep copy: the SET writes below must not touch the table's row
     let mut newrow: Row = row_clone(row, ncols)
     # src is the row the SET expressions evaluate against: the target row for
     # a plain UPDATE, or the joined target + FROM row for UPDATE ... FROM
+    let mut newrid: Value = v_null()
     let mut j2: i32 = 0
     while j2 < u[0].col_count {
         let ci: i32 = map[j2]
         let v: Value = eval_expr(p, src, u[0].exprs[j2])
+        if ci < 0 {
+            # UPDATE t SET rowid = ...: stash the value; applied to the
+            # rowid after the cell writes (with type + collision checks)
+            newrid = v
+            j2 = j2 + 1
+            continue
+        }
         newrow.cells[ci] = apply_affinity(v, db[0].tables[ti].cols[ci].aff)
         j2 = j2 + 1
     }
@@ -4327,7 +4379,7 @@ function update_store_row(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>,
     if db[0].tables[ti].strict == 1 {
         let mut uc: i32 = 0
         while uc < u[0].col_count {
-            if strict_check_value(db, ti, map[uc], newrow.cells[map[uc]]) != 0 {
+            if map[uc] >= 0 and strict_check_value(db, ti, map[uc], newrow.cells[map[uc]]) != 0 {
                 row_free(&newrow)
                 return 2
             }
@@ -4351,6 +4403,34 @@ function update_store_row(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>,
                 return 2
             }
             k3 = k3 + 1
+        }
+    }
+    # UPDATE t SET rowid = ... on a non-INTEGER-PK table: validate the value
+    # (NULL / non-integral -> datatype mismatch) and reject collisions
+    if rid_updated == 1 {
+        if newrid.t == TYPE_NULL {
+            db_set_err(db, "datatype mismatch")
+            row_free(&newrow)
+            return 2
+        }
+        if newrid.t == TYPE_INTEGER {
+            newrow.rowid = newrid.i
+        } elif newrid.t == TYPE_REAL and newrid.r == (newrid.r as i64) as f64 {
+            newrow.rowid = newrid.r as i64
+        } else {
+            db_set_err(db, "datatype mismatch")
+            row_free(&newrow)
+            return 2
+        }
+        let mut k4: i32 = 0
+        while k4 < db[0].tables[ti].row_count {
+            if k4 != r and db[0].tables[ti].rows[k4].rowid == newrow.rowid {
+                let tnm3: string = db[0].tables[ti].name.b
+                db_set_err(db, "UNIQUE constraint failed: " + tnm3 + ".rowid")
+                row_free(&newrow)
+                return 2
+            }
+            k4 = k4 + 1
         }
     }
     # NOT NULL + CHECK constraints apply to the updated row too
@@ -4404,6 +4484,7 @@ function update_from_match(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>
         joined.cells[c] = trow.cells[c]
         c = c + 1
     }
+    joined.rids[0] = v_int(trow.rowid)
     let nf: i32 = u[0].from_count
     let mut idx: ptr<i32> = i32arr_alloc(nf)
     let mut best: ptr<i32> = i32arr_alloc(nf)
@@ -4425,6 +4506,7 @@ function update_from_match(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>
                 joined.cells[fbase + c2] = db[0].tables[fti].rows[fr].cells[c2]
                 c2 = c2 + 1
             }
+            joined.rids[j2 + 1] = v_int(db[0].tables[fti].rows[fr].rowid)
             j2 = j2 + 1
         }
         if u[0].has_where == 0 or v_truth(eval_expr(p, joined, u[0].where_expr)) == 1 {
@@ -4463,6 +4545,7 @@ function update_from_match(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>
                 joined.cells[fbase + c3] = db[0].tables[fti].rows[fr].cells[c3]
                 c3 = c3 + 1
             }
+            joined.rids[j4 + 1] = v_int(db[0].tables[fti].rows[fr].rowid)
             j4 = j4 + 1
         }
     }
@@ -4500,6 +4583,7 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
         }
         k2 = k2 + 1
     }
+    let mut rid_updated: i32 = 0
     let mut j: i32 = 0
     while j < u[0].col_count {
         let mut found: i32 = 0
@@ -4514,6 +4598,23 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
                 break
             }
             k = k + 1
+        }
+        if found == 0 {
+            # UPDATE t SET rowid = ...: on an INTEGER PRIMARY KEY table the
+            # rowid IS the pk column (pk_updated path); elsewhere it is the
+            # implicit rowid (map = -1 marker consumed by update_store_row)
+            if buf_eq_str_ci(u[0].colnames[j].b, "rowid") == 1 or
+               buf_eq_str_ci(u[0].colnames[j].b, "_rowid_") == 1 or
+               buf_eq_str_ci(u[0].colnames[j].b, "oid") == 1 {
+                if pk_idx >= 0 {
+                    map[j] = pk_idx
+                    pk_updated = 1
+                } else {
+                    map[j] = 0 - 1
+                    rid_updated = 1
+                }
+                found = 1
+            }
         }
         if found == 0 {
             db_set_err(db, "no such column")
@@ -4647,9 +4748,9 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
     let mut oldrows_cap: i32 = 0
     let mut nchanged: i32 = 0
     # joined-row scratch buffer (only used when has_from == 1)
-    let mut joined: Row = Row { cells: null, cap: 0, rowid: 0 }
+    let mut joined: Row = Row { cells: null, cap: 0, rowid: 0, rids: null, nrid: 0 }
     if u[0].has_from == 1 {
-        joined = row_alloc(total_cols)
+        joined = row_alloc_j(total_cols, ntis)
     }
     if u[0].ret.has == 1 {
         # RETURNING path: two-phase. First collect the WHERE-matching
@@ -4709,7 +4810,7 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
                     }
                     src = joined
                 }
-                let sr: i32 = update_store_row(db, p, u, ti, map, pk_idx, pk_updated, cand[ci], src, &changed, &changed_cap, &oldrids, &oldrids_cap, &oldrows, &oldrows_cap, &nchanged)
+                let sr: i32 = update_store_row(db, p, u, ti, map, pk_idx, pk_updated, rid_updated, cand[ci], src, &changed, &changed_cap, &oldrids, &oldrids_cap, &oldrows, &oldrows_cap, &nchanged)
                 if sr == 1 {
                     ci = ci + 1
                     continue
@@ -4748,7 +4849,7 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
             if u[0].has_from == 1 {
                 src = joined
             }
-            let sr: i32 = update_store_row(db, p, u, ti, map, pk_idx, pk_updated, r, src, &changed, &changed_cap, &oldrids, &oldrids_cap, &oldrows, &oldrows_cap, &nchanged)
+            let sr: i32 = update_store_row(db, p, u, ti, map, pk_idx, pk_updated, rid_updated, r, src, &changed, &changed_cap, &oldrids, &oldrids_cap, &oldrows, &oldrows_cap, &nchanged)
             if sr == 1 {
                 r = r + 1
                 continue
@@ -5422,6 +5523,18 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
             return v_null()
         }
         return row.cells[e.col]
+    }
+    if e.kind == EX_ROWID {
+        # the FROM-table rowid (col = FROM slot). Joined rows carry a
+        # per-table rowids array (v_null() where a RIGHT/FULL/LEFT join
+        # padded that table); ordinary rows carry the rowid in row.rowid.
+        if row.rids != null and e.col < row.nrid {
+            return row.rids[e.col]
+        }
+        if e.col == 0 {
+            return v_int(row.rowid)
+        }
+        return v_null()
     }
     if e.kind == EX_UNARY {
         let v: Value = eval_expr(p, row, e.right)
@@ -8211,7 +8324,7 @@ function gen_nested_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis
         width = width + db[0].tables[tis[t]].col_count
         t = t + 1
     }
-    let mut jrow: Row = row_alloc(width)
+    let mut jrow: Row = row_alloc_j(width, ntis)
     while true {
         # build the joined row: concatenate each table's cells in FROM order
         t = 0
@@ -8222,6 +8335,7 @@ function gen_nested_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis
                 jrow.cells[bases[t] + k] = row.cells[k]
                 k = k + 1
             }
+            jrow.rids[t] = v_int(row.rowid)
             if t == 0 {
                 jrow.rowid = row.rowid
             }
@@ -8264,7 +8378,7 @@ function gen_nested_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis
 # Inner steps have no per-step condition (their ON was folded into WHERE),
 # so they behave exactly like the nested loop for the fully-inner case.
 function gen_left_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: ptr<i32>, ntis: i32, bases: ptr<i32>, sel_rows: ptr<ptr<Row> >, sel_cap: ptr<i32>, sel_idx: ptr<ptr<i32> >, sel_idx_cap: ptr<i32>, nsel: ptr<i32>) {
-    let start: Row = row_alloc(0)
+    let start: Row = row_alloc_j(0, ntis)
     start.rowid = 0
     gen_left_step(db, p, sel, tis, ntis, bases, 0, start, 0, sel_rows, sel_cap, sel_idx, sel_idx_cap, nsel)
 }
@@ -8288,11 +8402,16 @@ function gen_left_step(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
     let mut matched: i32 = 0
     let mut r: i32 = 0
     while r < tbl.row_count {
-        let row: Row = row_alloc(w2)
+        let row: Row = row_alloc_j(w2, ntis)
         row.rowid = prefix.rowid
         let mut k: i32 = 0
         while k < plen {
             row.cells[k] = prefix.cells[k]
+            k = k + 1
+        }
+        k = 0
+        while k < t and k < prefix.nrid {
+            row.rids[k] = prefix.rids[k]
             k = k + 1
         }
         let src: Row = tbl.rows[r]
@@ -8301,6 +8420,7 @@ function gen_left_step(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
             row.cells[plen + k] = src.cells[k]
             k = k + 1
         }
+        row.rids[t] = v_int(src.rowid)
         if t == 0 {
             row.rowid = src.rowid
         }
@@ -8320,11 +8440,16 @@ function gen_left_step(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
     }
     # no match on a LEFT step: emit the prefix NULL-padded for this table
     if matched == 0 and t > 0 and jt == JT_LEFT {
-        let row: Row = row_alloc(w2)
+        let row: Row = row_alloc_j(w2, ntis)
         row.rowid = prefix.rowid
         let mut k: i32 = 0
         while k < plen {
             row.cells[k] = prefix.cells[k]
+            k = k + 1
+        }
+        k = 0
+        while k < t and k < prefix.nrid {
+            row.rids[k] = prefix.rids[k]
             k = k + 1
         }
         k = 0
@@ -8354,7 +8479,7 @@ function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis:
     let mut curc: i32 = 0
     let mut ncur: i32 = 0
     rowarr_grow(&cur, &curc, 1)
-    cur[0] = row_alloc(0)
+    cur[0] = row_alloc_j(0, ntis)
     ncur = 1
     let mut plen: i32 = 0
     let mut t: i32 = 0
@@ -8384,7 +8509,7 @@ function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis:
                 q = 0
                 while q < ncur {
                     let prow: Row = cur[q]
-                    let row: Row = row_alloc(w2)
+                    let row: Row = row_alloc_j(w2, ntis)
                     row.rowid = prow.rowid
                     let mut k: i32 = 0
                     while k < plen {
@@ -8396,6 +8521,12 @@ function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis:
                         row.cells[plen + k] = src.cells[k]
                         k = k + 1
                     }
+                    k = 0
+                    while k < t and k < prow.nrid {
+                        row.rids[k] = prow.rids[k]
+                        k = k + 1
+                    }
+                    row.rids[t] = v_int(src.rowid)
                     let mut ok: i32 = 1
                     if sel.from_on != null and sel.from_on[t] >= 0 {
                         ok = v_truth(eval_expr(p, row, sel.from_on[t]))
@@ -8413,13 +8544,14 @@ function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis:
                 }
                 if any == 0 {
                     # preserve this right row: NULL-pad the whole left input
-                    let row: Row = row_alloc(w2)
+                    let row: Row = row_alloc_j(w2, ntis)
                     row.rowid = 0
                     let mut k: i32 = 0
                     while k < tbl.col_count {
                         row.cells[plen + k] = src.cells[k]
                         k = k + 1
                     }
+                    row.rids[t] = v_int(src.rowid)
                     rowarr_grow(&nxt, &nxtc, nnxt + 1)
                     nxt[nnxt] = row
                     nnxt = nnxt + 1
@@ -8436,7 +8568,7 @@ function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis:
                 r = 0
                 while r < tbl.row_count {
                     let src: Row = tbl.rows[r]
-                    let row: Row = row_alloc(w2)
+                    let row: Row = row_alloc_j(w2, ntis)
                     row.rowid = prow.rowid
                     let mut k: i32 = 0
                     while k < plen {
@@ -8448,6 +8580,12 @@ function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis:
                         row.cells[plen + k] = src.cells[k]
                         k = k + 1
                     }
+                    k = 0
+                    while k < t and k < prow.nrid {
+                        row.rids[k] = prow.rids[k]
+                        k = k + 1
+                    }
+                    row.rids[t] = v_int(src.rowid)
                     let mut ok: i32 = 1
                     if sel.from_on != null and sel.from_on[t] >= 0 {
                         ok = v_truth(eval_expr(p, row, sel.from_on[t]))
@@ -8463,13 +8601,19 @@ function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis:
                     r = r + 1
                 }
                 if any == 0 {
-                    let row: Row = row_alloc(w2)
+                    let row: Row = row_alloc_j(w2, ntis)
                     row.rowid = prow.rowid
                     let mut k: i32 = 0
                     while k < plen {
                         row.cells[k] = prow.cells[k]
                         k = k + 1
                     }
+                    k = 0
+                    while k < t and k < prow.nrid {
+                        row.rids[k] = prow.rids[k]
+                        k = k + 1
+                    }
+                    row.rids[t] = v_null()
                     rowarr_grow(&nxt, &nxtc, nnxt + 1)
                     nxt[nnxt] = row
                     nnxt = nnxt + 1
@@ -8485,7 +8629,7 @@ function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis:
                 r = 0
                 while r < tbl.row_count {
                     let src: Row = tbl.rows[r]
-                    let row: Row = row_alloc(w2)
+                    let row: Row = row_alloc_j(w2, ntis)
                     row.rowid = prow.rowid
                     let mut k: i32 = 0
                     while k < plen {
@@ -8497,6 +8641,12 @@ function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis:
                         row.cells[plen + k] = src.cells[k]
                         k = k + 1
                     }
+                    k = 0
+                    while k < t and k < prow.nrid {
+                        row.rids[k] = prow.rids[k]
+                        k = k + 1
+                    }
+                    row.rids[t] = v_int(src.rowid)
                     let mut ok: i32 = 1
                     if sel.from_on != null and sel.from_on[t] >= 0 {
                         ok = v_truth(eval_expr(p, row, sel.from_on[t]))
@@ -8519,13 +8669,19 @@ function gen_outer_flat(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis:
             while q < ncur {
                 if matched[q] == 0 {
                     let prow: Row = cur[q]
-                    let row: Row = row_alloc(w2)
+                    let row: Row = row_alloc_j(w2, ntis)
                     row.rowid = prow.rowid
                     let mut k: i32 = 0
                     while k < plen {
                         row.cells[k] = prow.cells[k]
                         k = k + 1
                     }
+                    k = 0
+                    while k < t and k < prow.nrid {
+                        row.rids[k] = prow.rids[k]
+                        k = k + 1
+                    }
+                    row.rids[t] = v_null()
                     rowarr_grow(&nxt, &nxtc, nnxt + 1)
                     nxt[nnxt] = row
                     nnxt = nnxt + 1
@@ -8610,7 +8766,7 @@ function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
         let mut e: i32 = head[b]
         while e >= 0 {
             if v_compare_coll(ok, hkey[e], jcoll) == 0 {
-                let mut jr2: Row = row_alloc(width)
+                let mut jr2: Row = row_alloc_j(width, 2)
                 let mut k: i32 = 0
                 while k < db[0].tables[outer].col_count {
                     jr2.cells[k] = orow.cells[k]
@@ -8621,6 +8777,9 @@ function gen_hash_rows(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, tis: 
                     jr2.cells[bases[1] + k] = db[0].tables[inner].rows[hrow[e]].cells[k]
                     k = k + 1
                 }
+                jr2.rids[0] = v_int(orow.rowid)
+                jr2.rids[1] = v_int(db[0].tables[inner].rows[hrow[e]].rowid)
+                jr2.rowid = orow.rowid
                 join_emit_row(db, p, sel, jr2, sel_rows, sel_cap, sel_idx, sel_idx_cap, nsel)
             }
             e = chain[e]
@@ -10949,6 +11108,8 @@ function explain_op_name(op: i32, out: ptr<u8>) {
         buf_set_str(out, 127, "Next")
     } elif op == OP_COLUMN {
         buf_set_str(out, 127, "Column")
+    } elif op == OP_ROWID {
+        buf_set_str(out, 127, "Rowid")
     } elif op == OP_LITERAL {
         buf_set_str(out, 127, "Literal")
     } elif op == OP_NEG {
