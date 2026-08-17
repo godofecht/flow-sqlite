@@ -15,7 +15,7 @@ extern {
 }
 
 export const MAX_RECORD: i32 = 1024
-export const MAX_TEXT: i32 = 511
+export const MAX_TEXT: i32 = 4095
 
 # ============================================================================
 # Varints (unsigned 64-bit; signed values cast to u64 for storage)
@@ -309,7 +309,8 @@ export function record_decode(src: ptr<u8>, len: i32, vals: ptr<Value>, maxn: i3
         } elif st == 7 {
             vals[vi] = v_real(get_f64_be(src + pos))
             pos = pos + 8
-        } elif st >= 13 {
+        } elif st >= 13 and (st % 2) == 1 {
+            # TEXT: odd serial types (13, 15, ...)
             let l: i32 = (st - 13) / 2
             let mut l2: i32 = l
             if l2 > MAX_TEXT {
@@ -318,9 +319,13 @@ export function record_decode(src: ptr<u8>, len: i32, vals: ptr<Value>, maxn: i3
             vals[vi] = v_text(src + pos, 0, l2)
             pos = pos + l
         } else {
-            # BLOB (st >= 12, even) — the engine never stores blobs yet
+            # BLOB (st >= 12, even) — the engine stores blobs (X'...' literals)
             let l: i32 = (st - 12) / 2
-            vals[vi] = v_null()
+            let mut l2: i32 = l
+            if l2 > MAX_TEXT {
+                l2 = MAX_TEXT
+            }
+            vals[vi] = v_blob(src + pos, 0, l2)
             pos = pos + l
         }
         vi = vi + 1

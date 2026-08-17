@@ -176,7 +176,7 @@ function aggarr_grow(a: ptr<ptr<AggAcc> >, cap: ptr<i32>, need: i32) {
     while i < nc {
         a[0][i] = AggAcc {
             count: 0, isum: 0, fsum: 0.0, all_int: 0, seen: 0,
-            best: Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: [] },
+            best: Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: null },
             gbuf: null, glen: 0, gcap: 0
         }
         i = i + 1

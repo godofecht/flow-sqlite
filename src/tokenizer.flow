@@ -182,8 +182,12 @@ export function tokenize(sql: string, toks: ptr<Token>, max_toks: i32) -> i32 {
                 if okh == 1 and ((bl - 3) % 2) == 1 {
                     okh = 0
                 }
-                if okh == 1 and bl > 64 {
-                    okh = 0   # too long for the token's raw buffer
+                # a blob may be up to the Value/page ceiling (4096 bytes =
+                # 8192 hex digits + quotes); the raw field is only 64 bytes,
+                # but blob_literal_value reads the original SQL text, so a
+                # long blob is only rejected past the storage ceiling
+                if okh == 1 and bl > 8200 {
+                    okh = 0
                 }
                 let mut tb: Token = empty_token()
                 if okh == 1 {

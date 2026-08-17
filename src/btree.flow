@@ -392,10 +392,64 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
             return 0
         }
         # ---- split the leaf ----
+        # The naive n/2 split ignores the pending cell's size, so a large
+        # record (TEXT now reaches the page ceiling) overflowed whichever
+        # half received it. Walk outward from the middle until both halves
+        # fit with the pending cell: it joins the left (old) page when its
+        # rowid < the separator (largest key of the left half). A feasible
+        # split always exists when the record fits one page alone.
+        let mut ps: ptr<i32> = malloc((n + 1) as i64 * 4) as ptr<i32>
+        let mut pi: i32 = 0
+        ps[0] = 0
+        while pi < n {
+            ps[pi + 1] = ps[pi] + leaf_cell_len(pg, off, pi)
+            pi = pi + 1
+        }
         let mut mid: i32 = n / 2
         if mid < 1 {
             mid = 1
         }
+        let mut found: i32 = 0
+        let mut d: i32 = 0
+        while found == 0 {
+            let mut c: i32 = mid
+            if d > 0 and d % 2 == 1 {
+                c = mid - (d + 1) / 2
+            } elif d > 0 {
+                c = mid + d / 2
+            }
+            if c < 1 {
+                c = 1
+            }
+            if c > n {
+                c = n
+            }
+            let s_left: i32 = ps[c]
+            let s_right: i32 = ps[n] - ps[c]
+            let mut sepk2: i64 = 0
+            leaf_cell_key(pg, off, c - 1, &sepk2)
+            if rowid < sepk2 {
+                if s_left + clen + off + hs + 2 * (c + 1) + 2 <= PAGE_SIZE {
+                    found = 1
+                    mid = c
+                }
+            } else {
+                if s_right + clen + off + hs + 2 * (n - c + 1) + 2 <= PAGE_SIZE {
+                    found = 1
+                    mid = c
+                }
+            }
+            d = d + 1
+            # the alternating walk can visit each c at most twice (clamped
+            # boundary repeats), so 2n iterations cover every split point
+            if d > 2 * n {
+                free(cell as ptr<void>)
+                free(ps as ptr<void>)
+                b_err(db, "row too large")
+                return 1
+            }
+        }
+        free(ps as ptr<void>)
         let np: i32 = pager_alloc(db)
         pg = pager_get(db, pageno)
         let mut npg: ptr<u8> = pager_get(db, np)

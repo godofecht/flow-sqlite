@@ -2694,6 +2694,29 @@ function main() -> i32 {
     # clean up the VACUUM INTO target (persisted next to the test db)
     remove("flow_test_vac.db")
 
+    # ---- long text values (milestone 32: literals + text functions reach the
+    # one-page record ceiling instead of truncating at 62/63/511 chars) ----
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE lt(a INTEGER PRIMARY KEY, b TEXT);", "long text create")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO lt VALUES (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');", "long text insert")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT length(b) FROM lt", 1000, "long text length")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT length(b || 'yy') FROM lt", 1002, "long text concat")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT length(substr(b, 100, 500)) FROM lt", 500, "long text substr")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT length(hex(b)) FROM lt", 2000, "long text hex")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT length(quote(b)) FROM lt", 1002, "long text quote")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT length(printf('%s', b)) FROM lt", 1000, "long text printf")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT length(replace(b, 'aaa', 'Q')) FROM lt", 334, "long text replace")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE lt;", "long text drop")
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

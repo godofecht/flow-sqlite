@@ -435,11 +435,26 @@ function p_new_expr(p: ptr<Parser>) -> i32 {
     exparr_grow(&p[0].arena, &p[0].arena_cap, p[0].nexpr + 1)
     let idx: i32 = p[0].nexpr
     p[0].nexpr = p[0].nexpr + 1
-    p[0].arena[idx] = Expr {
-        kind: EX_LITERAL, op: 0, fnc: 0, col: 0 - 1, coll: 0, ccoll: 0,
-        colname: NameBuf { b: [] }, tabname: NameBuf { b: [] }, lit: v_null(),
-        left: 0 - 1, right: 0 - 1, ti: 0, filter_expr: 0 - 1, more: 0 - 1
-    }
+    # Field-by-field init instead of a whole-Expr copy: the Value inside
+    # holds a 4096-byte text buffer, so a struct assignment would zero 4.5KB
+    # per node (a 200-tuple INSERT makes ~1.8MB of writes per statement).
+    p[0].arena[idx].kind = EX_LITERAL
+    p[0].arena[idx].op = 0
+    p[0].arena[idx].fnc = 0
+    p[0].arena[idx].col = 0 - 1
+    p[0].arena[idx].coll = 0
+    p[0].arena[idx].ccoll = 0
+    p[0].arena[idx].colname = NameBuf { b: [] }
+    p[0].arena[idx].tabname = NameBuf { b: [] }
+    p[0].arena[idx].lit.t = TYPE_NULL
+    p[0].arena[idx].lit.i = 0
+    p[0].arena[idx].lit.r = 0.0
+    p[0].arena[idx].lit.tlen = 0
+    p[0].arena[idx].left = 0 - 1
+    p[0].arena[idx].right = 0 - 1
+    p[0].arena[idx].ti = 0
+    p[0].arena[idx].filter_expr = 0 - 1
+    p[0].arena[idx].more = 0 - 1
     return idx
 }
 
@@ -3058,17 +3073,22 @@ function p_expr_has_window(p: ptr<Parser>, eidx: i32) -> i32 {
 }
 
 # build a TEXT value from a string-literal token (strip quotes, collapse '')
+# The literal is read from the original SQL text (p.sql + t.start, t.len bytes)
+# — the tokenizer's `raw` field is only 64 bytes and would silently truncate
+# long literals, corrupting stored data. The buffer matches the Value text
+# capacity (the one-page record ceiling; larger values error cleanly at
+# record_encode instead of truncating).
 function string_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
-    let mut buf: array<u8, 64> = []
-    let src: ptr<u8> = t[0].raw
+    let mut buf: array<u8, 4096> = []
+    let base: i32 = t[0].start   # offset of the opening quote in p.sql
     let total: i32 = t[0].len
     let mut i: i32 = 1
     let mut j: i32 = 0
-    while i < total - 1 and j < 62 {
-        let c: i32 = src[i] as i32
+    while i < total - 1 and j < 4095 {
+        let c: i32 = p[0].sql[base + i] as i32
         if c == 39 {
             # '' escape
-            let nxt: i32 = src[i + 1] as i32
+            let nxt: i32 = p[0].sql[base + i + 1] as i32
             if nxt == 39 {
                 buf[j] = 39
                 j = j + 1
@@ -3077,7 +3097,7 @@ function string_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
                 i = i + 1
             }
         } else {
-            buf[j] = src[i]
+            buf[j] = p[0].sql[base + i]
             j = j + 1
             i = i + 1
         }
@@ -3087,15 +3107,17 @@ function string_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
 }
 
 # build a BLOB value from a blob-literal token (hex digits between the
-# quotes; the tokenizer guarantees an even digit count)
+# quotes; the tokenizer guarantees an even digit count). Read from the
+# original SQL text like string_literal_value — the tokenizer's 64-byte raw
+# field caps blobs at 32 bytes, far below the Value/page ceiling.
 function blob_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
-    let mut buf: array<u8, 512> = []
-    let src: ptr<u8> = t[0].raw
+    let mut buf: array<u8, 4096> = []
+    let base: i32 = t[0].start
     let total: i32 = t[0].len
     let mut i: i32 = 2   # skip x'
     let mut j: i32 = 0
-    while i < total - 1 and j < 511 {
-        let mut hi: i32 = src[i] as i32
+    while i < total - 1 and j < 4095 {
+        let mut hi: i32 = p[0].sql[base + i] as i32
         if hi >= 97 {
             hi = hi - 87
         } elif hi >= 65 {
@@ -3103,7 +3125,7 @@ function blob_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
         } else {
             hi = hi - 48
         }
-        let mut lo: i32 = src[i + 1] as i32
+        let mut lo: i32 = p[0].sql[base + i + 1] as i32
         if lo >= 97 {
             lo = lo - 87
         } elif lo >= 65 {

@@ -1285,7 +1285,12 @@ export function find_index(db: ptr<Database>, name: ptr<u8>) -> i32 {
 # Row ownership helpers
 # ============================================================================
 
-# a fresh row with ncells zeroed cells (owned by the caller)
+# a fresh row with ncells zeroed cells (owned by the caller). The cells are
+# initialized field-by-field: a whole-Value assignment would copy the 4096-
+# byte text buffer per cell (~8KB of memsets per 2-column row), which showed
+# up as the dominant cost in deepsplit inserts after the buffer grew.
+# Fields are written individually and txt is left untouched (tlen=0 means no
+# reader looks at it).
 export function row_alloc(ncells: i32) -> Row {
     let mut r: Row = Row { cells: null, cap: 0, rowid: 0 }
     if ncells > 0 {
@@ -1293,7 +1298,10 @@ export function row_alloc(ncells: i32) -> Row {
         r.cap = ncells
         let mut k: i32 = 0
         while k < ncells {
-            r.cells[k] = v_null()
+            r.cells[k].t = TYPE_NULL
+            r.cells[k].i = 0
+            r.cells[k].r = 0.0
+            r.cells[k].tlen = 0
             k = k + 1
         }
     }

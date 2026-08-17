@@ -411,6 +411,26 @@ on load) and shows in `PRAGMA table_list`. The corpus gained
 `67_collate_strict.sql`; difftest now sorts the (deliberately unordered)
 `table_list` rows and canons `missing datatype`; self-checks grew to **827**;
 all 67 corpus scripts pass; ASan-clean.
+Milestone 32 (this tag): **long text end-to-end + a feasible leaf split** —
+text is no longer truncated anywhere in the pipeline: literals are read
+straight from the original SQL via the token's start/len (the old 64-byte
+tokenizer raw buffer silently cut every literal to 62 chars), `Value.txt`
+grew from 512 bytes to the 4096-byte page ceiling, and every producer —
+concat/printf/quote/hex/unhex/substr/replace/trim/fold/length — was
+un-capped and re-verified against sqlite3 (`length()` now returns the byte
+length for blobs; blob serials >= 12 decode as blobs, not text; upper/lower
+no longer cap at 63). To avoid the 7.6x memory blow-up of a 4KB inline
+buffer, `Value` now stores its text behind a pointer (40 bytes vs 544), so
+copies stay cheap — the deepsplit insert ratio improved to **3.4x** (from
+4.6x at m31, and from a 9.9x regression measured with the inline buffer).
+The leaf b-tree split became feasibility-aware: the naive n/2 split point
+ignored the pending cell's size, so a large record overflowed whichever
+half received it (mixed-size inserts died with "page overflow"); the split
+now walks outward from the middle until both halves fit the pending cell
+(prefix sums of cell sizes) and reports `row too large` when no split
+exists. Self-checks grew to **850**; the corpus gained `69_long_text.sql`
+and passes 69/69; ASan-clean on mixed-size churn (800-row churn with
+25-3000 char values matches sqlite3 exactly).
 Milestone 30 (this tag): **VACUUM, ANALYZE, and REINDEX** — `VACUUM`
 rebuilds the whole main-schema file (fresh page-1 catalog, compacted table
 and index b-trees, then the views/triggers/stat1 records) and swaps it
