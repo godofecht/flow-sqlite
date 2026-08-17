@@ -1,3 +1,5 @@
+import sqlite.perf { ph_now, ph_add, PH_PAGEIO }
+
 # pager.flow — on-disk page manager (SQLite file format, milestone 2)
 # A fixed-size page cache over the FILE* APIs: 4096-byte pages, dirty
 # writeback on eviction/flush/close, the 100-byte database header on page 1,
@@ -17,7 +19,57 @@ extern {
     function fflush(fp: ptr<u8>) -> i32
     function memset(dst: ptr<u8>, c: i32, n: i64) -> ptr<u8>
     function remove(path: string) -> i32
+    function malloc(size: i64) -> ptr<void>
+    function realloc(p: ptr<void>, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function ftell(fp: ptr<u8>) -> i64
+    function flow_ftruncate(fp: ptr<u8>, len: i64) -> i32
 }
+
+# fileno/ftruncate clash with the system prototypes (stdio.h declares
+# `int fileno(FILE *)` and unistd.h isn't among the transpiler's includes),
+# so a tiny C shim is embedded instead — the transpiler skips emitting a
+# conflicting prototype for @cEmbed functions.
+@cEmbed("#include <unistd.h>")
+@cEmbed("static inline int32_t flow_ftruncate(void* fp, int64_t len) { FILE* f = (FILE*)fp; return ftruncate(fileno(f), (off_t)len); }")
+
+# ---- write-ahead log (milestone 31: journal_mode=WAL) ----
+# A real sqlite WAL: the <database>-wal file is a 32-byte header followed by
+# fixed-size frames of 24-byte frame header + PAGE_SIZE of page content.
+# Frames are append-only; a frame whose db-size field is nonzero is the last
+# frame of a committed transaction. The -shm file exists (32768 bytes) and
+# carries a minimal wal-index header for format fidelity, but this engine is
+# single-connection and keeps its wal-index in memory (the `wpage` shadow),
+# so the shm content is informational only.
+#
+# WAL header (all big-endian u32):
+#   0  magic 0x377f0682 (checksums computed over little-endian words)
+#   4  format version 3007000
+#   8  page size
+#   12 checkpoint sequence number
+#   16 salt-1 / 20 salt-2 (validated per frame; changed on every reset)
+#   24 checksum-1 / 28 checksum-2 (over the first 24 header bytes)
+# Frame (4120 bytes):
+#   0  page number / 4 db size after commit (0 = not a commit frame)
+#   8  salt-1 / 12 salt-2 / 16 checksum-1 / 20 checksum-2
+#   24 .. 4120 page content
+##   Checksum (sqlite's walChecksumBytes with magic 0x377f0682, little-
+#   endian words): for each 8-byte pair: s0 += w0 + s1; s1 += w1 + s0
+#   (mod 2^32). The header checksum covers the first 24 bytes (init 0,0);
+#   each frame's checksum chains from the previous state over the frame's
+#   first 8 bytes (page number + db size) and the page content. A frame is
+#   valid iff its salts match the header AND its checksum matches the
+#   chained computation. (Verified byte-compatible against sqlite3 3.x on
+#   this machine: the -wal files this engine writes are readable by sqlite.)
+#
+# Recovery (pager_open, and after a crash): walk frames; the last frame with
+# db-size != 0 is the commit point; every frame up to and including it is
+# applied to the database file (later frames for the same page win), then the
+# wal is reset with fresh salts. Uncommitted frames after the last commit are
+# discarded — committed transactions survive a crash, uncommitted ones do not.
+#
+# Checkpoint (PRAGMA wal_checkpoint, on close, autocheckpoint): copy committed
+# frames into the database file, then truncate the wal and bump the salts.
 
 # ============================================================================
 # Rollback journal (milestone 2: transactions)
@@ -45,6 +97,10 @@ extern {
 export const PAGE_SIZE: i32 = 4096
 export const HEADER_SIZE: i32 = 100
 export const NCACHE: i32 = 32
+const WAL_HDR: i32 = 32
+const WAL_FRAME: i32 = 4120   # 24-byte frame header + 4096 page content
+const WAL_MAGIC: i32 = 931154562       # 0x377f0682 (little-endian checksums)
+const WAL_MAGIC_READ: i32 = 931154563  # 0x377f0683 (big-endian checksums)
 
 export struct Page {
     valid: i32,
@@ -77,7 +133,19 @@ export struct DbFile {
     jn: i32,                # number of records in the journal
     stmt: i32,              # statement sequence (for statement savepoints)
     jpath: array<u8, 160>,  # "<database>-journal" path
-    jflag: array<i32, 32>   # per cache slot: last statement that journaled it
+    jflag: array<i32, 32>,  # per cache slot: last statement that journaled it
+    # ---- write-ahead log state (milestone 31: journal_mode=WAL) ----
+    wpath: array<u8, 160>,  # "<database>-wal" path
+    shmpath: array<u8, 160>,  # "<database>-shm" path
+    wfp: ptr<u8>,           # wal file handle (null when closed)
+    wok: i32,               # 1 while the wal is active (jmode == 4)
+    wsalt1: i64, wsalt2: i64,  # u32 salts in the wal header
+    wc1: i64, wc2: i64,     # u32 checksum state after the last frame
+    wnf: i32,               # number of frames in the wal file
+    wdb: i32,               # db size from the last commit frame (0 = none)
+    wseq: i64,              # checkpoint sequence (wal header field 12)
+    wtx: i32,               # wnf recorded at pager_begin_tx (rollback point)
+    wauto: i32              # PRAGMA wal_autocheckpoint frame threshold
 }
 
 const JREC: i32 = 4104   # journal record size: 4 pageno + 4 pad + 4096 content
@@ -121,16 +189,29 @@ export function wr64(p: ptr<u8>, o: i32, v: i64) {
     p[o + 7] = (v % 256) as u8
 }
 
+# wr16/wr32 write big-endian. The value may be a wrapped negative i32
+# (anything with the top bit set, e.g. wal salts and checksums); byte
+# extraction must happen on the unsigned interpretation or C's signed
+# division/% corrupts every byte. rd16/rd32 read back via multiplication,
+# which is correct for any byte pattern.
 export function wr16(p: ptr<u8>, o: i32, v: i32) {
-    p[o] = (v / 256) as u8
-    p[o + 1] = (v % 256) as u8
+    let mut u: i64 = v as i64
+    if u < 0 {
+        u = u + 65536
+    }
+    p[o] = (u / 256) as u8
+    p[o + 1] = (u % 256) as u8
 }
 
 export function wr32(p: ptr<u8>, o: i32, v: i32) {
-    p[o] = ((v / 16777216) % 256) as u8
-    p[o + 1] = ((v / 65536) % 256) as u8
-    p[o + 2] = ((v / 256) % 256) as u8
-    p[o + 3] = (v % 256) as u8
+    let mut u: i64 = v as i64
+    if u < 0 {
+        u = u + 4294967296
+    }
+    p[o] = ((u / 16777216) % 256) as u8
+    p[o + 1] = ((u / 65536) % 256) as u8
+    p[o + 2] = ((u / 256) % 256) as u8
+    p[o + 3] = (u % 256) as u8
 }
 
 # ============================================================================
@@ -157,6 +238,19 @@ export function pager_init(db: ptr<DbFile>) {
     db[0].jn = 0
     db[0].stmt = 0
     db[0].jpath[0] = 0
+    db[0].wpath[0] = 0
+    db[0].shmpath[0] = 0
+    db[0].wfp = null
+    db[0].wok = 0
+    db[0].wsalt1 = 0
+    db[0].wsalt2 = 0
+    db[0].wc1 = 0
+    db[0].wc2 = 0
+    db[0].wnf = 0
+    db[0].wdb = 0
+    db[0].wseq = 0
+    db[0].wtx = 0
+    db[0].wauto = 1000
     let mut i: i32 = 0
     while i < NCACHE {
         db[0].jflag[i] = 0 - 1
@@ -205,9 +299,49 @@ function build_jpath(db: ptr<DbFile>, path: string) {
     db[0].jpath[i + 8] = 0
 }
 
+# build the wal path ("<database>-wal") into db[0].wpath
+function build_wpath(db: ptr<DbFile>, path: string) {
+    let mut i: i32 = 0
+    let p: ptr<u8> = path
+    while i < 140 {
+        let c: i32 = p[i] as i32
+        if c == 0 {
+            break
+        }
+        db[0].wpath[i] = p[i]
+        i = i + 1
+    }
+    db[0].wpath[i] = 45      # '-'
+    db[0].wpath[i + 1] = 119 # w
+    db[0].wpath[i + 2] = 97  # a
+    db[0].wpath[i + 3] = 108 # l
+    db[0].wpath[i + 4] = 0
+}
+
+# build the shm path ("<database>-shm") into db[0].shmpath
+function build_shmpath(db: ptr<DbFile>, path: string) {
+    let mut i: i32 = 0
+    let p: ptr<u8> = path
+    while i < 140 {
+        let c: i32 = p[i] as i32
+        if c == 0 {
+            break
+        }
+        db[0].shmpath[i] = p[i]
+        i = i + 1
+    }
+    db[0].shmpath[i] = 45      # '-'
+    db[0].shmpath[i + 1] = 115 # s
+    db[0].shmpath[i + 2] = 104 # h
+    db[0].shmpath[i + 3] = 109 # m
+    db[0].shmpath[i + 4] = 0
+}
+
 # Open (or create) a database file. fresh == 1 truncates/creates a new file.
 export function pager_open(db: ptr<DbFile>, path: string, fresh: i32) -> i32 {
     build_jpath(db, path)
+    build_wpath(db, path)
+    build_shmpath(db, path)
     let mut fp: ptr<u8> = null
     let mut is_new: i32 = 0
     if fresh == 1 {
@@ -274,6 +408,30 @@ export function pager_open(db: ptr<DbFile>, path: string, fresh: i32) -> i32 {
         }
         m = m + 1
     }
+    # header bytes 18-19: 2,2 means the file is in WAL mode; open + recover
+    # the wal before reading the rest of the header (recovery may rewrite
+    # page 1 in the file, and wdb carries the committed db size)
+    let v1: i32 = pg1[18] as i32
+    let v2: i32 = pg1[19] as i32
+    if v1 == 2 and v2 == 2 {
+        db[0].jmode = 4
+        let wrc: i32 = wal_open(db)
+        if wrc != 0 {
+            return 1
+        }
+        wal_recover(db)
+        pager_read_hdr(db)
+        if db[0].wdb > 0 {
+            if db[0].page_count < db[0].wdb {
+                db[0].page_count = db[0].wdb
+            }
+            if db[0].largest < db[0].wdb {
+                db[0].largest = db[0].wdb
+            }
+        }
+        return 0
+    }
+    db[0].jmode = 0
     pager_read_hdr(db)
     return 0
 }
@@ -302,8 +460,13 @@ export function hdr_write(db: ptr<DbFile>) {
         m = m + 1
     }
     wr16(pg1, 16, PAGE_SIZE)
-    pg1[18] = 1
-    pg1[19] = 1
+    if db[0].jmode == 4 {
+        pg1[18] = 2
+        pg1[19] = 2
+    } else {
+        pg1[18] = 1
+        pg1[19] = 1
+    }
     pg1[20] = 0
     pg1[21] = 64
     pg1[22] = 32
@@ -335,9 +498,11 @@ export function hdr_write(db: ptr<DbFile>) {
 # NOTE: the returned pointer is only valid until the next pager call that
 # loads a different page — re-fetch after nested pager operations.
 export function pager_get(db: ptr<DbFile>, pageno: i32) -> ptr<u8> {
+    let t0: i64 = ph_now()
     let mut i: i32 = 0
     while i < db[0].ncache {
         if db[0].pages[i].valid == 1 and db[0].pages[i].pageno == pageno {
+            ph_add(PH_PAGEIO, ph_now() - t0)
             return db[0].pages[i].data
         }
         i = i + 1
@@ -349,10 +514,16 @@ export function pager_get(db: ptr<DbFile>, pageno: i32) -> ptr<u8> {
     }
     let mut p: Page = db[0].pages[slot]
     if p.valid == 1 and p.dirty == 1 {
-        # write back the evicted page
-        let off: i64 = (p.pageno - 1) * PAGE_SIZE
-        fseek(db[0].fp, off, 0)
-        fwrite(p.data, PAGE_SIZE, 1, db[0].fp)
+        if db[0].wok == 1 {
+            # WAL mode: the wal is the only write path; the db file is only
+            # touched by checkpoint/recovery
+            wal_append(db, p.pageno, p.data, 0)
+        } else {
+            # write back the evicted page
+            let off: i64 = (p.pageno - 1) * PAGE_SIZE
+            fseek(db[0].fp, off, 0)
+            fwrite(p.data, PAGE_SIZE, 1, db[0].fp)
+        }
     }
     db[0].pages[slot].valid = 1
     db[0].pages[slot].dirty = 0
@@ -362,6 +533,12 @@ export function pager_get(db: ptr<DbFile>, pageno: i32) -> ptr<u8> {
     let off2: i64 = (pageno - 1) * PAGE_SIZE
     fseek(db[0].fp, off2, 0)
     let rd: i64 = fread(db[0].pages[slot].data, 1, PAGE_SIZE, db[0].fp)
+    if db[0].wok == 1 {
+        # WAL mode: the wal holds the authoritative version of any page that
+        # was written since the last checkpoint — overlay its latest frame
+        wal_find(db, pageno, db[0].pages[slot].data)
+    }
+    ph_add(PH_PAGEIO, ph_now() - t0)
     return db[0].pages[slot].data
 }
 
@@ -375,7 +552,7 @@ export function pager_dirty(db: ptr<DbFile>, pageno: i32) {
             # from the file — the cache buffer has already been modified).
             # The file still holds the original unless the page was written
             # back mid-statement, in which case it was already journaled.
-            if db[0].in_tx == 1 and db[0].jflag[i] != db[0].stmt {
+            if db[0].in_tx == 1 and db[0].jflag[i] != db[0].stmt and db[0].wok == 0 {
                 j_append(db, pageno)
                 db[0].jflag[i] = db[0].stmt
             }
@@ -433,6 +610,26 @@ export function pager_free(db: ptr<DbFile>, pageno: i32) {
 }
 
 export function pager_flush(db: ptr<DbFile>) {
+    # perf: pager_flush is the per-statement + commit write-out in both modes
+    # (journal: page write-back; WAL: frame appends), so it belongs to PAGEIO
+    let t0: i64 = ph_now()
+    if db[0].wok == 1 {
+        # WAL mode: every dirty page becomes a wal frame (db-size 0; the
+        # commit marker is set on the last frame at pager_commit)
+        let mut i: i32 = 0
+        while i < db[0].ncache {
+            if db[0].pages[i].valid == 1 and db[0].pages[i].dirty == 1 {
+                wal_append(db, db[0].pages[i].pageno, db[0].pages[i].data, 0)
+                db[0].pages[i].dirty = 0
+            }
+            i = i + 1
+        }
+        if db[0].wfp != null {
+            fflush(db[0].wfp)
+        }
+        ph_add(PH_PAGEIO, ph_now() - t0)
+        return
+    }
     let mut i: i32 = 0
     while i < db[0].ncache {
         let mut p: Page = db[0].pages[i]
@@ -445,11 +642,29 @@ export function pager_flush(db: ptr<DbFile>) {
         i = i + 1
     }
     fflush(db[0].fp)
+    ph_add(PH_PAGEIO, ph_now() - t0)
 }
 
 export function pager_close(db: ptr<DbFile>) {
     if db[0].ok == 1 {
-        pager_flush(db)
+        if db[0].wok == 1 {
+            # clean close: flush, backfill everything into the db file, then
+            # leave a 0-byte wal + 32768-byte shm, exactly like sqlite
+            pager_flush(db)
+            wal_checkpoint(db, 0)
+            if db[0].wfp != null {
+                fclose(db[0].wfp)
+                db[0].wfp = null
+            }
+            let f2: ptr<u8> = fopen(db[0].wpath as string, "r+b")
+            if f2 != null {
+                flow_ftruncate(f2, 0)
+                fclose(f2)
+            }
+            db[0].wok = 0
+        } else {
+            pager_flush(db)
+        }
         fclose(db[0].fp)
         db[0].fp = null
         db[0].ok = 0
@@ -487,7 +702,9 @@ function j_open(db: ptr<DbFile>) -> i32 {
 # The header's record count is rewritten after each append so crash recovery
 # knows how many records are valid.
 function j_append(db: ptr<DbFile>, pageno: i32) {
+    let t0: i64 = ph_now()
     if j_open(db) != 0 {
+        ph_add(PH_PAGEIO, ph_now() - t0)
         return
     }
     let mut rec: array<u8, 4104> = []
@@ -506,6 +723,7 @@ function j_append(db: ptr<DbFile>, pageno: i32) {
     wr64(nb, 0, db[0].jn)
     fseek(db[0].jfp, 16, 0)
     fwrite(nb, 8, 1, db[0].jfp)
+    ph_add(PH_PAGEIO, ph_now() - t0)
 }
 
 # apply journal records [jf, jt) to the database file in REVERSE order:
@@ -564,6 +782,9 @@ export function pager_begin_tx(db: ptr<DbFile>) -> i32 {
     db[0].in_tx = 1
     db[0].stmt = 0
     db[0].jn = 0
+    if db[0].wok == 1 {
+        db[0].wtx = db[0].wnf   # whole-tx rollback truncates back to here
+    }
     # stale per-slot "journaled in statement N" flags from a previous tx must
     # not suppress journaling in this one
     let mut i: i32 = 0
@@ -576,16 +797,33 @@ export function pager_begin_tx(db: ptr<DbFile>) -> i32 {
 
 # statement savepoint: flush so the journal's "original" for this statement
 # is the state after all prior statements of the tx. Returns the journal
-# record index at the savepoint.
+# record index at the savepoint (in WAL mode: the frame count).
 export function pager_stmt_begin(db: ptr<DbFile>) -> i32 {
     pager_flush(db)
     db[0].stmt = db[0].stmt + 1
+    if db[0].wok == 1 {
+        return db[0].wnf
+    }
     return db[0].jn
 }
 
 # undo everything the statement wrote since the savepoint (statement rollback)
 export function pager_stmt_rollback(db: ptr<DbFile>, sp: i32) {
-    if db[0].in_tx == 0 or db[0].jfp == null {
+    if db[0].in_tx == 0 {
+        return
+    }
+    if db[0].wok == 1 {
+        # WAL mode: the statement's frames were appended after the savepoint
+        # frame count; truncating the wal removes exactly them. The cache is
+        # invalidated so pages re-read from the db file + remaining frames.
+        if db[0].wnf > sp {
+            wal_truncate(db, sp, 0)
+        }
+        pager_invalidate(db)
+        pager_read_hdr(db)
+        return
+    }
+    if db[0].jfp == null {
         return
     }
     if db[0].jn > sp {
@@ -600,9 +838,48 @@ export function pager_stmt_rollback(db: ptr<DbFile>, sp: i32) {
     pager_read_hdr(db)
 }
 
-# commit: flush all pages, then delete the journal
+# commit: flush all pages, then delete the journal. In WAL mode the dirty
+# pages become wal frames and the last one carries the commit marker.
 export function pager_commit(db: ptr<DbFile>) -> i32 {
     if db[0].in_tx == 0 {
+        return 0
+    }
+    if db[0].wok == 1 {
+        # append every still-dirty page as a frame; the last one gets the
+        # commit marker (db-size set) inline, like sqlite
+        let mut lastidx: i32 = 0 - 1
+        let mut i: i32 = 0
+        while i < db[0].ncache {
+            if db[0].pages[i].valid == 1 and db[0].pages[i].dirty == 1 {
+                lastidx = i
+            }
+            i = i + 1
+        }
+        let mut j: i32 = 0
+        while j < db[0].ncache {
+            if db[0].pages[j].valid == 1 and db[0].pages[j].dirty == 1 {
+                let mut ic: i32 = 0
+                if j == lastidx {
+                    ic = 1
+                }
+                wal_append(db, db[0].pages[j].pageno, db[0].pages[j].data, ic)
+                db[0].pages[j].dirty = 0
+            }
+            j = j + 1
+        }
+        if lastidx < 0 and db[0].wnf > db[0].wtx {
+            # nothing to flush, but this tx appended frames earlier (statement
+            # boundary flushes): mark the last one as the commit frame
+            wal_patch_commit(db, db[0].wnf)
+        }
+        if db[0].wfp != null {
+            fflush(db[0].wfp)
+        }
+        db[0].in_tx = 0
+        # autocheckpoint: keep the wal bounded like sqlite's default
+        if db[0].wauto > 0 and db[0].wnf >= db[0].wauto {
+            wal_checkpoint(db, 0)
+        }
         return 0
     }
     pager_flush(db)
@@ -611,9 +888,19 @@ export function pager_commit(db: ptr<DbFile>) -> i32 {
     return 0
 }
 
-# roll back the whole transaction: apply every record, then delete the journal
+# roll back the whole transaction: apply every record, then delete the journal.
+# In WAL mode: truncate the wal back to the tx's start frame count.
 export function pager_rollback(db: ptr<DbFile>) -> i32 {
     if db[0].in_tx == 0 {
+        return 0
+    }
+    if db[0].wok == 1 {
+        if db[0].wnf > db[0].wtx {
+            wal_truncate(db, db[0].wtx, 0)
+        }
+        db[0].in_tx = 0
+        pager_invalidate(db)
+        pager_read_hdr(db)
         return 0
     }
     if db[0].jfp != null and db[0].jn > 0 {
@@ -662,11 +949,20 @@ export function pager_recover(db: ptr<DbFile>) -> i32 {
 }
 
 # simulate a crash: flush dirty pages to disk, close both files, but LEAVE
-# the journal behind (a hot journal for the next open to recover)
+# the journal behind (a hot journal for the next open to recover). In WAL
+# mode the wal itself is the crash log: dirty pages are appended as frames
+# (committed or not) and the next open's recovery discards anything past the
+# last commit marker.
 export function pager_crash(db: ptr<DbFile>) {
     if db[0].ok == 1 {
         pager_flush(db)
-        if db[0].jfp != null {
+        if db[0].wok == 1 {
+            if db[0].wfp != null {
+                fflush(db[0].wfp)
+                fclose(db[0].wfp)
+                db[0].wfp = null
+            }
+        } elif db[0].jfp != null {
             fclose(db[0].jfp)
             db[0].jfp = null
         }
@@ -674,4 +970,520 @@ export function pager_crash(db: ptr<DbFile>) {
         db[0].fp = null
         db[0].ok = 0
     }
+}
+
+# ============================================================================
+# Write-ahead log (milestone 31: journal_mode=WAL)
+# ============================================================================
+
+# chain the sqlite WAL checksum over buf[0..n) (n a multiple of 8). The words
+# are read little-endian (magic 0x377f0682); per 8-byte pair:
+#   s0 += w0 + s1;  s1 += w1 + s0   (mod 2^32)
+function ck_chain(c1: ptr<i64>, c2: ptr<i64>, buf: ptr<u8>, n: i32) {
+    let mut i: i32 = 0
+    while i + 7 < n {
+        let mut w0: i64 = buf[i] as i64
+        w0 = w0 + (buf[i + 1] as i64) * 256
+        w0 = w0 + (buf[i + 2] as i64) * 65536
+        w0 = w0 + (buf[i + 3] as i64) * 16777216
+        let mut w1: i64 = buf[i + 4] as i64
+        w1 = w1 + (buf[i + 5] as i64) * 256
+        w1 = w1 + (buf[i + 6] as i64) * 65536
+        w1 = w1 + (buf[i + 7] as i64) * 16777216
+        c1[0] = c1[0] + w0 + c2[0]
+        c2[0] = c2[0] + w1 + c1[0]
+        c1[0] = c1[0] % 4294967296
+        c2[0] = c2[0] % 4294967296
+        i = i + 8
+    }
+}
+
+# fresh salts. Deterministic (derived from the checkpoint sequence and page
+# count): the wal is physically truncated on every reset, so stale frames
+# can never be mistaken for new ones and unpredictability is not required.
+function wal_new_salts(db: ptr<DbFile>) {
+    db[0].wseq = db[0].wseq + 1
+    db[0].wsalt1 = ((db[0].wseq * 2654435761) + 12345) % 4294967296
+    db[0].wsalt2 = ((db[0].page_count as i64) * 40503 + db[0].wseq * 7 + 99991) % 4294967296
+}
+
+# write a fresh 32-byte wal header (new salts, zero frames) and reset the
+# chained checksum state to "after the header".
+function wal_write_hdr(db: ptr<DbFile>) {
+    wal_new_salts(db)
+    let mut hd: array<u8, 32> = []
+    wr32(hd, 0, WAL_MAGIC)
+    wr32(hd, 4, 3007000)
+    wr32(hd, 8, PAGE_SIZE)
+    wr32(hd, 12, db[0].wseq as i32)
+    wr32(hd, 16, db[0].wsalt1 as i32)
+    wr32(hd, 20, db[0].wsalt2 as i32)
+    let mut c1: i64 = 0
+    let mut c2: i64 = 0
+    ck_chain(&c1, &c2, hd, 24)
+    wr32(hd, 24, c1 as i32)
+    wr32(hd, 28, c2 as i32)
+    fseek(db[0].wfp, 0, 0)
+    fwrite(hd, 32, 1, db[0].wfp)
+    fflush(db[0].wfp)
+    db[0].wc1 = c1
+    db[0].wc2 = c2
+    db[0].wnf = 0
+}
+
+# reset the wal to an empty state: truncate the file and write a fresh header
+function wal_reset(db: ptr<DbFile>) {
+    if db[0].wfp != null {
+        fclose(db[0].wfp)
+        db[0].wfp = null
+    }
+    let wp: string = db[0].wpath
+    db[0].wfp = fopen(wp, "w+b")
+    if db[0].wfp == null {
+        db[0].wok = 0
+        return
+    }
+    wal_write_hdr(db)
+}
+
+# write the (informational but well-formed) 32768-byte -shm file: a wal-index
+# header (two WalIndexHdr copies + WalCkptInfo, native little-endian) then
+# zeros. Only this engine reads it; the bytes match what sqlite would build.
+function wal_write_shm(db: ptr<DbFile>) {
+    let mut buf: ptr<u8> = malloc(32768) as ptr<u8>
+    if buf == null {
+        return
+    }
+    memset(buf, 0, 32768)
+    wr32(buf, 0, 3007000)     # iVersion
+    wr32(buf, 8, 0)           # iChange
+    buf[12] = 1               # isInit
+    buf[13] = 0               # bigEndCksum (little-endian checksums)
+    buf[14] = (PAGE_SIZE % 256) as u8
+    buf[15] = ((PAGE_SIZE / 256) % 256) as u8
+    wr32(buf, 16, db[0].wnf)  # mxFrame
+    wr32(buf, 20, db[0].page_count)  # nPage
+    wr32(buf, 32, db[0].wsalt1 as i32)
+    wr32(buf, 36, db[0].wsalt2 as i32)
+    let mut c1: i64 = 0
+    let mut c2: i64 = 0
+    ck_chain(&c1, &c2, buf, 40)
+    wr32(buf, 40, c1 as i32)
+    wr32(buf, 44, c2 as i32)
+    # second copy of the 48-byte header at offset 48
+    let mut i: i32 = 0
+    while i < 48 {
+        buf[48 + i] = buf[i]
+        i = i + 1
+    }
+    let sh: string = db[0].shmpath
+    let f2: ptr<u8> = fopen(sh, "w+b")
+    if f2 != null {
+        fwrite(buf, 32768, 1, f2)
+        fclose(f2)
+    }
+    free(buf as ptr<void>)
+}
+
+# open (or create) the wal file and read its header; recovery is separate.
+# A missing/empty/garbage file starts a fresh wal. Returns 0 ok, 1 error.
+function wal_open(db: ptr<DbFile>) -> i32 {
+    let wp: string = db[0].wpath
+    db[0].wfp = fopen(wp, "r+b")
+    let mut fresh: i32 = 0
+    if db[0].wfp == null {
+        db[0].wfp = fopen(wp, "w+b")
+        if db[0].wfp == null {
+            pager_set_err(db, "unable to open database file")
+            return 1
+        }
+        fresh = 1
+    }
+    if fresh == 1 {
+        wal_write_hdr(db)
+    } else {
+        let mut hd: array<u8, 32> = []
+        fseek(db[0].wfp, 0, 0)
+        let got: i64 = fread(hd, 1, 32, db[0].wfp)
+        let magic: i32 = rd32(hd, 0)
+        if got >= 32 and (magic == WAL_MAGIC or magic == WAL_MAGIC_READ) and rd32(hd, 8) == PAGE_SIZE {
+            db[0].wsalt1 = rd32(hd, 16) as i64
+            db[0].wsalt2 = rd32(hd, 20) as i64
+            db[0].wseq = rd32(hd, 12) as i64
+            fseek(db[0].wfp, 0, 2)
+            let sz: i64 = ftell(db[0].wfp)
+            db[0].wnf = ((sz - 32) / WAL_FRAME) as i32
+            # the stored header checksum must validate (a torn header is a crash)
+            let mut c1: i64 = 0
+            let mut c2: i64 = 0
+            ck_chain(&c1, &c2, hd, 24)
+            if (c1 as i32) != rd32(hd, 24) or (c2 as i32) != rd32(hd, 28) {
+                wal_reset(db)
+            } else {
+                wal_recalc_state(db)
+            }
+        } else {
+            wal_reset(db)
+        }
+    }
+    db[0].wok = 1
+    wal_write_shm(db)
+    return 0
+}
+
+# recompute the chained checksum state through the current last frame
+function wal_recalc_state(db: ptr<DbFile>) {
+    let mut c1: i64 = 0
+    let mut c2: i64 = 0
+    let mut hd: array<u8, 32> = []
+    fseek(db[0].wfp, 0, 0)
+    fread(hd, 1, 32, db[0].wfp)
+    ck_chain(&c1, &c2, hd, 24)
+    let mut f: i32 = 1
+    while f <= db[0].wnf {
+        let off: i64 = 32 + (f - 1) * WAL_FRAME
+        let mut fh: array<u8, 24> = []
+        fseek(db[0].wfp, off, 0)
+        fread(fh, 1, 24, db[0].wfp)
+        ck_chain(&c1, &c2, fh, 8)
+        let mut content: array<u8, 4096> = []
+        fread(content, 1, PAGE_SIZE, db[0].wfp)
+        ck_chain(&c1, &c2, content, PAGE_SIZE)
+        f = f + 1
+    }
+    db[0].wc1 = c1
+    db[0].wc2 = c2
+}
+
+# append one frame (pageno + content). is_commit == 1 sets the db-size field
+# (the commit marker). Returns 0 ok, 1 error.
+function wal_append(db: ptr<DbFile>, pageno: i32, content: ptr<u8>, is_commit: i32) -> i32 {
+    if db[0].wfp == null {
+        return 1
+    }
+    let mut fh: array<u8, 24> = []
+    wr32(fh, 0, pageno)
+    if is_commit == 1 {
+        wr32(fh, 4, db[0].page_count)
+    } else {
+        wr32(fh, 4, 0)
+    }
+    wr32(fh, 8, db[0].wsalt1 as i32)
+    wr32(fh, 12, db[0].wsalt2 as i32)
+    let mut c1: i64 = db[0].wc1
+    let mut c2: i64 = db[0].wc2
+    ck_chain(&c1, &c2, fh, 8)
+    ck_chain(&c1, &c2, content, PAGE_SIZE)
+    wr32(fh, 16, c1 as i32)
+    wr32(fh, 20, c2 as i32)
+    let off: i64 = 32 + (db[0].wnf as i64) * WAL_FRAME
+    fseek(db[0].wfp, off, 0)
+    fwrite(fh, 24, 1, db[0].wfp)
+    fwrite(content, PAGE_SIZE, 1, db[0].wfp)
+    db[0].wnf = db[0].wnf + 1
+    db[0].wc1 = c1
+    db[0].wc2 = c2
+    return 0
+}
+
+# truncate the wal file to nframes frames (trunc == 1: to 0 bytes). The file
+# is reopened and the checksum state recomputed from what remains.
+function wal_truncate(db: ptr<DbFile>, nframes: i32, trunc: i32) {
+    if db[0].wfp == null {
+        db[0].wnf = nframes
+        return
+    }
+    fclose(db[0].wfp)
+    db[0].wfp = null
+    let wp: string = db[0].wpath
+    let mut f2: ptr<u8> = fopen(wp, "r+b")        if f2 != null {
+            let mut newsz: i64 = 0
+            if trunc == 0 {
+                newsz = 32 + (nframes as i64) * WAL_FRAME
+            }
+            flow_ftruncate(f2, newsz)
+            fclose(f2)
+        }
+    db[0].wfp = fopen(wp, "r+b")
+    if db[0].wfp == null {
+        db[0].wfp = fopen(wp, "w+b")
+    }
+    db[0].wnf = nframes
+    if trunc == 1 {
+        wal_new_salts(db)
+        db[0].wc1 = 0
+        db[0].wc2 = 0
+    } else {
+        wal_recalc_state(db)
+    }
+}
+
+# find the latest frame for pageno (scanning from the end) and copy its page
+# content into dst. Returns 1 if found, 0 otherwise.
+function wal_find(db: ptr<DbFile>, pageno: i32, dst: ptr<u8>) -> i32 {
+    if db[0].wok == 0 or db[0].wnf == 0 {
+        return 0
+    }
+    let mut f: i32 = db[0].wnf
+    while f >= 1 {
+        let off: i64 = 32 + (f - 1) * WAL_FRAME
+        fseek(db[0].wfp, off, 0)
+        let mut pn: array<u8, 4> = []
+        let got: i64 = fread(pn, 1, 4, db[0].wfp)
+        if got < 4 {
+            return 0
+        }
+        if rd32(pn, 0) == pageno {
+            fseek(db[0].wfp, off + 24, 0)
+            fread(dst, 1, PAGE_SIZE, db[0].wfp)
+            return 1
+        }
+        f = f - 1
+    }
+    return 0
+}
+
+# crash recovery for the wal (called after wal_open): validate every frame
+# (salts + chained checksums), apply the committed prefix — everything up to
+# and including the last commit-marker frame — into the database file, then
+# truncate any uncommitted frames away.
+function wal_recover(db: ptr<DbFile>) -> i32 {
+    if db[0].wfp == null {
+        return 0
+    }
+    let mut K: i32 = 0
+    let mut c1: i64 = 0
+    let mut c2: i64 = 0
+    let mut hd: array<u8, 32> = []
+    fseek(db[0].wfp, 0, 0)
+    fread(hd, 1, 32, db[0].wfp)
+    ck_chain(&c1, &c2, hd, 24)
+    let mut f: i32 = 1
+    let mut walk: i32 = 1
+    while f <= db[0].wnf and walk == 1 {
+        let off: i64 = 32 + (f - 1) * WAL_FRAME
+        let mut fh: array<u8, 24> = []
+        fseek(db[0].wfp, off, 0)
+        fread(fh, 1, 24, db[0].wfp)
+        if (rd32(fh, 8) as i64) != db[0].wsalt1 or (rd32(fh, 12) as i64) != db[0].wsalt2 {
+            walk = 0
+        } else {
+            let mut cc1: i64 = c1
+            let mut cc2: i64 = c2
+            ck_chain(&cc1, &cc2, fh, 8)
+            let mut content: array<u8, 4096> = []
+            fread(content, 1, PAGE_SIZE, db[0].wfp)
+            ck_chain(&cc1, &cc2, content, PAGE_SIZE)
+            if (cc1 as i32) != rd32(fh, 16) or (cc2 as i32) != rd32(fh, 20) {
+                walk = 0
+            } else {
+                c1 = cc1
+                c2 = cc2
+                if rd32(fh, 4) != 0 {
+                    K = f
+                    db[0].wdb = rd32(fh, 4)
+                }
+                f = f + 1
+            }
+        }
+    }
+    # apply the committed prefix 1..K into the database file
+    let mut g: i32 = 1
+    while g <= K {
+        let off2: i64 = 32 + (g - 1) * WAL_FRAME
+        let mut fh2: array<u8, 24> = []
+        fseek(db[0].wfp, off2, 0)
+        fread(fh2, 1, 24, db[0].wfp)
+        let pageno: i32 = rd32(fh2, 0)
+        if pageno >= 1 {
+            let mut content: array<u8, 4096> = []
+            fread(content, 1, PAGE_SIZE, db[0].wfp)
+            let doff: i64 = (pageno - 1) * PAGE_SIZE
+            fseek(db[0].fp, doff, 0)
+            fwrite(content, PAGE_SIZE, 1, db[0].fp)
+        }
+        g = g + 1
+    }
+    if K < db[0].wnf {
+        wal_truncate(db, K, 0)
+    } else {
+        db[0].wc1 = c1
+        db[0].wc2 = c2
+    }
+    db[0].wnf = K
+    return 0
+}
+
+# set the commit marker (db-size field) on frame `frame` and repair its
+# checksum: the db-size participates in the frame checksum, so the state is
+# recomputed from the header through frame-1, then re-chained over the
+# patched prefix + content. Used when a commit has no dirty pages left to
+# flush (the last frames of the tx were written by earlier statement flushes).
+function wal_patch_commit(db: ptr<DbFile>, frame: i32) {
+    if frame <= 0 or db[0].wfp == null {
+        return
+    }
+    let mut c1: i64 = 0
+    let mut c2: i64 = 0
+    let mut hd: array<u8, 32> = []
+    fseek(db[0].wfp, 0, 0)
+    fread(hd, 1, 32, db[0].wfp)
+    ck_chain(&c1, &c2, hd, 24)
+    let mut f: i32 = 1
+    while f < frame {
+        let off: i64 = 32 + (f - 1) * WAL_FRAME
+        let mut fh: array<u8, 24> = []
+        fseek(db[0].wfp, off, 0)
+        fread(fh, 1, 24, db[0].wfp)
+        ck_chain(&c1, &c2, fh, 8)
+        let mut content: array<u8, 4096> = []
+        fread(content, 1, PAGE_SIZE, db[0].wfp)
+        ck_chain(&c1, &c2, content, PAGE_SIZE)
+        f = f + 1
+    }
+    let off2: i64 = 32 + (frame - 1) * WAL_FRAME
+    let mut fh2: array<u8, 24> = []
+    fseek(db[0].wfp, off2, 0)
+    fread(fh2, 1, 24, db[0].wfp)
+    let mut content2: array<u8, 4096> = []
+    fread(content2, 1, PAGE_SIZE, db[0].wfp)
+    let mut ph: array<u8, 8> = []
+    wr32(ph, 0, rd32(fh2, 0))
+    wr32(ph, 4, db[0].page_count)
+    ck_chain(&c1, &c2, ph, 8)
+    ck_chain(&c1, &c2, content2, PAGE_SIZE)
+    fseek(db[0].wfp, off2 + 4, 0)
+    fwrite(ph + 4, 4, 1, db[0].wfp)
+    let mut cb: array<u8, 8> = []
+    wr32(cb, 0, c1 as i32)
+    wr32(cb, 4, c2 as i32)
+    fseek(db[0].wfp, off2 + 16, 0)
+    fwrite(cb, 8, 1, db[0].wfp)
+    db[0].wc1 = c1
+    db[0].wc2 = c2
+}
+
+# backfill all committed frames into the database file and reset the wal.
+# Returns 1 if a transaction is open (busy), 0 on success.
+function wal_checkpoint(db: ptr<DbFile>, trunc: i32) -> i32 {
+    if db[0].wok == 0 or db[0].wfp == null {
+        return 0
+    }
+    if db[0].in_tx == 1 {
+        return 1
+    }
+    # committed prefix = frames up to the last commit marker
+    let mut K: i32 = 0
+    let mut kdb: i32 = 0
+    let mut f: i32 = 1
+    while f <= db[0].wnf {
+        let off: i64 = 32 + (f - 1) * WAL_FRAME
+        let mut fh: array<u8, 24> = []
+        fseek(db[0].wfp, off, 0)
+        fread(fh, 1, 24, db[0].wfp)
+        let dbsz: i32 = rd32(fh, 4)
+        if dbsz != 0 {
+            K = f
+            kdb = dbsz
+        }
+        f = f + 1
+    }
+    let mut g: i32 = 1
+    while g <= K {
+        let off2: i64 = 32 + (g - 1) * WAL_FRAME
+        let mut fh2: array<u8, 24> = []
+        fseek(db[0].wfp, off2, 0)
+        fread(fh2, 1, 24, db[0].wfp)
+        let pageno: i32 = rd32(fh2, 0)
+        if pageno >= 1 {
+            let mut content: array<u8, 4096> = []
+            fread(content, 1, PAGE_SIZE, db[0].wfp)
+            let doff: i64 = (pageno - 1) * PAGE_SIZE
+            fseek(db[0].fp, doff, 0)
+            fwrite(content, PAGE_SIZE, 1, db[0].fp)
+        }
+        g = g + 1
+    }
+    if K > 0 {
+        db[0].page_count = kdb
+        if db[0].largest < kdb {
+            db[0].largest = kdb
+        }
+    }
+    fflush(db[0].fp)
+    wal_reset(db)
+    wal_write_shm(db)
+    return 0
+}
+
+# ---- exported WAL entry points used by the engine ----
+
+# switch the connection into WAL mode: create the wal + shm and pin the mode
+# in the database file header (bytes 18-19 = 2,2), like sqlite's switch.
+export function pager_set_wal(db: ptr<DbFile>) -> i32 {
+    if db[0].wok == 1 {
+        return 0
+    }
+    if db[0].in_tx == 1 {
+        pager_set_err(db, "cannot change into wal mode from within a transaction")
+        return 1
+    }
+    let wrc: i32 = wal_open(db)
+    if wrc != 0 {
+        return 1
+    }
+    db[0].jmode = 4
+    db[0].wok = 1
+    # pin bytes 18-19 in the file header directly (before any wal frames)
+    let mut pg1: ptr<u8> = pager_get(db, 1)
+    pg1[18] = 2
+    pg1[19] = 2
+    fseek(db[0].fp, 0, 0)
+    fwrite(pg1, 100, 1, db[0].fp)
+    fflush(db[0].fp)
+    wal_write_shm(db)
+    return 0
+}
+
+# switch the connection out of WAL mode: backfill, pin 1,1, close + delete
+# the wal file (sqlite leaves the shm behind).
+export function pager_set_delete(db: ptr<DbFile>) -> i32 {
+    if db[0].wok == 0 {
+        db[0].jmode = 0
+        return 0
+    }
+    if db[0].in_tx == 1 {
+        pager_set_err(db, "cannot change out of wal mode from within a transaction")
+        return 1
+    }
+    wal_checkpoint(db, 0)
+    db[0].jmode = 0
+    let mut pg1: ptr<u8> = pager_get(db, 1)
+    pg1[18] = 1
+    pg1[19] = 1
+    fseek(db[0].fp, 0, 0)
+    fwrite(pg1, 100, 1, db[0].fp)
+    fflush(db[0].fp)
+    if db[0].wfp != null {
+        fclose(db[0].wfp)
+        db[0].wfp = null
+    }
+    let wp: string = db[0].wpath
+    remove(wp)
+    db[0].wok = 0
+    db[0].wnf = 0
+    return 0
+}
+
+# PRAGMA wal_checkpoint: returns 0 ok, 1 busy, 2 not in wal mode
+# (the engine then reports the sqlite (-1,-1) values)
+export function pager_wal_checkpoint(db: ptr<DbFile>, trunc: i32) -> i32 {
+    if db[0].wok == 0 {
+        return 2
+    }
+    return wal_checkpoint(db, trunc)
+}
+
+export function pager_wal_active(db: ptr<DbFile>) -> i32 {
+    return db[0].wok
 }

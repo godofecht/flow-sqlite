@@ -31,7 +31,10 @@ import sqlite.dynarr {
 extern {
     function malloc(size: i64) -> ptr<void>
     function realloc(p: ptr<void>, size: i64) -> ptr<void>
-    function time(p: ptr<i64>) -> i64
+    # libc time() via value.flow's @cEmbed shim (declaring an extern named
+    # `time` would make the transpiler auto-include <time.h> and clash with
+    # the shims value.flow defines for localtime_r/strftime)
+    function flw_unix_time(p: ptr<i64>) -> i64
 }
 
 # A Row is a heap cell array (width varies: a table's column count, or the
@@ -344,7 +347,7 @@ export function db_init(db: ptr<Database>) {
     db[0].stat1_exists = 0
     db[0].main_path[0] = 0
     let mut t0: i64 = 0
-    time(&t0)
+    flw_unix_time(&t0)
     db[0].rng = t0 * 2654435761 + 1
     db[0].err[0] = 0
     pager_init(&db[0].file)

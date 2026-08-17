@@ -7,10 +7,21 @@ extern {
     function memcmp(a: ptr<u8>, b: ptr<u8>, n: i64) -> i32
     function strcmp(a: string, b: string) -> i32
     function strtod(nptr: ptr<u8>, endptr: ptr<ptr<u8> >) -> f64
-    function time(p: ptr<i64>) -> i64
-    function localtime_r(t: ptr<i64>, tm: ptr<u8>) -> ptr<u8>
-    function strftime(out: ptr<u8>, max: i64, fmt: string, tm: ptr<u8>) -> i64
+    # libc <time.h> functions are reached through @cEmbed shims with distinct
+    # names (pager.flow's flow_ftruncate pattern). The transpiler auto-includes
+    # <time.h> for an extern named `time` and emits no prototype for it, but it
+    # DOES emit its own approximate prototypes for `localtime_r`/`strftime` —
+    # which then clash with the real <time.h> declarations (uint8_t* vs
+    # struct tm*). Shims avoid both the include-trigger and the prototypes.
+    function flw_unix_time(p: ptr<i64>) -> i64
+    function flw_localtime_r(t: ptr<i64>, tm: ptr<u8>) -> ptr<u8>
+    function flw_strftime(out: ptr<u8>, max: i64, fmt: string, tm: ptr<u8>) -> i64
 }
+
+@cEmbed("#include <time.h>")
+@cEmbed("static inline int64_t flw_unix_time(int64_t* p) { return (int64_t)time((time_t*)p); }")
+@cEmbed("static inline uint8_t* flw_localtime_r(int64_t* t, uint8_t* tm) { return (uint8_t*)localtime_r((const time_t*)t, (struct tm*)tm); }")
+@cEmbed("static inline int64_t flw_strftime(uint8_t* out, int64_t max, char* fmt, uint8_t* tm) { return (int64_t)strftime((char*)out, (size_t)max, fmt, (struct tm*)tm); }")
 
 # ---- Storage classes (SQLite ordering: NULL < INTEGER/REAL < TEXT < BLOB) ----
 export const TYPE_NULL: i32 = 0
@@ -2419,7 +2430,7 @@ function dt_set_raw(d: ptr<DT>, r: f64) {
 # 'now': current unix time → iJD
 function dt_set_now(d: ptr<DT>) {
     let mut t: i64 = 0
-    time(&t)
+    flw_unix_time(&t)
     d[0].iJD = t * 1000 + 210866760000000
     d[0].validJD = 1
     d[0].isUtc = 1
@@ -2430,11 +2441,11 @@ function dt_set_now(d: ptr<DT>) {
 function dt_tz_offset_sec(t: i64) -> i64 {
     let mut tt: i64 = t
     let mut tm: array<u8, 64> = []
-    if localtime_r(&tt, tm) == null {
+    if flw_localtime_r(&tt, tm) == null {
         return 4611686018427387903
     }
     let mut zbuf: array<u8, 16> = []
-    strftime(zbuf, 16, "%z", tm)
+    flw_strftime(zbuf, 16, "%z", tm)
     let n: i32 = buf_len(zbuf)
     if n < 5 {
         return 0

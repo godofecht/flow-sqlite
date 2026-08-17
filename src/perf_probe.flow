@@ -1,0 +1,161 @@
+# perf_probe.flow — deepsplit phase attribution (bench_cli --workload deepsplit)
+# Builds the same table the benchmark uses (INTEGER PRIMARY KEY + 40-byte
+# text pad), inserts N rows in a BEGIN/COMMIT batch as 40-tuple multi-row
+# INSERTs, then VACUUMs — while the engine/pager/record hooks in perf.flow
+# accumulate wall-clock phase buckets:
+#   PARSE   = tokenize + parse + parser_reset
+#   EXEC    = statement dispatch + exec (contains the rows below)
+#   CONFLICT= find_conflict (uniqueness checks)
+#   ENCODE  = record_encode        DECODE record_decode
+#   BTREE   = btree_insert total   PAGEIO = pager_get + pager_flush +
+#            j_append (I/O subset of BTREE; in WAL mode the frame appends in
+#            pager_flush and wal_find overlays in pager_get land here too)
+# The report shows each phase as ms + % of the phase it belongs to:
+#   insert: wall -> PARSE + EXEC (+ tiny remainder)
+#           EXEC  -> CONFLICT + ENCODE + BTREE + other (txn savepoints,
+#                    rowid alloc, in-memory array work)
+#           BTREE -> PAGEIO + tree logic
+#   vacuum: wall -> PARSE + EXEC (encode/btree/pageio inside EXEC)
+#
+# The same cycle runs twice: once in the default rollback-journal mode and
+# once after `PRAGMA journal_mode=WAL;`, so the -wal path's effect on the
+# pageio/journal share of the insert phase is attributed directly.
+# Run: rm -f perf.db perf.db-journal perf.db-wal perf.db-shm && \
+#      flow run src/perf_probe.flow
+
+import sqlite.dbtypes { Database }
+import sqlite.engine { db_open, db_close, db_exec_p }
+import sqlite.parser { Parser, new_parser, parser_free }
+import sqlite.value { fmt_i64 }
+import sqlite.perf {
+    ph_now, ph_add, ph_get, ph_reset,
+    PH_PARSE, PH_EXEC, PH_CONFLICT, PH_ENCODE, PH_DECODE, PH_BTREE, PH_PAGEIO
+}
+
+extern {
+    function printf(fmt: string, val: i64) -> i32
+}
+
+const NROWS: i32 = 50000
+const BATCH: i32 = 40
+
+# "INSERT INTO big VALUES (s,'pad'),(s+1,'pad'),...;"
+function mk_insert(start: i32, n: i32) -> string {
+    let mut tuples: string = ""
+    let mut i: i32 = 0
+    while i < n {
+        if i > 0 {
+            tuples = tuples + ","
+        }
+        let mut nb: array<u8, 16> = []
+        fmt_i64(nb, 16, (start + i) as i64)
+        let ns: string = nb
+        tuples = tuples + "(" + ns + ",'abcdefghijklmnopqrstuvwxyz0123456789')"
+        i = i + 1
+    }
+    return "INSERT INTO big VALUES " + tuples + ";"
+}
+
+# print one attribution line: label, value (ns), total (ns) it is a share of
+function line(label: string, ns: i64, tot: i64) {
+    let ms: i64 = ns / 1000000
+    let fr: i64 = ns % 1000000
+    let pct: i64 = 0
+    if tot > 0 {
+        pct = ns * 1000 / tot
+    }
+    printf("%-14s %6lld.%03lld ms   %5lld.%1lld%%\n", label, ms, fr / 1000, pct / 10, pct % 10)
+}
+
+# one full cycle (insert + vacuum) under the current journal mode
+function run_cycle(db: ptr<Database>, p: ptr<Parser>, mode: string) {
+    # ---- insert phase ----
+    ph_reset()
+    let wall0: i64 = ph_now()
+    db_exec_p(db, p, "CREATE TABLE big(n INTEGER PRIMARY KEY, pad TEXT);")
+    db_exec_p(db, p, "BEGIN;")
+    let mut start: i32 = 0
+    while start < NROWS {
+        let sql: string = mk_insert(start, BATCH)
+        db_exec_p(db, p, sql)
+        start = start + BATCH
+    }
+    db_exec_p(db, p, "COMMIT;")
+    let wall1: i64 = ph_now()
+    let ins_wall: i64 = wall1 - wall0
+
+    let ins_parse: i64 = ph_get(PH_PARSE)
+    let ins_exec: i64 = ph_get(PH_EXEC)
+    let ins_conf: i64 = ph_get(PH_CONFLICT)
+    let ins_enc: i64 = ph_get(PH_ENCODE)
+    let ins_dec: i64 = ph_get(PH_DECODE)
+    let ins_bt: i64 = ph_get(PH_BTREE)
+    let ins_pg: i64 = ph_get(PH_PAGEIO)
+    let ins_other: i64 = ins_exec - (ins_conf + ins_enc + ins_bt)
+    let ins_bt_logic: i64 = ins_bt - ins_pg
+    let ins_rem: i64 = ins_wall - (ins_parse + ins_exec)
+
+    # ---- vacuum phase (fresh buckets so its internals are isolated) ----
+    ph_reset()
+    let vac0: i64 = ph_now()
+    db_exec_p(db, p, "VACUUM;")
+    let vac1: i64 = ph_now()
+    let vac_wall: i64 = vac1 - vac0
+    let vac_parse: i64 = ph_get(PH_PARSE)
+    let vac_exec: i64 = ph_get(PH_EXEC)
+    let vac_enc: i64 = ph_get(PH_ENCODE)
+    let vac_bt: i64 = ph_get(PH_BTREE)
+    let vac_pg: i64 = ph_get(PH_PAGEIO)
+    let vac_other: i64 = vac_exec - (vac_enc + vac_bt)
+    let vac_rem: i64 = vac_wall - (vac_parse + vac_exec)
+
+    printf("%s\n", "================================================================")
+    printf("deepsplit insert phase [%s]: %lld rows, 40/statement, BEGIN/COMMIT\n", mode, NROWS as i64)
+    printf("%s\n", "----------------------------------------------------------------")
+    line("wall", ins_wall, ins_wall)
+    line("  parse", ins_parse, ins_wall)
+    line("  exec", ins_exec, ins_wall)
+    line("    conflict", ins_conf, ins_exec)
+    line("    encode", ins_enc, ins_exec)
+    line("    btree", ins_bt, ins_exec)
+    line("      pageio", ins_pg, ins_bt)
+    line("      tree-logic", ins_bt_logic, ins_bt)
+    line("    other(exec)", ins_other, ins_exec)
+    line("  remainder", ins_rem, ins_wall)
+    printf("%s\n", "----------------------------------------------------------------")
+    printf("vacuum phase [%s]\n", mode)
+    printf("%s\n", "----------------------------------------------------------------")
+    line("wall", vac_wall, vac_wall)
+    line("  parse", vac_parse, vac_wall)
+    line("  exec", vac_exec, vac_wall)
+    line("    encode", vac_enc, vac_exec)
+    line("    btree", vac_bt, vac_exec)
+    line("      pageio", vac_pg, vac_bt)
+    line("    other(exec)", vac_other, vac_exec)
+    line("  remainder", vac_rem, vac_wall)
+    printf("%s\n", "================================================================")
+}
+
+function main() -> i32 {
+    let mut db: Database = Database { table_count: 0, tables: null, err: [] }
+    let dbp: ptr<Database> = &db
+    if db_open(dbp, "perf.db", 1) != 0 {
+        let e: string = db.err
+        printf("Error: %s\n", e)
+        return 1
+    }
+    let mut p: Parser = new_parser()
+    p.db = dbp as ptr<void>
+
+    # cycle 1: default rollback-journal mode
+    run_cycle(dbp, &p, "journal")
+
+    # switch to WAL for cycle 2 (same connection, like the pragma in repl)
+    db_exec_p(dbp, &p, "DROP TABLE big;")
+    db_exec_p(dbp, &p, "PRAGMA journal_mode=WAL;")
+    run_cycle(dbp, &p, "wal")
+
+    parser_free(&p)
+    db_close(dbp)
+    return 0
+}

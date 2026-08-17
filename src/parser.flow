@@ -17,6 +17,7 @@ import sqlite.dynarr {
     i32arr_grow, valarr_grow, coldefarr_grow, namearr_grow, selarr_grow,
     tokarr_grow, exparr_grow, pair_i32_grow, name_i32_grow, mem_free, SZ_SELECT
 }
+import sqlite.perf { ph_now, ph_add, PH_PARSE }
 import sqlite.ast {
     NameBuf, Expr, CorrFrame, ColDef, SelCol, CteClause, CreateStmt, InsertStmt,
     SelectStmt, DropStmt, CreateIndexStmt, DropIndexStmt, Stmt, AlterStmt,
@@ -250,6 +251,7 @@ export function parser_tokenize(p: ptr<Parser>, sql: string) -> i32 {
 # parser_free per statement was the dominant per-statement cost in profiling
 # (~62 KB of zeroing for the initial 64-entry expr arena + token array).
 export function parser_reset(p: ptr<Parser>) {
+    let t0: i64 = ph_now()
     let mut d: i32 = 0
     while d < p[0].corr_depth {
         mem_free(p[0].corr[d].tis as ptr<void>)

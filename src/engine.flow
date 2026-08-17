@@ -16,13 +16,15 @@ import sqlite.value {
 import sqlite.pager {
     pager_open, pager_close, pager_alloc, pager_begin_tx, pager_commit,
     pager_rollback, pager_stmt_begin, pager_stmt_rollback, pager_crash,
-    pager_get, pager_dirty, hdr_write, PAGE_SIZE, HEADER_SIZE, rd16, rd32
+    pager_get, pager_dirty, hdr_write, PAGE_SIZE, HEADER_SIZE, rd16, rd32,
+    pager_set_wal, pager_set_delete, pager_wal_checkpoint, pager_wal_active
 }
 import sqlite.record { record_encode, record_decode, get_varint }
 import sqlite.btree {
     BtreeCursor, btree_first, btree_next, btree_cur_valid, btree_cur_key,
     btree_cur_payload, btree_insert, btree_delete, btree_find, btree_free_pages
 }
+import sqlite.perf { ph_now, ph_add, PH_PARSE, PH_EXEC, PH_CONFLICT }
 import sqlite.tokenizer {
     tokenize, tok_is_op, tok_kind,
     TK_EOF, TK_NUMBER, TK_STRING
@@ -662,9 +664,12 @@ export function exec_vacuum(db: ptr<Database>, m: ptr<MaintStmt>) -> i32 {
         return 0   # the copy is done; the live database is untouched
     }
     # in-place: close the live pager, move the rebuilt file into place,
-    # reopen and reload the catalog from the new file
+    # reopen and reload the catalog from the new file. The rebuilt file is
+    # written in delete mode; sqlite keeps the connection's journal mode, so
+    # a WAL-mode database is switched back into WAL after the swap.
     let orig: string = db[0].main_path
     let jp: string = db[0].file.jpath
+    let was_wal: i32 = db[0].file.jmode == 4
     pager_close(&db[0].file)
     remove(orig)
     let rrc: i32 = rename(tstr, orig)
@@ -679,6 +684,13 @@ export function exec_vacuum(db: ptr<Database>, m: ptr<MaintStmt>) -> i32 {
     if rc2 != 0 {
         db_set_err(db, "vacuum reopen failed")
         return 1
+    }
+    if was_wal == 1 {
+        let wrc2: i32 = pager_set_wal(&db[0].file)
+        if wrc2 != 0 {
+            db_set_err(db, "vacuum reopen failed")
+            return 1
+        }
     }
     # reload every schema (main + attached): db_reload alone drops the
     # attached objects from the in-memory catalog while their pagers stay
@@ -4173,7 +4185,9 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
     # OR IGNORE only apply when no ON CONFLICT clause handles the row).
     let mut ckind: i32 = 0
     let mut cii: i32 = 0
+    let tc0: i64 = ph_now()
     let mut cridx: i32 = find_conflict(db, ti, row, &ckind, &cii)
+    ph_add(PH_CONFLICT, ph_now() - tc0)
     if cridx >= 0 {
         if ins[0].on_conflict == CONFLICT_NOTHING and conflict_matches_target(db, ins, ti, pk_idx, ckind, cii) == 1 {
             row_free(&row)
@@ -4199,7 +4213,9 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
                     db_set_err(db, "delete failed")
                     return 1
                 }
+                let tc1: i64 = ph_now()
                 cridx = find_conflict(db, ti, row, &ckind, &cii)
+                ph_add(PH_CONFLICT, ph_now() - tc1)
             }
         } elif ins[0].or_clause == OR_IGNORE {
             row_free(&row)
@@ -9294,10 +9310,11 @@ function jmode_prefix(arg: ptr<u8>, alen: i32, m: i32) -> i32 {
     return 1
 }
 
-# PRAGMA journal_mode [= mode]: report or change the connection's mode. The
-# pager always uses the rollback journal ("delete"); the other modes are
+# PRAGMA journal_mode [= mode]: report or change the connection's mode.
+# WAL is a real mode (a -wal/-shm pair, milestone 31); the other modes are
 # stored flags (SQLite's journal_mode is likewise connection-scoped and the
-# real mode switch is deferred until commit inside a transaction).
+# non-WAL switches are deferred until commit inside a transaction). Entering
+# or leaving WAL mode inside a transaction is rejected, like sqlite.
 function pragma_journal_mode(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     let mut mode: i32 = db[0].file.jmode
     if pg[0].has_arg == 1 {
@@ -9314,16 +9331,76 @@ function pragma_journal_mode(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<Resu
         if found == 0 {
             mode = db[0].file.jmode   # unknown mode: query current, like sqlite
         }
-        if mode == 4 and db[0].file.jmode != 4 and db[0].file.in_tx == 1 {
-            db_set_err(db, "cannot change into wal mode from within a transaction")
-            return 1
+        if mode != db[0].file.jmode {
+            if mode == 4 {
+                let wrc: i32 = pager_set_wal(&db[0].file)
+                if wrc != 0 {
+                    return 1
+                }
+            } elif db[0].file.jmode == 4 {
+                let drc: i32 = pager_set_delete(&db[0].file)
+                if drc != 0 {
+                    return 1
+                }
+            } else {
+                db[0].file.jmode = mode
+            }
+            mode = db[0].file.jmode
         }
-        db[0].file.jmode = mode
     }
     let mut vals: ptr<Value> = valarr_alloc(1)
     let mut mb: array<u8, 12> = []
     jmode_name(mode, mb)
     vals[0] = v_text(mb, 0, buf_len(mb))
+    pragma_put_row(res, 0, vals, 1)
+    mem_free(vals as ptr<void>)
+    nres[0] = 1
+    return 0
+}
+
+# PRAGMA [schema.]wal_checkpoint[(mode)]: busy|log|checkpointed. In WAL mode
+# this backfills the log into the database file; a busy result (a
+# transaction is open) is a hard error like sqlite's "database table is
+# locked". Outside WAL mode sqlite reports 0|-1|-1.
+function pragma_wal_checkpoint(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    let mut trunc: i32 = 0
+    if pg[0].has_arg == 1 and buf_eq_str_ci(pg[0].arg.b, "truncate") == 1 {
+        trunc = 1
+    }
+    let mut f: ptr<DbFile> = db_schema_file(db, pg[0].schema)
+    # the log column reports the frame count BEFORE the checkpoint backfills
+    let nlog: i32 = f[0].wnf
+    let crc: i32 = pager_wal_checkpoint(f, trunc)
+    if crc == 1 {
+        db_set_err(db, "database table is locked")
+        return 1
+    }
+    let mut vals: ptr<Value> = valarr_alloc(3)
+    if crc == 2 {
+        vals[0] = v_int(0)
+        vals[1] = v_int(0 - 1)
+        vals[2] = v_int(0 - 1)
+    } else {
+        vals[0] = v_int(0)
+        vals[1] = v_int(nlog)
+        vals[2] = v_int(nlog)
+    }
+    pragma_put_row(res, 0, vals, 3)
+    mem_free(vals as ptr<void>)
+    nres[0] = 1
+    return 0
+}
+
+# PRAGMA wal_autocheckpoint[N]: read or set the frame threshold that triggers
+# an automatic checkpoint after each commit (sqlite's default is 1000).
+function pragma_wal_autocheckpoint(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    if pg[0].has_arg == 1 {
+        let v: i64 = parse_i64_span(pg[0].arg.b, 0, buf_len(pg[0].arg.b))
+        db[0].file.wauto = v as i32
+        return 0
+    }
+    let mut vals: ptr<Value> = valarr_alloc(1)
+    vals[0] = v_int(db[0].file.wauto as i64)
     pragma_put_row(res, 0, vals, 1)
     mem_free(vals as ptr<void>)
     nres[0] = 1
@@ -10011,7 +10088,7 @@ function exec_pragma(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, 
         return pragma_one_int(pg, res, nres, 2)
     }
     if buf_eq_str_ci(pg[0].name.b, "wal_autocheckpoint") == 1 {
-        return pragma_one_int(pg, res, nres, 1000)
+        return pragma_wal_autocheckpoint(db, pg, res, nres)
     }
     if buf_eq_str_ci(pg[0].name.b, "journal_size_limit") == 1 {
         return pragma_one_int(pg, res, nres, 32768)
@@ -10091,7 +10168,7 @@ function exec_pragma(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, 
         return pragma_one_int(pg, res, nres, 0)
     }
     if buf_eq_str_ci(pg[0].name.b, "wal_checkpoint") == 1 {
-        return 0
+        return pragma_wal_checkpoint(db, pg, res, nres)
     }
     if buf_eq_str_ci(pg[0].name.b, "writable_schema") == 1 {
         return pragma_one_int(pg, res, nres, 0)
@@ -10129,6 +10206,8 @@ function print_pragma_res(pname: ptr<u8>, res: ptr<ResultBuf>, nres: i32) {
         buf_set_str(hb, 95, "journal_mode")
     } elif buf_eq_str_ci(pname, "database_list") == 1 {
         buf_set_str(hb, 95, "seq|name|file")
+    } elif buf_eq_str_ci(pname, "wal_checkpoint") == 1 {
+        buf_set_str(hb, 95, "busy|log|checkpointed")
     } elif buf_eq_str_ci(pname, "user_version") == 1 {
         buf_set_str(hb, 95, "user_version")
     } elif buf_eq_str_ci(pname, "foreign_keys") == 1 {
@@ -13447,7 +13526,9 @@ function sel_materialize(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -> 
 # the statement loop shared by db_run (one-shot parser) and db_exec_p
 # (caller-owned reused parser). The parser must already have db wired.
 function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    let t_tok: i64 = ph_now()
     let nt: i32 = parser_tokenize(p, sql)
+    ph_add(PH_PARSE, ph_now() - t_tok)
     if nt < 0 {
         db_set_err(db, "too many tokens")
         return 1
@@ -13464,7 +13545,9 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
             break
         }
         s = zero_stmt()
+        let t_ps: i64 = ph_now()
         let pr: i32 = parse_statement(p, &s)
+        ph_add(PH_PARSE, ph_now() - t_ps)
         if pr == 0 {
             if p.ok == 0 {
                 buf_copy(db[0].err, 127, p.err, 127)
@@ -13474,6 +13557,7 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
             break
         }
         # ---- transaction control ----
+        let t_ex: i64 = ph_now()
         if s.kind == ST_BEGIN {
             if db[0].txn == 1 {
                 db_set_err(db, "cannot start a transaction within a transaction")
@@ -13640,6 +13724,7 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 rc = exec_stmt(db, p, &s, res, nres, mode)
             }
         }
+        ph_add(PH_EXEC, ph_now() - t_ex)
         db_drop_temps(db)
         stmt_free(&s)
         if rc != 0 {

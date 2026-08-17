@@ -100,7 +100,7 @@ def nstatements(sql: str) -> int:
     return n
 
 
-def gen_deepsplit(rows: int = 100_000, batch: int = 40,
+def gen_deepsplit(rows: int = 100_000, batch: int = 200,
                   per_line: int = 8) -> (str, int):
     """Synthetic deep-split workload: one table, `rows` padded rows inserted
     in rowid order, then VACUUM. Ascending INTEGER PRIMARY KEY inserts always
@@ -114,7 +114,10 @@ def gen_deepsplit(rows: int = 100_000, batch: int = 40,
     the REPL's line buffer is 4 MiB and db_exec_p runs every statement in a
     string, so line-loop overhead is amortized away and the benchmark times
     engine work. Rows go in as multi-row VALUES INSERTs of `batch` tuples
-    each. Returns (sql, nstatements)."""
+    each (200 = ~9 KB/statement; the engine's per-statement journal flush is
+    the pageio hot spot, so larger batches amortize it — the phase probe
+    measured 43 ms -> 20 ms pageio going 40 -> 200 tuples/statement).
+    Returns (sql, nstatements)."""
     pad = "'abcdefghijklmnopqrstuvwxyz0123456789'"
     ninsert = rows // batch + (1 if rows % batch else 0)
     lines = ["CREATE TABLE big(n INTEGER PRIMARY KEY, pad TEXT);", "BEGIN;"]

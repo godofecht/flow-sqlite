@@ -1,0 +1,67 @@
+# perf.flow — wall-clock phase attribution for perf_probe.flow
+# Flow has no module-level state, so the accumulators live in C statics
+# reached through @cEmbed shims (the transpiler skips emitting prototypes
+# for names it knows are @cEmbed-defined, same as pager.flow's
+# flow_ftruncate). The raw shims are wrapped in exported Flow functions so
+# other modules can call them. Timing uses the runtime's
+# clock_gettime(CLOCK_MONOTONIC) through an @cEmbed shim — self-contained
+# (no flow-runtime dependency, so the hermetic difftest build of repl.c still
+# links) and safe now that value.flow's libc <time.h> externs are shims.
+#
+# NOTE on naming: the shim names are deliberately unrelated to the wrapper
+# names (pfacc_* vs ph_*). The transpiler's tail-call pass identifies a
+# `return f(...)` as a self-call by name; an extern shim whose name
+# prefix-matched the wrapper (e.g. ph_get_c inside ph_get) was mis-read as
+# tail recursion and compiled into `for(;;){}`. The disjoint stem plus a
+# non-tail return form avoids that (verified against the generated C).
+#
+# Phases (disjoint where the report cares):
+#   PARSE    tokenize + parse_statement + parser_reset
+#   EXEC     statement dispatch + exec (CONTAINS the conflict / encode /
+#            btree / pageio windows below)
+#   CONFLICT find_conflict (unique checks at insert)
+#   ENCODE   record_encode          DECODE record_decode
+#   BTREE    btree_insert total     PAGEIO pager_get + pager_flush +
+#            j_append (I/O subset of BTREE)
+# The derived "tree logic" figure is BTREE - PAGEIO, and "insert other" is
+# EXEC - (CONFLICT + ENCODE + BTREE).
+
+@cEmbed("static int64_t pfacc_buf[16] = {0};")
+@cEmbed("static inline void pfacc_add_c(int32_t i, int64_t d) { pfacc_buf[i] += d; }")
+@cEmbed("static inline int64_t pfacc_get_c(int32_t i) { return pfacc_buf[i]; }")
+@cEmbed("static inline void pfacc_reset_c(void) { for (int i = 0; i < 16; i++) pfacc_buf[i] = 0; }")
+
+@cEmbed("static inline int64_t pfacc_now_c(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec; }")
+
+extern {
+    function pfacc_now_c() -> i64
+    function pfacc_add_c(i: i32, d: i64) -> void
+    function pfacc_get_c(i: i32) -> i64
+    function pfacc_reset_c() -> void
+}
+
+export function ph_now() -> i64 {
+    return pfacc_now_c()
+}
+
+export function ph_add(i: i32, d: i64) {
+    pfacc_add_c(i, d)
+}
+
+export function ph_get(i: i32) -> i64 {
+    let r: i64 = pfacc_get_c(i)
+    return r
+}
+
+export function ph_reset() {
+    pfacc_reset_c()
+}
+
+export const PH_PARSE: i32 = 0
+export const PH_EXEC: i32 = 1
+export const PH_CONFLICT: i32 = 2
+export const PH_ENCODE: i32 = 3
+export const PH_DECODE: i32 = 4
+export const PH_BTREE: i32 = 5
+export const PH_PAGEIO: i32 = 6
+export const PH_VACUUM: i32 = 7
