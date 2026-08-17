@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "reference": {
+    "engine": "sqlite3",
+    "policy": "Pin the exact sqlite3 version and compile options used by tests/difftest.py in generated artifacts; do not claim parity against unspecified SQLite builds."
+  },
+  "verification": {
+    "self_checks": 879,
+    "differential_corpus_scripts": 70,
+    "known_divergence": "Plain EXPLAIN bytecode uses flow-sqlite's VDBE opcode set; EXPLAIN QUERY PLAN is the planner-visible compatibility target."
+  },
+  "categories": {
+    "semantic": {
+      "status": "advanced-partial",
+      "implemented": [
+        "DDL/DML core",
+        "constraints except enforced foreign keys",
+        "all outer joins",
+        "correlated subqueries",
+        "recursive CTEs",
+        "compound SELECTs",
+        "views and triggers",
+        "window functions and FILTER",
+        "UPSERT",
+        "RETURNING",
+        "UPDATE FROM",
+        "ATTACH/TEMP schemas",
+        "STRICT tables",
+        "COLLATE",
+        "rowid/_rowid_/oid aliases",
+        "VACUUM/ANALYZE/REINDEX"
+      ],
+      "missing_core": [
+        {"feature": "foreign-key enforcement and FK pragmas", "issue": 3},
+        {"feature": "true AUTOINCREMENT/sqlite_sequence", "issue": 4},
+        {"feature": "remaining SQL/function/pragma/error-order audit", "issue": 10}
+      ]
+    },
+    "file_format": {
+      "status": "partial",
+      "implemented": [
+        "SQLite database header",
+        "table/index b-trees",
+        "record serial types",
+        "rollback journal",
+        "WAL mode",
+        "integrity_check",
+        "persistent catalogs"
+      ],
+      "missing_core": [
+        {"feature": "overflow payload pages and canonical freelist trunk/leaf format", "issue": 5},
+        {"feature": "canonical sqlite_schema.sql CREATE text fidelity", "issue": 6}
+      ]
+    },
+    "planner": {
+      "status": "partial",
+      "implemented": [
+        "single-column index equality lookups",
+        "nested-loop and hash joins",
+        "sqlite_stat1 generation",
+        "EXPLAIN QUERY PLAN surface"
+      ],
+      "missing_core": [
+        {"feature": "compound/range/covering index planning, ORDER/GROUP/DISTINCT planning, join order/side selection", "issue": 7}
+      ]
+    },
+    "concurrency": {
+      "status": "partial",
+      "implemented": [
+        "single-process rollback journal durability",
+        "WAL frame/checkpoint/crash recovery"
+      ],
+      "missing_core": [
+        {"feature": "SQLite-compatible locking, busy handling, reader snapshots and concurrent WAL visibility", "issue": 8}
+      ]
+    },
+    "verification": {
+      "status": "partial",
+      "implemented": [
+        "879 self-checks",
+        "70 differential corpus scripts",
+        "sqllogictest-derived cases",
+        "ASan-focused milestone validation"
+      ],
+      "missing_core": [
+        {"feature": "larger upstream SQLite corpus and generated parity dashboard", "issue": 9},
+        {"feature": "generated inventory/audit of remaining public surface", "issue": 10}
+      ]
+    }
+  },
+  "claim_policy": {
+    "core_parity": "Do not claim full SQLite parity until every missing_core row is closed or explicitly reclassified as an intentional non-goal for the pinned reference build.",
+    "extensions": "FTS, RTREE, JSON and compile-option extensions are excluded unless explicitly added to the pinned target."
+  }
+}
