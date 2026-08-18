@@ -189,10 +189,14 @@ export function serial_int_len(st: i32) -> i32 {
 
 # payload byte length for serial type st of value v
 function payload_len(st: i32, v: Value) -> i32 {
-    if st >= 13 {
+    if st >= 13 and (st % 2) == 1 {
+        # TEXT: odd serial types (13, 15, ...)
         return (st - 13) / 2
     }
     if st >= 12 {
+        # BLOB: even serial types (12, 14, ...) — the (st % 2) test matters:
+        # a plain st >= 13 catches blobs and computes (st-13)/2, one byte
+        # short, dropping the final blob byte on disk
         return (st - 12) / 2
     }
     if st == 7 {
@@ -254,10 +258,10 @@ export function record_encode(vals: ptr<Value>, n: i32, dst: ptr<u8>, cap: i32) 
             pos = pos + put_f64_be(dst + pos, vals[i].r)
         } else {
             let mut l: i32 = 0
-            if st >= 13 {
-                l = (st - 13) / 2
+            if st >= 13 and (st % 2) == 1 {
+                l = (st - 13) / 2   # TEXT: odd serial types
             } else {
-                l = (st - 12) / 2
+                l = (st - 12) / 2   # BLOB: even serial types
             }
             let mut j: i32 = 0
             while j < l {
@@ -297,21 +301,40 @@ export function record_decode(src: ptr<u8>, len: i32, vals: ptr<Value>, maxn: i3
     let mut vi: i32 = 0
     while vi < n {
         let st: i32 = sts[vi]
-        if st == 0 {
+        if st == 0 or st == 10 or st == 11 {
+            # 0 is SQLite's NULL; 10 and 11 are the NULL variants (0x00 and
+            # 0x01 NULL blobs) — real sqlite files may contain them, and a
+            # corrupt record with a stray 0x0A/0x0B byte must not fall into
+            # the BLOB branch (where (st - 12) / 2 would go negative and
+            # overflow the output buffer)
             vals[vi] = v_null()
         } elif st == 8 {
             vals[vi] = v_int(0)
         } elif st == 9 {
             vals[vi] = v_int(1)
         } elif st >= 1 and st <= 4 or st == 6 {
-            vals[vi] = v_int(get_int_be(src + pos, serial_int_len(st)))
-            pos = pos + serial_int_len(st)
+            let il: i32 = serial_int_len(st)
+            if pos + il > len {
+                ph_add(PH_DECODE, ph_now() - t0)
+                return 0 - 1
+            }
+            vals[vi] = v_int(get_int_be(src + pos, il))
+            pos = pos + il
         } elif st == 7 {
+            if pos + 8 > len {
+                ph_add(PH_DECODE, ph_now() - t0)
+                return 0 - 1
+            }
             vals[vi] = v_real(get_f64_be(src + pos))
             pos = pos + 8
         } elif st >= 13 and (st % 2) == 1 {
             # TEXT: odd serial types (13, 15, ...)
             let l: i32 = (st - 13) / 2
+            if l < 0 or pos + l > len {
+                # corrupt record: the declared text length exceeds the record
+                ph_add(PH_DECODE, ph_now() - t0)
+                return 0 - 1
+            }
             let mut l2: i32 = l
             if l2 > MAX_TEXT {
                 l2 = MAX_TEXT
@@ -321,6 +344,11 @@ export function record_decode(src: ptr<u8>, len: i32, vals: ptr<Value>, maxn: i3
         } else {
             # BLOB (st >= 12, even) — the engine stores blobs (X'...' literals)
             let l: i32 = (st - 12) / 2
+            if l < 0 or pos + l > len {
+                # corrupt record: the declared blob length exceeds the record
+                ph_add(PH_DECODE, ph_now() - t0)
+                return 0 - 1
+            }
             let mut l2: i32 = l
             if l2 > MAX_TEXT {
                 l2 = MAX_TEXT

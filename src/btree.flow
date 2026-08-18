@@ -428,6 +428,10 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
             let s_right: i32 = ps[n] - ps[c]
             let mut sepk2: i64 = 0
             leaf_cell_key(pg, off, c - 1, &sepk2)
+            # both halves are re-packed top-down (the old page is rebuilt via
+            # a scratch page below), so s_left / s_right are exact even for
+            # out-of-order rowid inserts: a feasible split always exists when
+            # the record fits one page alone
             if rowid < sepk2 {
                 if s_left + clen + off + hs + 2 * (c + 1) + 2 <= PAGE_SIZE {
                     found = 1
@@ -462,14 +466,32 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
         let content2: i32 = copy_cells(npg, noff, pg, off, hs, 1, mid, n)
         b_set_content(npg, noff, content2)
         pager_dirty(db, np)
-        # old page keeps cells [0..mid); content start drops to the lowest
-        # surviving cell so future inserts reclaim the dead region. The page
-        # may have been flushed clean at a statement boundary, so the
-        # truncation must be marked dirty explicitly (or the split is lost).
+        # old page keeps cells [0..mid). REBUILD it top-down in key order via
+        # a scratch page: out-of-order rowid inserts (explicit rowids) can
+        # leave the surviving cells at the bottom of the page with no room
+        # above the header for the pending cell; repacking restores the
+        # top-packed layout the feasible-split checks assume. The page may
+        # have been flushed clean at a statement boundary, so the truncation
+        # must be marked dirty explicitly (or the split is lost).
+        # scratch page R mirrors the OLD page's layout (same b_off), so its
+        # content region (absolute cell offsets + pointer array) can be copied
+        # straight into the old page. For the catalog root (page 1) the old
+        # page's b-tree header lives at offset 100, so R must too — using
+        # b_off(rp2) (=0) misaligns every absolute cell offset and the
+        # memmove leaves the pointer array pointing at stale bytes (the
+        # truncated-cell corruption seen on the catalog's leftmost leaf).
+        let rp2: i32 = pager_alloc(db)
         pg = pager_get(db, pageno)
-        b_set_count(pg, off, mid)
-        refresh_content(pg, off, hs)
+        let mut rpg2: ptr<u8> = pager_get(db, rp2)
+        pg = pager_get(db, pageno)
+        rpg2 = pager_get(db, rp2)
+        rpg2[off] = TYPE_LEAF_TABLE
+        let rpos2: i32 = copy_cells(rpg2, off, pg, off, hs, 1, 0, mid)
+        b_set_content(rpg2, off, rpos2)
+        pager_dirty(db, rp2)
+        memmove(pg + off, rpg2 + off, (PAGE_SIZE - off) as i64)
         pager_dirty(db, pageno)
+        pager_free(db, rp2)
         # separator = largest key in the lower half (cell mid - 1), so the
         # invariant "left child keys <= sep < right child keys" holds
         let mut sepk: i64 = 0

@@ -646,6 +646,11 @@ export function v_compare(a: Value, b: Value) -> i32 {
     if at == TYPE_TEXT and bt == TYPE_TEXT {
         return cmp_span(a.txt, a.tlen, b.txt, b.tlen)
     }
+    if at == TYPE_BLOB and bt == TYPE_BLOB {
+        # blob-vs-blob compares byte-for-byte like SQLite (memcmp); without
+        # this branch every blob equaled every other blob (same class rank)
+        return cmp_span(a.txt, a.tlen, b.txt, b.tlen)
+    }
     let oa: i32 = class_rank(at)
     let ob: i32 = class_rank(bt)
     if oa < ob {
