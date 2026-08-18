@@ -1271,6 +1271,36 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "CREATE TABLE m9aib(x TEXT PRIMARY KEY AUTOINCREMENT);", "AUTOINCREMENT on TEXT PK rejected")
     total = total + 1
+    # ---- AUTOINCREMENT / sqlite_sequence counters (milestone 38) ----
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence", 1, "sqlite_sequence table created")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m9ain'", "2", "sqlite_sequence seq after inserts")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='sqlite_sequence'", "CREATE TABLE sqlite_sequence(name,seq)", "sqlite_sequence stored sql")
+    total = total + 1
+    db_exec(dbp, "DELETE FROM m9ain;")
+    db_exec(dbp, "INSERT INTO m9ain DEFAULT VALUES;")
+    pass = pass + run_check(dbp, "SELECT MAX(x) FROM m9ain", 3, "AUTOINCREMENT never reuses rowids")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m9ain(rowid) VALUES (100);")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m9ain'", 100, "explicit rowid bumps seq")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m9ain DEFAULT VALUES;")
+    pass = pass + run_check(dbp, "SELECT MAX(x) FROM m9ain", 101, "auto continues after explicit rowid")
+    total = total + 1
+    db_exec(dbp, "UPDATE sqlite_sequence SET seq = 500 WHERE name='m9ain';")
+    db_exec(dbp, "INSERT INTO m9ain DEFAULT VALUES;")
+    pass = pass + run_check(dbp, "SELECT MAX(x) FROM m9ain", 501, "direct sqlite_sequence write takes effect")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE sqlite_seq2(x INTEGER);", "object name reserved for internal use: sqlite_seq2")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "DROP TABLE sqlite_sequence;", "table sqlite_sequence may not be dropped")
+    total = total + 1
+    db_exec(dbp, "DROP TABLE m9ain;")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence WHERE name='m9ain'", 0, "DROP TABLE removes seq row")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m9d'", "CREATE TABLE m9d(a INTEGER DEFAULT 5, b TEXT DEFAULT 'x')", "table sql text in sqlite_master")
+    total = total + 1
     # sqlite_master introspection
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='m9u'", 1, "autoindex in catalog")
     total = total + 1

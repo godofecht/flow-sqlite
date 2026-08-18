@@ -13,12 +13,12 @@ flow-sqlite is well past the proof-of-concept stage. The current tree includes:
 - CREATE / ALTER / DROP, INSERT / UPDATE / DELETE / RETURNING, UPSERT, INSERT ... SELECT, UPDATE ... FROM, CTAS, TEMP objects and attached databases.
 - INNER / CROSS / LEFT / RIGHT / FULL joins, correlated subqueries, scalar / IN / EXISTS subqueries, compound SELECTs, recursive CTEs and views.
 - GROUP BY / HAVING, DISTINCT, FILTER, named windows, ROWS / RANGE frames, ranking/value/aggregate window functions, ORDER BY / LIMIT / OFFSET and row-value comparisons.
-- PRIMARY KEY, UNIQUE, NOT NULL, CHECK, conflict-resolution modes, STRICT tables, COLLATE BINARY / NOCASE / RTRIM and rowid / _rowid_ / oid semantics.
+- PRIMARY KEY, UNIQUE, NOT NULL, CHECK, conflict-resolution modes, STRICT tables, COLLATE BINARY / NOCASE / RTRIM, rowid / _rowid_ / oid semantics, and true AUTOINCREMENT with a persisted `sqlite_sequence` counter table (monotonic never-reused rowids, explicit-rowid bumps, direct-write visibility, DROP cleanup).
 - Triggers including BEFORE / AFTER / INSTEAD OF, NEW / OLD, WHEN, UPDATE OF and RAISE().
 - Date/time functions, common scalar and aggregate functions, VALUES, EXPLAIN, EXPLAIN QUERY PLAN and a broad PRAGMA surface.
 - A VDBE-style bytecode executor for the supported SELECT fast path plus specialized execution paths where SQLite semantics require them.
 
-At milestone 33 the self-check suite is **879/879**, the differential corpus is **70/70 scripts**, and the latest rowid join/churn workload is ASan-clean. The differential harness compares output against the system `sqlite3` CLI; focused file-format and stress tests cover persistence, b-tree churn, VACUUM/REINDEX and WAL behavior.
+At milestone 38 the self-check suite is **923/923**, the differential corpus is **108 scripts** (1 documented known divergence: plain `EXPLAIN` opcode names), and the suite plus the AUTOINCREMENT/sqlite_sequence workload are ASan-clean. The differential harness compares output against the system `sqlite3` CLI; focused file-format and stress tests cover persistence, b-tree churn, VACUUM/REINDEX and WAL behavior.
 
 This is **not yet a claim of complete SQLite 1:1 parity**. The remaining core gaps are tracked explicitly below rather than hidden behind a percentage.
 
@@ -27,7 +27,7 @@ This is **not yet a claim of complete SQLite 1:1 parity**. The remaining core ga
 The parity definition and completion tracker is issue [#2](https://github.com/godofecht/flow-sqlite/issues/2). The current workstreams are:
 
 - [#3](https://github.com/godofecht/flow-sqlite/issues/3) — real FOREIGN KEY enforcement and FK pragmas.
-- [#4](https://github.com/godofecht/flow-sqlite/issues/4) — true AUTOINCREMENT and `sqlite_sequence` semantics.
+- ~~#4 — true AUTOINCREMENT and `sqlite_sequence` semantics~~ (closed at milestone 38: the counter table is created at CREATE time, rows appear at first insert, auto rowids follow SQLite's `max(seq+1, maxRowid)` rule, explicit rowids bump `seq`, direct writes take effect, DROP removes the row, and the counter persists across reloads).
 - [#5](https://github.com/godofecht/flow-sqlite/issues/5) — overflow pages and canonical SQLite freelist trunk/leaf format.
 - [#6](https://github.com/godofecht/flow-sqlite/issues/6) — canonical `sqlite_schema.sql` / CREATE SQL fidelity.
 - [#7](https://github.com/godofecht/flow-sqlite/issues/7) — planner parity: compound indexes, index-backed ordering/grouping and join-side selection.

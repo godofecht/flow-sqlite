@@ -29,7 +29,7 @@ export const SZ_EXPR: i64 = 472
 export const SZ_CORRFRAME: i64 = 72
 export const SZ_INSTR: i64 = 16
 export const SZ_AGGACC: i64 = 88
-export const SZ_TABLE: i64 = 264   # +sql (8) +sql_len (4) + 4 pad
+export const SZ_TABLE: i64 = 272   # +ainc (4) since m38 +sql (8) +sql_len (4)
                                     # (was 248: 16 short of the real struct —
                                     # tabarr_grow under-allocated every slot)
 export const SZ_INDEX: i64 = 320    # +sql (8) +sql_len (4) + 4 pad

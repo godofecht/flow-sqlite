@@ -1900,13 +1900,34 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
     buf_set_str(smc.b, 127, "sqlite_master")
     let mut stm: NameBuf = NameBuf { b: [] }
     buf_set_str(stm.b, 127, "sqlite_temp_master")
-    let mut s1c: NameBuf = NameBuf { b: [] }
-    buf_set_str(s1c.b, 127, "sqlite_stat1")
     if buf_eq_ci(c[0].table.b, smc.b) == 1 or buf_eq_ci(c[0].table.b, stm.b) == 1 {
         db_set_err(db, "table sqlite_master may not be created")
         return 1
     }
-    if buf_eq_ci(c[0].table.b, s1c.b) == 1 {
+    # every other sqlite_* name is reserved for internal use (sqlite_stat1,
+    # sqlite_sequence, ...). The engine itself bypasses this while it is
+    # creating sqlite_sequence (in_internal); load mode re-parses the stored
+    # CREATE text of internal tables and must also pass.
+    let mut rsv: i32 = 0
+    if load_mode == 0 and db[0].in_internal == 0 {
+        # "sqlite_" = s q l i t e _ (lowercased compare)
+        let mut pfx: array<u8, 7> = [115, 113, 108, 105, 116, 101, 95]
+        let mut sc2: i32 = 0
+        while sc2 < 7 and c[0].table.b[sc2] != 0 {
+            let mut bc: u8 = c[0].table.b[sc2]
+            if bc >= 65 and bc <= 90 {
+                bc = bc + 32
+            }
+            if bc != pfx[sc2] {
+                break
+            }
+            sc2 = sc2 + 1
+        }
+        if sc2 == 7 {
+            rsv = 1
+        }
+    }
+    if rsv == 1 {
         let q4: string = c[0].table.b
         db_set_err(db, "object name reserved for internal use: " + q4)
         return 1
@@ -1934,6 +1955,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
     db[0].tables[ti].schema = tsch
     db[0].tables[ti].col_count = c[0].col_count
     db[0].tables[ti].strict = c[0].strict
+    db[0].tables[ti].ainc = c[0].ainc
     db[0].tables[ti].wr = c[0].wr
     db[0].tables[ti].pk_count = 0
     db[0].tables[ti].pk_cols = null
@@ -2202,6 +2224,15 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
         }
         tk = tk + 1
     }
+    # first AUTOINCREMENT table in a schema materializes the sqlite_sequence
+    # counter table there (SQLite creates it empty at CREATE time; the row
+    # appears at the first insert). Load mode skips this: the catalog already
+    # holds the table, and its own CREATE row re-creates it without recursion.
+    if load_mode == 0 and c[0].ainc == 1 {
+        if ainc_ensure_seq(db, tsch) != 0 {
+            return 1
+        }
+    }
     return 0
 }
 
@@ -2216,6 +2247,271 @@ function expr_ctas_aff(p: ptr<Parser>, e: i32) -> i32 {
         return p[0].arena[e].op
     }
     return AFF_NONE
+}
+
+# ============================================================================
+# sqlite_sequence (AUTOINCREMENT counters) — milestone 38
+#
+# SQLite maintains the per-table AUTOINCREMENT counter in a real table named
+# sqlite_sequence (columns name, seq — no declared types, BLOB affinity). It
+# is created (empty) the moment the first AUTOINCREMENT table is created in a
+# schema, gains a row at the first insert, and persists in the file like any
+# table. Auto rowids are seq+1 (never reused, even after deletes); an explicit
+# rowid bumps seq to max(seq, rowid); DROP TABLE removes the row; direct
+# writes to sqlite_sequence take effect immediately.
+# ============================================================================
+
+# index of the sqlite_sequence table in `schema` (-1 if it does not exist)
+function ainc_seq_table(db: ptr<Database>, schema: i32) -> i32 {
+    let mut snm: NameBuf = NameBuf { b: [] }
+    buf_set_str(snm.b, 127, "sqlite_sequence")
+    return find_table_sc(db, snm.b, schema)
+}
+
+# row index in the sqlite_sequence table whose name cell matches `name`, or -1
+function ainc_seq_row(db: ptr<Database>, seqti: i32, name: ptr<u8>) -> i32 {
+    let mut r: i32 = 0
+    while r < db[0].tables[seqti].row_count {
+        let v: Value = db[0].tables[seqti].rows[r].cells[0]
+        if v.t == TYPE_TEXT and buf_eq_ci(v.txt, name) == 1 {
+            return r
+        }
+        r = r + 1
+    }
+    return 0 - 1
+}
+
+# current seq for `name` (0 when there is no row; SQLite treats a missing row
+# as seq 0, so the first auto rowid is 1)
+function ainc_read_seq(db: ptr<Database>, seqti: i32, name: ptr<u8>) -> i64 {
+    let mut r: i32 = ainc_seq_row(db, seqti, name)
+    if r < 0 {
+        return 0
+    }
+    let v: Value = db[0].tables[seqti].rows[r].cells[1]
+    if v.t == TYPE_INTEGER {
+        return v.i
+    }
+    if v.t == TYPE_REAL {
+        return v.r as i64
+    }
+    # text: parse the leading integer like sqlite3Atoi64 ('99' -> 99)
+    if v.t == TYPE_TEXT {
+        let mut s: i64 = 0
+        let mut neg: i64 = 0
+        let mut k: i32 = 0
+        if v.txt[0] == 45 {
+            neg = 1
+            k = 1
+        }
+        while v.txt[k] >= 48 and v.txt[k] <= 57 {
+            s = s * 10 + (v.txt[k] - 48) as i64
+            k = k + 1
+        }
+        if neg == 1 {
+            s = 0 - s
+        }
+        return s
+    }
+    return 0
+}
+
+# set the seq for `name` to `s`, creating the row if needed. Mirrors the
+# INSERT/UPDATE persistence paths (b-tree delete+insert keeps the record in
+# sync with the in-memory row; the in-memory rows stay sorted by rowid, and
+# seq-table rowids only ever grow, so an appended row is already in order).
+function ainc_write_seq(db: ptr<Database>, seqti: i32, name: ptr<u8>, s: i64) -> i32 {
+    let mut r: i32 = ainc_seq_row(db, seqti, name)
+    if r >= 0 {
+        let mut row: Row = db[0].tables[seqti].rows[r]
+        let oldv: Value = row.cells[1]
+        if oldv.t == TYPE_TEXT {
+            mem_free(oldv.txt as ptr<void>)
+        }
+        row.cells[1] = v_int(s)
+        let mut rl: i32 = 0
+        let rec: ptr<u8> = rec_alloc(row.cells, 2, &rl)
+        if rl < 0 {
+            row.cells[1] = oldv
+            return 1
+        }
+        if db_delete_row(db, seqti, row) != 0 {
+            mem_free(rec as ptr<void>)
+            return 1
+        }
+        if db_insert_row(db, seqti, row, rec, rl) != 0 {
+            mem_free(rec as ptr<void>)
+            return 1
+        }
+        mem_free(rec as ptr<void>)
+        return 0
+    }
+    let nl: i32 = buf_len(name)
+    let mut row: Row = row_alloc(2)
+    row.cells[0] = v_text(name, 0, nl)
+    row.cells[1] = v_int(s)
+    row.rowid = db[0].tables[seqti].next_rowid
+    let mut rl: i32 = 0
+    let rec: ptr<u8> = rec_alloc(row.cells, 2, &rl)
+    if rl < 0 {
+        row_free(&row)
+        db_set_err(db, "row too large")
+        return 1
+    }
+    if db_insert_row(db, seqti, row, rec, rl) != 0 {
+        mem_free(rec as ptr<void>)
+        row_free(&row)
+        return 1
+    }
+    mem_free(rec as ptr<void>)
+    let n2: i32 = db[0].tables[seqti].row_count
+    rowarr_grow(&db[0].tables[seqti].rows, &db[0].tables[seqti].row_cap, n2 + 1)
+    db[0].tables[seqti].rows[n2] = row
+    db[0].tables[seqti].row_count = n2 + 1
+    db[0].tables[seqti].next_rowid = row.rowid + 1
+    return 0
+}
+
+# auto rowid for an AUTOINCREMENT insert. SQLite's OP_Autoincrement does
+# seq = seq + 1; if (maxRowid > seq) seq = maxRowid — the largest rowid in
+# the table is a floor, so the counter never falls below it (this is why
+# deleting the sqlite_sequence row does not reset the sequence to 1 when the
+# table still holds high rowids). next_rowid already tracks maxRowid+1.
+function ainc_auto_rowid(db: ptr<Database>, ti: i32) -> i64 {
+    let seqti: i32 = ainc_seq_table(db, db[0].tables[ti].schema)
+    if seqti < 0 {
+        return db[0].tables[ti].next_rowid
+    }
+    let s: i64 = ainc_read_seq(db, seqti, db[0].tables[ti].name.b) + 1
+    if db[0].tables[ti].next_rowid > s {
+        return db[0].tables[ti].next_rowid
+    }
+    return s
+}
+
+# after an insert's rowid is final: bump seq to max(seq, rowid). Rowids <= 0
+# never touch the counter (SQLite: explicit 0 / negative rowids don't bump it).
+function ainc_bump_seq(db: ptr<Database>, ti: i32, rowid: i64) -> i32 {
+    if rowid <= 0 {
+        return 0
+    }
+    let mut seqti: i32 = ainc_seq_table(db, db[0].tables[ti].schema)
+    if seqti < 0 {
+        if ainc_ensure_seq(db, db[0].tables[ti].schema) != 0 {
+            return 1
+        }
+        seqti = ainc_seq_table(db, db[0].tables[ti].schema)
+    }
+    let cur: i64 = ainc_read_seq(db, seqti, db[0].tables[ti].name.b)
+    if rowid > cur {
+        return ainc_write_seq(db, seqti, db[0].tables[ti].name.b, rowid)
+    }
+    return 0
+}
+
+# delete the sqlite_sequence row for a table being dropped (the table itself
+# stays; SQLite only removes the counter row)
+function ainc_drop_seq_row(db: ptr<Database>, schema: i32, name: ptr<u8>) {
+    let seqti: i32 = ainc_seq_table(db, schema)
+    if seqti < 0 {
+        return
+    }
+    let mut r: i32 = ainc_seq_row(db, seqti, name)
+    if r < 0 {
+        return
+    }
+    let mut row: Row = db[0].tables[seqti].rows[r]
+    if db_delete_row(db, seqti, row) != 0 {
+        return
+    }
+    let mut j2: i32 = r
+    while j2 < db[0].tables[seqti].row_count - 1 {
+        db[0].tables[seqti].rows[j2] = db[0].tables[seqti].rows[j2 + 1]
+        j2 = j2 + 1
+    }
+    db[0].tables[seqti].row_count = db[0].tables[seqti].row_count - 1
+    db[0].tables[seqti].rows[db[0].tables[seqti].row_count] = Row { cells: null, cap: 0, rowid: 0 }
+    row_free(&row)
+}
+
+# create the sqlite_sequence table in `schema` (first AUTOINCREMENT table in
+# that schema). Built directly (the name is reserved for user CREATE) with the
+# canonical schema sqlite uses: two columns with no declared types, which is
+# BLOB affinity — `INSERT INTO sqlite_sequence(name,seq) VALUES ('z','99')`
+# keeps '99' as text, exactly like sqlite.
+function ainc_ensure_seq(db: ptr<Database>, schema: i32) -> i32 {
+    if ainc_seq_table(db, schema) >= 0 {
+        return 0
+    }
+    let ti: i32 = db[0].table_count
+    tabarr_grow(db, ti + 1)
+    let mut nm: NameBuf = NameBuf { b: [] }
+    buf_set_str(nm.b, 127, "sqlite_sequence")
+    db[0].tables[ti].name = nm
+    db[0].tables[ti].temp = 0
+    if schema == SCHEMA_TEMP {
+        db[0].tables[ti].temp = 1
+    }
+    db[0].tables[ti].schema = schema
+    db[0].tables[ti].col_count = 2
+    db[0].tables[ti].strict = 0
+    db[0].tables[ti].ainc = 0
+    db[0].tables[ti].wr = 0
+    db[0].tables[ti].pk_count = 0
+    db[0].tables[ti].pk_cols = null
+    db[0].tables[ti].pk_cap = 0
+    coldefarr_grow(&db[0].tables[ti].cols, &db[0].tables[ti].col_cap, 2)
+    let mut c0: ColDef = ColDef { name: NameBuf { b: [] }, tname: NameBuf { b: [] }, aff: AFF_NONE, coll: COLL_BINARY, pk: 0, notnull: 0, pk_rowid: 0, unique: 0, has_default: 0, dflt_lit: 0, dflt: NameBuf { b: [] } }
+    buf_set_str(c0.name.b, 127, "name")
+    db[0].tables[ti].cols[0] = c0
+    let mut c1: ColDef = ColDef { name: NameBuf { b: [] }, tname: NameBuf { b: [] }, aff: AFF_NONE, coll: COLL_BINARY, pk: 0, notnull: 0, pk_rowid: 0, unique: 0, has_default: 0, dflt_lit: 0, dflt: NameBuf { b: [] } }
+    buf_set_str(c1.name.b, 127, "seq")
+    db[0].tables[ti].cols[1] = c1
+    let sql: string = "CREATE TABLE sqlite_sequence(name,seq)"
+    let srcp: ptr<u8> = sql
+    let sl2: i32 = buf_len(srcp)
+    let sb: ptr<u8> = malloc((sl2 + 1) as i64) as ptr<u8>
+    let mut sk: i32 = 0
+    while sk < sl2 {
+        sb[sk] = srcp[sk]
+        sk = sk + 1
+    }
+    sb[sl2] = 0
+    db[0].tables[ti].sql = sb
+    db[0].tables[ti].sql_len = sl2
+    db[0].tables[ti].row_count = 0
+    db[0].tables[ti].rows = null
+    db[0].tables[ti].row_cap = 0
+    db[0].tables[ti].next_rowid = 1
+    db[0].tables[ti].check_count = 0
+    db[0].tables[ti].checks = null
+    db[0].tables[ti].checks_cap = 0
+    if db[0].tables[ti].temp == 0 {
+        let mut f: ptr<DbFile> = db_schema_file(db, schema)
+        let mut sp: ptr<i64> = db_schema_seq(db, schema)
+        let rp: i32 = pager_alloc(f)
+        db[0].tables[ti].rootpage = rp
+        db[0].tables[ti].schema_rowid = sp[0]
+        let mut sl: i32 = 0
+        let srec: ptr<u8> = schema_record_alloc(db, ti, &sl)
+        if sl < 0 {
+            mem_free(srec as ptr<void>)
+            db_set_err(db, "schema record too large")
+            return 1
+        }
+        let sr: i32 = btree_insert(f, 1, sp[0], srec, sl)
+        mem_free(srec as ptr<void>)
+        if sr < 0 {
+            db_set_err(db, "schema write failed")
+            return 1
+        }
+        sp[0] = sp[0] + 1
+    } else {
+        db[0].tables[ti].rootpage = 0
+        db[0].tables[ti].schema_rowid = 0
+    }
+    db[0].table_count = ti + 1
+    return 0
 }
 
 # CREATE TABLE name AS select-stmt (CTAS): run the source SELECT, infer the
@@ -3766,6 +4062,12 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         db_set_err(db, "table sqlite_master may not be dropped")
         return 1
     }
+    let mut sq3: NameBuf = NameBuf { b: [] }
+    buf_set_str(sq3.b, 127, "sqlite_sequence")
+    if buf_eq_ci(d[0].table.b, sq3.b) == 1 {
+        db_set_err(db, "table sqlite_sequence may not be dropped")
+        return 1
+    }
     # DROP TABLE sqlite_stat1 removes the ANALYZE output (the pseudo-table
     # exists only after ANALYZE; dropping a nonexistent one is "no such
     # table" like any other)
@@ -3793,6 +4095,8 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         return 1
     }
     let was_temp: i32 = db[0].tables[ti].temp
+    let was_ainc: i32 = db[0].tables[ti].ainc
+    let was_schema: i32 = db[0].tables[ti].schema
     # free the table's b-tree pages and remove its catalog row (temp tables
     # own neither)
     if was_temp == 0 {
@@ -3823,8 +4127,14 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
     db[0].tables[db[0].table_count] = Table {
         name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, col_count: 0,
         cols: null, col_cap: 0, row_count: 0, rows: null, row_cap: 0,
-        next_rowid: 0, strict: 0, rootpage: 0, schema_rowid: 0, check_count: 0,
-        checks: null, checks_cap: 0, wr: 0, pk_count: 0, pk_cols: null, pk_cap: 0
+        next_rowid: 0, ainc: 0, strict: 0, rootpage: 0, schema_rowid: 0,
+        check_count: 0, checks: null, checks_cap: 0, wr: 0, pk_count: 0,
+        pk_cols: null, pk_cap: 0
+    }
+    # AUTOINCREMENT tables: DROP removes the sqlite_sequence counter row
+    # (the sqlite_sequence table itself stays)
+    if was_ainc == 1 {
+        ainc_drop_seq_row(db, was_schema, d[0].table.b)
     }
     # SQLite drops a table's indexes with it: free their trees + catalog rows
     # (temp indexes have neither)
@@ -5394,10 +5704,16 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
     # rowid: the INTEGER PRIMARY KEY alias takes the pk value; a NULL pk
     # auto-assigns (before the NOT NULL pass, like SQLite). An explicit
     # rowid (INSERT INTO t(rowid, ...)) overrides the auto-assignment; NULL
-    # still auto-assigns, and a non-integer is a datatype mismatch.
+    # still auto-assigns, and a non-integer is a datatype mismatch. On an
+    # AUTOINCREMENT table the auto value is sqlite_sequence.seq + 1 (never a
+    # reused rowid).
+    let mut auto_rid: i64 = db[0].tables[ti].next_rowid
+    if db[0].tables[ti].ainc == 1 {
+        auto_rid = ainc_auto_rowid(db, ti)
+    }
     if pk_idx >= 0 {
         if row.cells[pk_idx].t == TYPE_NULL {
-            row.cells[pk_idx] = v_int(db[0].tables[ti].next_rowid)
+            row.cells[pk_idx] = v_int(auto_rid)
         }
         if row.cells[pk_idx].t != TYPE_INTEGER {
             db_set_err(db, "datatype mismatch")
@@ -5406,7 +5722,7 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
         }
         row.rowid = row.cells[pk_idx].i
     } elif ridv.t == TYPE_NULL {
-        row.rowid = db[0].tables[ti].next_rowid
+        row.rowid = auto_rid
     } elif ridv.t == TYPE_INTEGER {
         row.rowid = ridv.i
     } elif ridv.t == TYPE_REAL and ridv.r == (ridv.r as i64) as f64 {
@@ -5522,6 +5838,14 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
     # rowid allocation skips explicit high values (SQLite: next = max+1)
     if row.rowid >= db[0].tables[ti].next_rowid {
         db[0].tables[ti].next_rowid = row.rowid + 1
+    }
+    # AUTOINCREMENT: keep sqlite_sequence.seq = max(seq, rowid) so the counter
+    # survives deletes and reloads (the in-memory next_rowid does not persist)
+    if db[0].tables[ti].ainc == 1 {
+        if ainc_bump_seq(db, ti, row.rowid) != 0 {
+            row_free(&row)
+            return 1
+        }
     }
     # persist the row: record-encode the cells and insert into the b-tree
     let mut rl: i32 = 0

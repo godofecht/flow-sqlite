@@ -69,6 +69,8 @@ export struct Table {
     rows: ptr<Row>,
     row_cap: i32,
     next_rowid: i64,
+    ainc: i32,          # 1 = AUTOINCREMENT table: auto rowids come from the
+                        # sqlite_sequence counter (seq+1, never reused)
     strict: i32,        # 1 = STRICT table: values must match their declared
                         # storage class after affinity (no implicit coercion)
     rootpage: i32,      # root page of this table's b-tree (0 for temp)
@@ -225,6 +227,8 @@ export struct Database {
                         # last_insert_rowid() (SQLite semantics) but still
                         # count toward total_changes()
     rng: i64,           # random() PRNG state
+    in_internal: i32,   # > 0 while the engine itself creates a sqlite_* table
+                        # (sqlite_sequence): bypasses the reserved-name check
     foreign_keys: i32,  # PRAGMA foreign_keys flag (connection-scoped)
     cache_size: i32,    # PRAGMA cache_size (connection-scoped; 0 = unset)
     # ---- connection-scoped PRAGMA flags (sqlite defaults; set-forms store
@@ -396,6 +400,7 @@ export function db_init(db: ptr<Database>) {
     db[0].nchanges = 0
     db[0].total_changes = 0
     db[0].trig_depth = 0
+    db[0].in_internal = 0
     db[0].foreign_keys = 0
     db[0].cache_size = 0
     db[0].p_sync = 2
@@ -677,11 +682,11 @@ export function db_temp_make(db: ptr<Database>, p: ptr<Parser>, name: ptr<u8>, s
 # catalog row per table, view, index, and trigger (columns
 # type/name/tbl_name/rootpage/sql). is_temp=0 lists main-schema objects
 # (sqlite_master), is_temp=1 lists connection TEMP objects
-# (sqlite_temp_master). The sql column holds the stored view/trigger body
-# and is empty for tables/indexes (the engine does not retain the original
-# CREATE TABLE/INDEX text). Idempotent: a second call in the same statement
-# finds the already-created temp table. Returns the temp-table index, or -1
-# with db.err set.
+# (sqlite_temp_master). The sql column holds the stored CREATE text for
+# every object (the engine retains it for reparse-on-reload, so it can be
+# surfaced here exactly like sqlite does). Idempotent: a second call in the
+# same statement finds the already-created temp table. Returns the
+# temp-table index, or -1 with db.err set.
 export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, schema: i32, tnam: ptr<u8>) -> i32 {
     let mut nm: NameBuf = NameBuf { b: [] }
     if tnam != null and tnam[0] != 0 {
@@ -755,7 +760,11 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, schema: i
             row.cells[1] = v_text(db[0].tables[tbl].name.b, 0, nlen)
             row.cells[2] = v_text(db[0].tables[tbl].name.b, 0, nlen)
             row.cells[3] = v_int(db[0].tables[tbl].rootpage as i64)
-            row.cells[4] = v_text(emp, 0, 0)
+            if db[0].tables[tbl].sql != null {
+                row.cells[4] = v_text(db[0].tables[tbl].sql, 0, db[0].tables[tbl].sql_len)
+            } else {
+                row.cells[4] = v_text(emp, 0, 0)
+            }
             row.rowid = (r + 1) as i64
             db[0].tables[t].rows[r] = row
             r = r + 1
@@ -794,7 +803,11 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, schema: i
             row3.cells[1] = v_text(db[0].indexes[ix].name.b, 0, ilen)
             row3.cells[2] = v_text(db[0].indexes[ix].table.b, 0, tlen)
             row3.cells[3] = v_int(db[0].indexes[ix].rootpage as i64)
-            row3.cells[4] = v_text(emp, 0, 0)
+            if db[0].indexes[ix].sql != null {
+                row3.cells[4] = v_text(db[0].indexes[ix].sql, 0, db[0].indexes[ix].sql_len)
+            } else {
+                row3.cells[4] = v_text(emp, 0, 0)
+            }
             row3.rowid = (r + 1) as i64
             db[0].tables[t].rows[r] = row3
             r = r + 1
@@ -962,8 +975,8 @@ function temp_table_clone(src: Table) -> Table {
     let mut d: Table = Table {
         name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, col_count: 0,
         cols: null, col_cap: 0, row_count: 0, rows: null, row_cap: 0,
-        next_rowid: 0, strict: 0, rootpage: 0, schema_rowid: 0, check_count: 0,
-        checks: null, checks_cap: 0
+        next_rowid: 0, ainc: 0, strict: 0, rootpage: 0, schema_rowid: 0,
+        check_count: 0, checks: null, checks_cap: 0
     }
     buf_copy(d.name.b, 127, src.name.b, 128)
     d.temp = src.temp
@@ -971,6 +984,7 @@ function temp_table_clone(src: Table) -> Table {
     d.col_count = src.col_count
     d.row_count = src.row_count
     d.next_rowid = src.next_rowid
+    d.ainc = src.ainc
     d.strict = src.strict
     d.rootpage = src.rootpage
     d.schema_rowid = src.schema_rowid
@@ -1524,8 +1538,8 @@ export function tabarr_grow(db: ptr<Database>, need: i32) {
     db[0].tables[i] = Table {
         name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, col_count: 0,
         cols: null, col_cap: 0, row_count: 0, rows: null, row_cap: 0,
-        next_rowid: 0, strict: 0, rootpage: 0, schema_rowid: 0, check_count: 0,
-        checks: null, checks_cap: 0
+        next_rowid: 0, ainc: 0, strict: 0, rootpage: 0, schema_rowid: 0,
+        check_count: 0, checks: null, checks_cap: 0
     }
     i = i + 1
 }
