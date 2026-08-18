@@ -79,6 +79,19 @@ function main() -> i32 {
         if rc != 0 {
             let e: string = db.err
             printf("Error: %s\n", e)
+        } elif db.p_count == 1 and db.last_dml != 0 {
+            # PRAGMA count_changes: sqlite's shell prints the affected-row
+            # count after each DML statement (with -header, prefixed by the
+            # statement kind). nchanges excludes trigger-made changes, exactly
+            # like sqlite3_changes().
+            if db.last_dml == 1 {
+                printf("%s\n", "rows inserted")
+            } elif db.last_dml == 2 {
+                printf("%s\n", "rows updated")
+            } else {
+                printf("%s\n", "rows deleted")
+            }
+            printf("%lld\n", db.nchanges)
         }
     }
     parser_free(&p)

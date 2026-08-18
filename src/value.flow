@@ -84,38 +84,32 @@ export function v_real(x: f64) -> Value {
     return Value { t: TYPE_REAL, i: 0, r: x, tlen: 0, txt: null }
 }
 
-# text value from a byte span src[start .. start+len) (heap copy, capped at 4095)
+# text value from a byte span src[start .. start+len) (heap copy, no length
+# ceiling — overflow pages lift the one-page record limit, so text can now be
+# arbitrarily large and the old 4095 cap is gone)
 export function v_text(src: ptr<u8>, start: i32, len: i32) -> Value {
     let mut v: Value = Value { t: TYPE_TEXT, i: 0, r: 0.0, tlen: 0, txt: null }
-    let mut cap: i32 = 4095
-    if len < cap {
-        cap = len
-    }
-    v.txt = v_txt_alloc(cap)
+    v.txt = v_txt_alloc(len)
     let mut j: i32 = 0
-    while j < cap {
+    while j < len {
         v.txt[j] = src[start + j]
         j = j + 1
     }
-    v.txt[cap] = 0
-    v.tlen = cap
+    v.txt[len] = 0
+    v.tlen = len
     return v
 }
 
 export function v_blob(src: ptr<u8>, start: i32, len: i32) -> Value {
     let mut v: Value = Value { t: TYPE_BLOB, i: 0, r: 0.0, tlen: 0, txt: null }
-    let mut cap: i32 = 4095
-    if len < cap {
-        cap = len
-    }
-    v.txt = v_txt_alloc(cap)
+    v.txt = v_txt_alloc(len)
     let mut j: i32 = 0
-    while j < cap {
+    while j < len {
         v.txt[j] = src[start + j]
         j = j + 1
     }
-    v.txt[cap] = 0
-    v.tlen = cap
+    v.txt[len] = 0
+    v.tlen = len
     return v
 }
 
@@ -784,6 +778,35 @@ export function v_format(v: Value, dst: ptr<u8>, cap: i32) -> i32 {
     return 0
 }
 
+# render a value into a fresh heap buffer of exactly the needed size — text
+# and blobs at full length (no 95-byte print truncation), numbers formatted
+# like the CLI. Caller frees with mem_free; *len gets the byte count.
+export function v_format_alloc(v: Value, len_out: ptr<i32>) -> ptr<u8> {
+    let mut n: i32 = 0
+    let mut tmp: array<u8, 96> = []
+    if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
+        n = v.tlen
+    } else {
+        n = v_format(v, tmp, 95)
+    }
+    let mut b: ptr<u8> = v_txt_alloc(n)
+    let mut i: i32 = 0
+    if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
+        while i < n {
+            b[i] = v.txt[i]
+            i = i + 1
+        }
+    } else {
+        while i < n {
+            b[i] = tmp[i]
+            i = i + 1
+        }
+    }
+    b[n] = 0
+    len_out[0] = n
+    return b
+}
+
 # print a value to stdout (SQLite ".mode line"-ish, NULL renders empty)
 export function v_print(v: Value) {
     let mut buf: array<u8, 96> = []
@@ -1177,18 +1200,8 @@ function v_scalar_fold(v: Value, to_upper: i32) -> Value {
     if v.t == TYPE_NULL {
         return v_null()
     }
-    let mut buf: array<u8, 4096> = []
     let mut n: i32 = 0
-    if v.t == TYPE_TEXT {
-        n = v.tlen
-        let mut i: i32 = 0
-        while i < n and i < 4095 {
-            buf[i] = v.txt[i]
-            i = i + 1
-        }
-    } else {
-        n = v_format(v, buf, 4095)
-    }
+    let mut buf: ptr<u8> = v_text_of_alloc(v, &n)
     let mut i2: i32 = 0
     while i2 < n {
         let c: i32 = buf[i2] as i32
@@ -1319,7 +1332,7 @@ export function v_scalar_round(v: Value, n: i32) -> Value {
 function v_text_of(v: Value, buf: ptr<u8>) -> i32 {
     if v.t == TYPE_TEXT {
         let mut i: i32 = 0
-        while i < v.tlen and i < 4095 {
+        while i < v.tlen {
             buf[i] = v.txt[i]
             i = i + 1
         }
@@ -1329,6 +1342,34 @@ function v_text_of(v: Value, buf: ptr<u8>) -> i32 {
     return v_format(v, buf, 4095)
 }
 
+# render v as text into a fresh heap buffer of exactly the needed size
+# (no 4095 ceiling — text can exceed one page via overflow pages). Returns
+# the buffer; *len gets the byte count. Caller frees with mem_free.
+function v_text_of_alloc(v: Value, len_out: ptr<i32>) -> ptr<u8> {
+    if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
+        len_out[0] = v.tlen
+        let mut b: ptr<u8> = v_txt_alloc(v.tlen)
+        let mut i: i32 = 0
+        while i < v.tlen {
+            b[i] = v.txt[i]
+            i = i + 1
+        }
+        b[v.tlen] = 0
+        return b
+    }
+    let mut tmp: array<u8, 96> = []
+    let n: i32 = v_format(v, tmp, 95)
+    len_out[0] = n
+    let mut b2: ptr<u8> = v_txt_alloc(n)
+    let mut j: i32 = 0
+    while j < n {
+        b2[j] = tmp[j]
+        j = j + 1
+    }
+    b2[n] = 0
+    return b2
+}
+
 # SQLite `||` concatenation: NULL with anything is NULL; otherwise both
 # operands render as text (numbers like the CLI) and are joined. Matches
 # sqlite3's concatFunc (text/binary affinity on both operands).
@@ -1336,44 +1377,24 @@ export function v_scalar_concat(a: Value, b: Value) -> Value {
     if a.t == TYPE_NULL or b.t == TYPE_NULL {
         return v_null()
     }
-    # render into the full Value text capacity (4095 chars + NUL) — text
-    # concatenation must be able to reach the same length as any other text
-    # Value, like sqlite3
-    let mut buf: array<u8, 4096> = []
+    # render both operands to their full length (no 4095 ceiling) and join
+    let mut al: i32 = 0
+    let mut bl: i32 = 0
+    let mut ab: ptr<u8> = v_text_of_alloc(a, &al)
+    let mut bb: ptr<u8> = v_text_of_alloc(b, &bl)
+    let mut buf: ptr<u8> = v_txt_alloc(al + bl)
     let mut n: i32 = 0
     let mut ia: i32 = 0
-    if a.t == TYPE_TEXT {
-        let alen: i32 = a.tlen
-        while ia < alen and n < 4095 {
-            buf[n] = a.txt[ia]
-            n = n + 1
-            ia = ia + 1
-        }
-    } else {
-        let mut ab: array<u8, 64> = []
-        let an: i32 = v_format(a, ab, 63)
-        while ia < an and n < 4095 {
-            buf[n] = ab[ia]
-            n = n + 1
-            ia = ia + 1
-        }
+    while ia < al {
+        buf[n] = ab[ia]
+        n = n + 1
+        ia = ia + 1
     }
     let mut ib: i32 = 0
-    if b.t == TYPE_TEXT {
-        let blen: i32 = b.tlen
-        while ib < blen and n < 4095 {
-            buf[n] = b.txt[ib]
-            n = n + 1
-            ib = ib + 1
-        }
-    } else {
-        let mut bb: array<u8, 64> = []
-        let bn: i32 = v_format(b, bb, 63)
-        while ib < bn and n < 4095 {
-            buf[n] = bb[ib]
-            n = n + 1
-            ib = ib + 1
-        }
+    while ib < bl {
+        buf[n] = bb[ib]
+        n = n + 1
+        ib = ib + 1
     }
     return v_text(buf, 0, n)
 }
@@ -1384,8 +1405,8 @@ export function v_scalar_substr(v: Value, y: i64, z: i64, has_z: i32) -> Value {
     if v.t == TYPE_NULL {
         return v_null()
     }
-    let mut buf: array<u8, 4096> = []
-    let n: i32 = v_text_of(v, buf)
+    let mut n: i32 = 0
+    let mut buf: ptr<u8> = v_text_of_alloc(v, &n)
     let mut p1: i64 = y
     let mut p2: i64 = 0
     if has_z == 1 {
@@ -1428,10 +1449,10 @@ export function v_scalar_substr(v: Value, y: i64, z: i64, has_z: i32) -> Value {
     if p2 > (n as i64) - p1 {
         p2 = (n as i64) - p1
     }
-    let mut out: array<u8, 4096> = []
+    let mut out: ptr<u8> = v_txt_alloc(p2 as i32)
     let mut k: i32 = 0
-    while k < p2 and k < 4095 {
-        out[k] = buf[p1 as i64 + k]
+    while (k as i64) < p2 {
+        out[k] = buf[(p1 as i64 + k) as i32]
         k = k + 1
     }
     out[k] = 0
@@ -1443,10 +1464,10 @@ export function v_scalar_instr(h: Value, n: Value) -> Value {
     if h.t == TYPE_NULL or n.t == TYPE_NULL {
         return v_null()
     }
-    let mut hb: array<u8, 4096> = []
-    let mut nb: array<u8, 4096> = []
-    let hl: i32 = v_text_of(h, hb)
-    let nl: i32 = v_text_of(n, nb)
+    let mut hl: i32 = 0
+    let mut nl: i32 = 0
+    let mut hb: ptr<u8> = v_text_of_alloc(h, &hl)
+    let mut nb: ptr<u8> = v_text_of_alloc(n, &nl)
     if nl == 0 {
         return v_int(1)
     }
@@ -1474,16 +1495,40 @@ export function v_scalar_replace(x: Value, a: Value, b: Value) -> Value {
     if x.t == TYPE_NULL or a.t == TYPE_NULL or b.t == TYPE_NULL {
         return v_null()
     }
-    let mut xb: array<u8, 4096> = []
-    let mut ab: array<u8, 4096> = []
-    let mut bb: array<u8, 4096> = []
-    let xl: i32 = v_text_of(x, xb)
-    let al: i32 = v_text_of(a, ab)
-    let bl: i32 = v_text_of(b, bb)
+    let mut xl: i32 = 0
+    let mut al: i32 = 0
+    let mut bl: i32 = 0
+    let mut xb: ptr<u8> = v_text_of_alloc(x, &xl)
+    let mut ab: ptr<u8> = v_text_of_alloc(a, &al)
+    let mut bb: ptr<u8> = v_text_of_alloc(b, &bl)
     if al == 0 {
         return v_text(xb, 0, xl)
     }
-    let mut out: array<u8, 4096> = []
+    # count occurrences first so the output buffer is exactly sized
+    let mut cnt: i32 = 0
+    let mut ci: i32 = 0
+    while ci + al <= xl {
+        let mut ck: i32 = 0
+        let mut ceq: i32 = 1
+        while ck < al {
+            if xb[ci + ck] != ab[ck] {
+                ceq = 0
+                break
+            }
+            ck = ck + 1
+        }
+        if ceq == 1 {
+            cnt = cnt + 1
+            ci = ci + al
+        } else {
+            ci = ci + 1
+        }
+    }
+    let mut osz: i32 = xl + cnt * (bl - al)
+    if osz < 0 {
+        osz = 0
+    }
+    let mut out: ptr<u8> = v_txt_alloc(osz)
     let mut oi: i32 = 0
     let mut i: i32 = 0
     while i < xl {
@@ -1499,7 +1544,7 @@ export function v_scalar_replace(x: Value, a: Value, b: Value) -> Value {
             }
             if eq == 1 {
                 let mut kb: i32 = 0
-                while kb < bl and oi < 4095 {
+                while kb < bl {
                     out[oi] = bb[kb]
                     oi = oi + 1
                     kb = kb + 1
@@ -1508,10 +1553,8 @@ export function v_scalar_replace(x: Value, a: Value, b: Value) -> Value {
                 continue
             }
         }
-        if oi < 4095 {
-            out[oi] = xb[i]
-            oi = oi + 1
-        }
+        out[oi] = xb[i]
+        oi = oi + 1
         i = i + 1
     }
     out[oi] = 0
@@ -1523,15 +1566,16 @@ function v_scalar_trim(v: Value, chars: Value, left: i32, right: i32) -> Value {
     if v.t == TYPE_NULL {
         return v_null()
     }
-    let mut buf: array<u8, 4096> = []
-    let n: i32 = v_text_of(v, buf)
-    let mut set: array<u8, 4096> = []
+    let mut n: i32 = 0
+    let mut buf: ptr<u8> = v_text_of_alloc(v, &n)
     let mut sl: i32 = 0
+    let mut set: ptr<u8> = null
     if chars.t == TYPE_NULL {
+        set = v_txt_alloc(1)
         set[0] = 32
         sl = 1
     } else {
-        sl = v_text_of(chars, set)
+        set = v_text_of_alloc(chars, &sl)
     }
     let mut lo: i32 = 0
     let mut hi: i32 = n
@@ -1577,12 +1621,12 @@ export function v_scalar_hex(v: Value) -> Value {
     if v.t == TYPE_NULL {
         return v_null()
     }
-    let mut buf: array<u8, 4096> = []
-    let n: i32 = v_text_of(v, buf)
-    let mut out: array<u8, 4096> = []
+    let mut n: i32 = 0
+    let mut buf: ptr<u8> = v_text_of_alloc(v, &n)
+    let mut out: ptr<u8> = v_txt_alloc(n * 2)
     let mut oi: i32 = 0
     let mut i: i32 = 0
-    while i < n and oi < 4095 {
+    while i < n {
         let c: i32 = buf[i] as i32
         let hi: i32 = c >> 4
         let lo: i32 = c & 15
@@ -1610,8 +1654,8 @@ export function v_scalar_unhex(v: Value, sep: Value, has_sep: i32) -> Value {
     if v.t == TYPE_NULL {
         return v_null()
     }
-    let mut buf: array<u8, 4096> = []
-    let n: i32 = v_text_of(v, buf)
+    let mut n: i32 = 0
+    let mut buf: ptr<u8> = v_text_of_alloc(v, &n)
     let mut hexv: i32 = 0
     let mut dig: array<u8, 256> = []
     let mut di: i32 = 0
@@ -1634,10 +1678,10 @@ export function v_scalar_unhex(v: Value, sep: Value, has_sep: i32) -> Value {
         dig[ch] = (ch - 55) as u8
         ch = ch + 1
     }
-    let mut out: array<u8, 4096> = []
+    let mut out: ptr<u8> = v_txt_alloc((n / 2) + 2)
     let mut oi: i32 = 0
     let mut i: i32 = 0
-    while i < n and oi < 4095 {
+    while i < n {
         let c: i32 = buf[i] as i32
         let issep: i32 = 0
         if has_sep == 1 and sep.t == TYPE_TEXT {
@@ -2901,7 +2945,8 @@ function dt_parse_dt(z: ptr<u8>, zlen: i32, d: ptr<DT>) -> i32 {
 
 # append helpers for the text formatters -------------------------------------
 
-# append v as decimal with printf-style width/padding
+# append v as decimal with printf-style width/padding (fixed buffer; used by
+# strftime whose output is bounded)
 function dt_put_i(out: ptr<u8>, pos: ptr<i32>, cap: i32, v: i64, width: i32, zero: i32, left: i32) {
     let mut tmp: array<u8, 24> = []
     let n: i32 = fmt_i64(tmp, 24, v)
@@ -2951,6 +2996,54 @@ function dt_put_i(out: ptr<u8>, pos: ptr<i32>, cap: i32, v: i64, width: i32, zer
         while k3 < n and pos[0] < cap {
             out[pos[0]] = tmp[k3]
             pos[0] = pos[0] + 1
+            k3 = k3 + 1
+        }
+    }
+}
+
+# append v as decimal with printf-style width/padding (unbounded output)
+function pf_put_i(ob: ptr<OutBuf>, v: i64, width: i32, zero: i32, left: i32) {
+    let mut tmp: array<u8, 24> = []
+    let n: i32 = fmt_i64(tmp, 24, v)
+    let mut pad: i32 = width - n
+    if pad < 0 {
+        pad = 0
+    }
+    if left == 1 {
+        let mut k: i32 = 0
+        while k < n {
+            ob_put(ob, tmp[k])
+            k = k + 1
+        }
+        k = 0
+        while k < pad {
+            ob_put(ob, 32)
+            k = k + 1
+        }
+    } elif zero == 1 {
+        let mut k2: i32 = 0
+        if n >= 1 and tmp[0] == 45 {
+            ob_put(ob, 45)
+            k2 = 1
+        }
+        let mut z2: i32 = 0
+        while z2 < pad {
+            ob_put(ob, 48)
+            z2 = z2 + 1
+        }
+        while k2 < n {
+            ob_put(ob, tmp[k2])
+            k2 = k2 + 1
+        }
+    } else {
+        let mut s: i32 = 0
+        while s < pad {
+            ob_put(ob, 32)
+            s = s + 1
+        }
+        let mut k3: i32 = 0
+        while k3 < n {
+            ob_put(ob, tmp[k3])
             k3 = k3 + 1
         }
     }
@@ -3416,28 +3509,31 @@ export function v_date_scalar(fnc: i32, a: Value, b: Value, c: Value, nargs: i32
 # ============================================================================
 
 export function v_scalar_quote(v: Value) -> Value {
-    let mut out: array<u8, 4096> = []
     if v.t == TYPE_NULL {
-        buf_set_str(out, 4095, "NULL")
-        return v_text(out, 0, 4)
+        let mut nb: array<u8, 8> = []
+        buf_set_str(nb, 7, "NULL")
+        return v_text(nb, 0, 4)
     }
     if v.t == TYPE_INTEGER {
-        let n: i32 = fmt_i64(out, 4095, v.i)
-        return v_text(out, 0, n)
+        let mut ib: array<u8, 32> = []
+        let n: i32 = fmt_i64(ib, 31, v.i)
+        return v_text(ib, 0, n)
     }
     if v.t == TYPE_REAL {
-        let n: i32 = fmt_f64(out, 4095, v.r)
-        return v_text(out, 0, n)
+        let mut rb: array<u8, 64> = []
+        let n: i32 = fmt_f64(rb, 63, v.r)
+        return v_text(rb, 0, n)
     }
     if v.t == TYPE_BLOB {
-        # X'AB12...'
+        # X'AB12...' — 2 hex chars per byte + X''
+        let mut out: ptr<u8> = v_txt_alloc(v.tlen * 2 + 4)
         let mut op: i32 = 0
         out[op] = 88   # X
         op = op + 1
         out[op] = 39   # '
         op = op + 1
         let mut i: i32 = 0
-        while i < v.tlen and op < 4093 {
+        while i < v.tlen {
             let b: i32 = v.txt[i] as i32
             let hi: i32 = b >> 4
             let lo: i32 = b & 15
@@ -3461,23 +3557,24 @@ export function v_scalar_quote(v: Value) -> Value {
         return v_text(out, 0, op)
     }
     # text: wrap in single quotes, doubling embedded quotes
+    let mut out2: ptr<u8> = v_txt_alloc(v.tlen * 2 + 3)
     let mut op2: i32 = 0
-    out[op2] = 39
+    out2[op2] = 39
     op2 = op2 + 1
     let mut i2: i32 = 0
-    while i2 < v.tlen and op2 < 4094 {
-        out[op2] = v.txt[i2]
+    while i2 < v.tlen {
+        out2[op2] = v.txt[i2]
         op2 = op2 + 1
-        if v.txt[i2] == 39 and op2 < 4094 {
-            out[op2] = 39
+        if v.txt[i2] == 39 {
+            out2[op2] = 39
             op2 = op2 + 1
         }
         i2 = i2 + 1
     }
-    out[op2] = 39
+    out2[op2] = 39
     op2 = op2 + 1
-    out[op2] = 0
-    return v_text(out, 0, op2)
+    out2[op2] = 0
+    return v_text(out2, 0, op2)
 }
 
 # UTF-8 encode one codepoint at *op
@@ -3585,8 +3682,43 @@ export function v_scalar_unicode(v: Value) -> Value {
     return v_int(dt_utf8_read(sbuf, 0, sn))
 }
 
+# growable byte buffer for printf-style output — text can exceed one page
+# via overflow pages, so output must grow past any fixed ceiling
+struct OutBuf {
+    p: ptr<u8>,
+    op: i32,
+    cap: i32
+}
+
+function ob_grow(ob: ptr<OutBuf>, need: i32) {
+    if ob[0].op + need <= ob[0].cap {
+        return
+    }
+    let mut ncap: i32 = ob[0].cap * 2
+    if ncap < 4096 {
+        ncap = 4096
+    }
+    while ob[0].op + need > ncap {
+        ncap = ncap * 2
+    }
+    let mut np: ptr<u8> = v_txt_alloc(ncap)
+    let mut i: i32 = 0
+    while i < ob[0].op {
+        np[i] = ob[0].p[i]
+        i = i + 1
+    }
+    ob[0].p = np
+    ob[0].cap = ncap
+}
+
+function ob_put(ob: ptr<OutBuf>, b: u8) {
+    ob_grow(ob, 1)
+    ob[0].p[ob[0].op] = b
+    ob[0].op = ob[0].op + 1
+}
+
 # append v as hex (upper=1) or octal
-function pf_put_base(out: ptr<u8>, pos: ptr<i32>, cap: i32, v: i64, base: i32, upper: i32, width: i32) {
+function pf_put_base(ob: ptr<OutBuf>, v: i64, base: i32, upper: i32, width: i32) {
     let mut tmp: array<u8, 24> = []
     let mut k: i32 = 0
     let mut x: u64 = v as u64
@@ -3616,21 +3748,19 @@ function pf_put_base(out: ptr<u8>, pos: ptr<i32>, cap: i32, v: i64, base: i32, u
         pad = 0
     }
     let mut s: i32 = 0
-    while s < pad and pos[0] < cap {
-        out[pos[0]] = 48
-        pos[0] = pos[0] + 1
+    while s < pad {
+        ob_put(ob, 48)
         s = s + 1
     }
     let mut j: i32 = k - 1
-    while j >= 0 and pos[0] < cap {
-        out[pos[0]] = tmp[j]
-        pos[0] = pos[0] + 1
+    while j >= 0 {
+        ob_put(ob, tmp[j])
         j = j - 1
     }
 }
 
 # printf-family float: %f / %e / %g with width + padding
-function pf_put_float(out: ptr<u8>, pos: ptr<i32>, cap: i32, r: f64, cv: i32, prec: i32, width: i32, zero: i32, left: i32) {
+function pf_put_float(ob: ptr<OutBuf>, r: f64, cv: i32, prec: i32, width: i32, zero: i32, left: i32) {
     let mut fb: array<u8, 12> = []
     dt_build_fmt(fb, cv, prec)
     let mut tmp: array<u8, 64> = []
@@ -3642,32 +3772,28 @@ function pf_put_float(out: ptr<u8>, pos: ptr<i32>, cap: i32, r: f64, cv: i32, pr
     }
     if left == 0 and zero == 1 and n >= 1 and tmp[0] != 45 {
         let mut z: i32 = 0
-        while z < pad and pos[0] < cap {
-            out[pos[0]] = 48
-            pos[0] = pos[0] + 1
+        while z < pad {
+            ob_put(ob, 48)
             z = z + 1
         }
         pad = 0
     }
     if left == 0 {
         let mut s: i32 = 0
-        while s < pad and pos[0] < cap {
-            out[pos[0]] = 32
-            pos[0] = pos[0] + 1
+        while s < pad {
+            ob_put(ob, 32)
             s = s + 1
         }
     }
     let mut i: i32 = 0
-    while i < n and pos[0] < cap {
-        out[pos[0]] = tmp[i]
-        pos[0] = pos[0] + 1
+    while i < n {
+        ob_put(ob, tmp[i])
         i = i + 1
     }
     if left == 1 {
         let mut s2: i32 = 0
-        while s2 < pad and pos[0] < cap {
-            out[pos[0]] = 32
-            pos[0] = pos[0] + 1
+        while s2 < pad {
+            ob_put(ob, 32)
             s2 = s2 + 1
         }
     }
@@ -3677,22 +3803,19 @@ function pf_printf_core(fmtv: Value, a: Value, b: Value, nargs: i32, xv: ptr<Val
     if fmtv.t != TYPE_TEXT {
         return v_null()
     }
-    let mut out: array<u8, 4096> = []
-    let mut op: i32 = 0
+    let mut ob: OutBuf = OutBuf { p: null, op: 0, cap: 0 }
     let mut i: i32 = 0
     let zlen: i32 = fmtv.tlen
     let mut argi: i32 = 0
-    while i < zlen and op < 4095 {
+    while i < zlen {
         if fmtv.txt[i] != 37 {   # '%'
-            out[op] = fmtv.txt[i]
-            op = op + 1
+            ob_put(&ob, fmtv.txt[i])
             i = i + 1
             continue
         }
         i = i + 1
         if i >= zlen {
-            out[op] = 37
-            op = op + 1
+            ob_put(&ob, 37)
             break
         }
         let mut zero: i32 = 0
@@ -3756,27 +3879,35 @@ function pf_printf_core(fmtv: Value, a: Value, b: Value, nargs: i32, xv: ptr<Val
                 iv = v_to_num(av).i
             }
             if iv < 0 or (plus == 0 and space == 0) {
-                dt_put_i(out, &op, 4095, iv, width, zero, left)
+                pf_put_i(&ob, iv, width, zero, left)
             } else {
                 # positive with a forced sign
                 let mut sgn: i32 = 32
                 if plus == 1 {
                     sgn = 43
                 }
-                out[op] = sgn as u8
-                op = op + 1
-                dt_put_i(out, &op, 4095, iv, width - 1, zero, left)
+                ob_put(&ob, sgn as u8)
+                pf_put_i(&ob, iv, width - 1, zero, left)
             }
         } elif cv == 115 {   # s — NULL renders empty; text/blob copied raw;
             # numbers render like the CLI; precision truncates; width pads
             # left-justified (flag -) or right-justified (default)
-            let mut sbuf: array<u8, 64> = []
             let mut slen: i32 = 0
+            let mut sb: ptr<u8> = null
             if av.t == TYPE_TEXT or av.t == TYPE_BLOB {
                 slen = av.tlen
+                sb = av.txt
             } else {
                 if av.t != TYPE_NULL {
-                    slen = v_format(av, sbuf, 63)
+                    let mut sbuf: array<u8, 64> = []
+                    let tn: i32 = v_format(av, sbuf, 63)
+                    sb = v_txt_alloc(tn)
+                    let mut cj: i32 = 0
+                    while cj < tn {
+                        sb[cj] = sbuf[cj]
+                        cj = cj + 1
+                    }
+                    slen = tn
                 }
             }
             if prec >= 0 and slen > prec {
@@ -3788,27 +3919,20 @@ function pf_printf_core(fmtv: Value, a: Value, b: Value, nargs: i32, xv: ptr<Val
             }
             if left == 0 {
                 let mut s: i32 = 0
-                while s < pad and op < 4095 {
-                    out[op] = 32
-                    op = op + 1
+                while s < pad {
+                    ob_put(&ob, 32)
                     s = s + 1
                 }
             }
             let mut k2: i32 = 0
-            while k2 < slen and op < 4095 {
-                if av.t == TYPE_TEXT or av.t == TYPE_BLOB {
-                    out[op] = av.txt[k2]
-                } else {
-                    out[op] = sbuf[k2]
-                }
-                op = op + 1
+            while k2 < slen {
+                ob_put(&ob, sb[k2])
                 k2 = k2 + 1
             }
             if left == 1 {
                 let mut s2: i32 = 0
-                while s2 < pad and op < 4095 {
-                    out[op] = 32
-                    op = op + 1
+                while s2 < pad {
+                    ob_put(&ob, 32)
                     s2 = s2 + 1
                 }
             }
@@ -3829,8 +3953,7 @@ function pf_printf_core(fmtv: Value, a: Value, b: Value, nargs: i32, xv: ptr<Val
                 cn2 = v_format(av, cbuf, 95)
             }
             if cn2 > 0 {
-                out[op] = cbuf[0]
-                op = op + 1
+                ob_put(&ob, cbuf[0])
             }
         } elif cv == 102 or cv == 101 or cv == 103 {   # f e g
             let mut rv: f64 = 0.0
@@ -3850,7 +3973,7 @@ function pf_printf_core(fmtv: Value, a: Value, b: Value, nargs: i32, xv: ptr<Val
             if pp < 0 {
                 pp = 6
             }
-            pf_put_float(out, &op, 4095, rv, cv, pp, width, zero, left)
+            pf_put_float(&ob, rv, cv, pp, width, zero, left)
         } elif cv == 120 or cv == 88 or cv == 111 {   # x X o
             let mut iv2: i64 = 0
             if av.t == TYPE_INTEGER {
@@ -3859,73 +3982,75 @@ function pf_printf_core(fmtv: Value, a: Value, b: Value, nargs: i32, xv: ptr<Val
                 iv2 = av.r as i64
             }
             if cv == 111 {
-                pf_put_base(out, &op, 4095, iv2, 8, 0, width)
+                pf_put_base(&ob, iv2, 8, 0, width)
             } else {
                 let mut up: i32 = 0
                 if cv == 88 {
                     up = 1
                 }
-                pf_put_base(out, &op, 4095, iv2, 16, up, width)
+                pf_put_base(&ob, iv2, 16, up, width)
             }
         } elif cv == 113 or cv == 81 {   # q Q
             if av.t == TYPE_NULL {
                 if cv == 113 {
                     let pn: ptr<u8> = "(NULL)"
                     let mut qi: i32 = 0
-                    while qi < 6 and op < 4095 {
-                        out[op] = pn[qi]
-                        op = op + 1
+                    while qi < 6 {
+                        ob_put(&ob, pn[qi])
                         qi = qi + 1
                     }
                 } else {
                     let pn2: ptr<u8> = "NULL"
                     let mut qi2: i32 = 0
-                    while qi2 < 4 and op < 4095 {
-                        out[op] = pn2[qi2]
-                        op = op + 1
+                    while qi2 < 4 {
+                        ob_put(&ob, pn2[qi2])
                         qi2 = qi2 + 1
                     }
                 }
             } else {
                 # text form (numbers like the CLI)
-                let mut qb: array<u8, 64> = []
                 let mut qlen: i32 = 0
+                let mut qb: ptr<u8> = null
                 if av.t == TYPE_TEXT or av.t == TYPE_BLOB {
                     qlen = av.tlen
+                    qb = av.txt
                 } else {
-                    qlen = v_format(av, qb, 63)
+                    let mut qbuf: array<u8, 64> = []
+                    qlen = v_format(av, qbuf, 63)
+                    qb = v_txt_alloc(qlen)
+                    let mut qj: i32 = 0
+                    while qj < qlen {
+                        qb[qj] = qbuf[qj]
+                        qj = qj + 1
+                    }
                 }
-                if cv == 81 and op < 4095 {
-                    out[op] = 39
-                    op = op + 1
+                if cv == 81 {
+                    ob_put(&ob, 39)
                 }
                 let mut qi3: i32 = 0
-                while qi3 < qlen and op < 4095 {
+                while qi3 < qlen {
                     if (av.t == TYPE_TEXT or av.t == TYPE_BLOB) and av.txt[qi3] == 39 {
-                        out[op] = 39
-                        op = op + 1
+                        ob_put(&ob, 39)
                     }
-                    if av.t == TYPE_TEXT or av.t == TYPE_BLOB {
-                        out[op] = av.txt[qi3]
-                    } else {
-                        out[op] = qb[qi3]
-                    }
-                    op = op + 1
+                    ob_put(&ob, qb[qi3])
                     qi3 = qi3 + 1
                 }
-                if cv == 81 and op < 4095 {
-                    out[op] = 39
-                    op = op + 1
+                if cv == 81 {
+                    ob_put(&ob, 39)
                 }
             }
         } elif cv == 37 {   # %%
-            out[op] = 37
-            op = op + 1
+            ob_put(&ob, 37)
         }
         # any other conversion renders nothing (matches printf('%z') → '')
     }
-    out[op] = 0
-    return v_text(out, 0, op)
+    # an all-NULL / empty result never wrote a byte, so the buffer may not
+    # exist yet (printf('%s', NULL) → '') — allocate before the terminator
+    if ob.p == null {
+        ob_grow(&ob, 1)
+    }
+    ob.p[ob.op] = 0
+    return v_text(ob.p, 0, ob.op)
 }
 
 export function v_scalar_printf(fmtv: Value, a: Value, b: Value, c: Value, nargs: i32) -> Value {

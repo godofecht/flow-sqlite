@@ -42,6 +42,38 @@ function b_off(pageno: i32) -> i32 {
     return 0
 }
 
+# ----------------------------------------------------------------------------
+# Cell payload overflow (SQLite fileformat2.html §1.7)
+#
+# When a cell's payload exceeds the page's max-local limit, only part of it
+# is stored in the cell; the rest goes into a linked list of overflow pages.
+# The split rule (btree.c btreePayloadToLocal):
+#   maxLocal = usable - 35      (table leaf; = 4061 for 4096-byte pages)
+#   minLocal = (usable-12)*32/255 - 23   (= 489 for 4096-byte pages)
+#   if payload <= maxLocal: all local
+#   else: surplus = minLocal + (payload - minLocal) % (usable - 4)
+#         local    = surplus <= maxLocal ? surplus : minLocal
+# Each overflow page stores up to usable-4 payload bytes; its first 4 bytes
+# are a big-endian next-page pointer (0 = end of chain). This is verified
+# byte-for-byte against sqlite3 3.50.x hexdumps (5004-byte payload -> 916
+# local + overflow page 3; 4504 -> 489 local, etc.).
+const OVFL_PTR: i32 = 4          # 4-byte overflow page pointer in the cell
+const MAX_LOCAL: i32 = 4061      # usable(4096) - 35
+const MIN_LOCAL: i32 = 489       # (4096-12)*32/255 - 23
+const OVFL_CAP: i32 = 4092       # usable - 4: payload bytes per overflow page
+
+# local payload bytes for a table-leaf cell with payload n (SQLite rule)
+function ovf_local(n: i32) -> i32 {
+    if n <= MAX_LOCAL {
+        return n
+    }
+    let surplus: i32 = MIN_LOCAL + (n - MIN_LOCAL) % OVFL_CAP
+    if surplus <= MAX_LOCAL {
+        return surplus
+    }
+    return MIN_LOCAL
+}
+
 function b_hs(typ: i32) -> i32 {
     if typ == TYPE_INT_TABLE {
         return 12
@@ -125,17 +157,68 @@ function refresh_content(pg: ptr<u8>, off: i32, hs: i32) {
 # Cell build / decode
 # ============================================================================
 
-# leaf table cell: [varint payload_len][varint rowid][payload]
-function leaf_cell_build(dst: ptr<u8>, cap: i32, rowid: i64, rec: ptr<u8>, rec_len: i32) -> i32 {
+# leaf table cell: [varint payload_len][varint rowid][local payload]
+# plus a 4-byte overflow page pointer when the payload exceeds the local
+# limit. The local/overflow split follows SQLite's rule exactly (see the
+# ovf_local helper above), so the on-disk layout matches sqlite3 byte for
+# byte: local payload in the cell, remainder in a chain of overflow pages
+# each holding up to OVFL_CAP payload bytes after a 4-byte next pointer.
+# Returns the on-page cell length (local part only + overflow ptr when
+# spilling). Overflow pages are allocated through the pager; on any error
+# the caller must free the chain via leaf_cell_ovf_free.
+function leaf_cell_build(db: ptr<DbFile>, dst: ptr<u8>, cap: i32, rowid: i64, rec: ptr<u8>, rec_len: i32) -> i32 {
     let mut pos: i32 = 0
     pos = pos + put_varint(dst, (rec_len as i64) as u64)
     pos = pos + put_varint(dst + pos, rowid as u64)
+    let local: i32 = ovf_local(rec_len)
     let mut j: i32 = 0
-    while j < rec_len and j + pos < cap {
+    while j < local and j + pos < cap {
         dst[pos + j] = rec[j]
         j = j + 1
     }
-    return pos + j
+    if local == rec_len {
+        return pos + j
+    }
+    # overflow: write the chain and store the first page number in the cell
+    let mut first: i32 = 0
+    let mut prev: i32 = 0
+    let mut off: i32 = local
+    while off < rec_len {
+        let np: i32 = pager_alloc(db)
+        let mut opg: ptr<u8> = pager_get(db, np)
+        opg[0] = 0   # next-page placeholder (linked below)
+        let mut n: i32 = 0
+        while n < OVFL_CAP and off + n < rec_len {
+            opg[4 + n] = rec[off + n]
+            n = n + 1
+        }
+        pager_dirty(db, np)
+        if prev != 0 {
+            # chain: previous overflow page's first 4 bytes -> this page
+            let mut ppg: ptr<u8> = pager_get(db, prev)
+            wr32(ppg, 0, np)
+            pager_dirty(db, prev)
+        }
+        if first == 0 {
+            first = np
+        }
+        prev = np
+        off = off + n
+    }
+    wr32(dst, pos + local, first)
+    return pos + local + OVFL_PTR
+}
+
+# free an overflow chain (used when an insert fails after allocating the
+# chain, and by delete/drop to release a row's overflow pages)
+function leaf_cell_ovf_free(db: ptr<DbFile>, first: i32) {
+    let mut p: i32 = first
+    while p != 0 {
+        let mut pg: ptr<u8> = pager_get(db, p)
+        let nxt: i32 = rd32(pg, 0)
+        pager_free(db, p)
+        p = nxt
+    }
 }
 
 # interior table cell: [4-byte left child][varint key]
@@ -164,14 +247,19 @@ function interior_cell_key(pg: ptr<u8>, off: i32, i: i32, key: ptr<i64>) {
     key[0] = k as i64
 }
 
-# total byte length of a cell, derived by decoding it
+# total byte length of a cell, derived by decoding it (on-page size: local
+# payload plus the 4-byte overflow pointer when the payload spills)
 function leaf_cell_len(pg: ptr<u8>, off: i32, i: i32) -> i32 {
     let oi: i32 = b_ptr(pg, off, 8, i)
     let mut pl: u64 = 0
     let mut pos: i32 = oi + get_varint(pg + oi, &pl)
     let mut k: u64 = 0
     pos = pos + get_varint(pg + pos, &k)
-    return pos - oi + (pl as i32)
+    let local: i32 = ovf_local(pl as i32)
+    if local == (pl as i32) {
+        return pos - oi + local
+    }
+    return pos - oi + local + OVFL_PTR
 }
 
 function interior_cell_len(pg: ptr<u8>, off: i32, i: i32) -> i32 {
@@ -372,19 +460,25 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
             b_err(db, "UNIQUE constraint failed: rowid")
             return 1
         }
-        # the cell holds the whole record (payload + 2 varints), so its
-        # scratch buffer must grow with rec_len — a fixed 1100-byte stack
-        # array silently truncated big records (e.g. ANALYZE's stat1 record
-        # for 200+ tables), corrupting the cell and eventually failing with
-        # "schema write failed". Records still must fit one page (no
-        # overflow-page support), which the split logic enforces.
-        let mut cell: ptr<u8> = malloc((rec_len + 16) as i64) as ptr<u8>
-        let clen: i32 = leaf_cell_build(cell, rec_len + 16, rowid, rec, rec_len)
+        # the cell's on-page size is the LOCAL payload (varints + local +
+        # optional overflow ptr), so the scratch buffer only needs room for
+        # that — the rest of a big record goes to overflow pages. The
+        # on-page ceiling (local <= MAX_LOCAL) means a single record always
+        # fits a page; only the overflow chain grows with rec_len.
+        let mut cell: ptr<u8> = malloc((ovf_local(rec_len) + 32) as i64) as ptr<u8>
+        let clen: i32 = leaf_cell_build(db, cell, ovf_local(rec_len) + 32, rowid, rec, rec_len)
         let content: i32 = b_content(pg, off)
+        # remember the overflow chain head before the cell buffer is freed
+        let mut ovh: i32 = 0
+        if ovf_local(rec_len) < rec_len {
+            ovh = rd32(cell, clen - OVFL_PTR)
+        }
         if content - clen >= off + hs + 2 * (n + 1) + 2 {
             let r: i32 = insert_cell(pg, off, hs, k, cell, clen, n)
             free(cell as ptr<void>)
             if r != 0 {
+                # roll back the overflow chain so it is not orphaned
+                leaf_cell_ovf_free(db, ovh)
                 b_err(db, "page overflow")
                 return 1
             }
@@ -449,6 +543,8 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
             if d > 2 * n {
                 free(cell as ptr<void>)
                 free(ps as ptr<void>)
+                # release the overflow chain allocated for the pending cell
+                leaf_cell_ovf_free(db, ovh)
                 b_err(db, "row too large")
                 return 1
             }
@@ -536,6 +632,7 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
             let r: i32 = insert_cell(pg, off, hs, k2, cell, clen, n2)
             free(cell as ptr<void>)
             if r != 0 {
+                leaf_cell_ovf_free(db, ovh)
                 b_err(db, "page overflow")
                 return 1
             }
@@ -555,6 +652,7 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
             let r: i32 = insert_cell(npg, noff, hs, k3, cell, clen, n3)
             free(cell as ptr<void>)
             if r != 0 {
+                leaf_cell_ovf_free(db, ovh)
                 b_err(db, "page overflow")
                 return 1
             }
@@ -913,6 +1011,15 @@ export function btree_delete(db: ptr<DbFile>, root: i32, rowid: i64) -> i32 {
                 b_err(db, "no such row")
                 return 1
             }
+            # release the deleted row's overflow chain before dropping the cell
+            let mut oi: i32 = b_ptr(pg, off, 8, k)
+            let mut pl: u64 = 0
+            let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+            let mut rk: u64 = 0
+            pos = pos + get_varint(pg + pos, &rk)
+            if ovf_local(pl as i32) < (pl as i32) {
+                leaf_cell_ovf_free(db, rd32(pg, pos + ovf_local(pl as i32)))
+            }
             remove_cell(pg, off, hs, k, n)
             pager_dirty(db, pageno)
             return 0
@@ -997,9 +1104,10 @@ export function btree_find(db: ptr<DbFile>, root: i32, rowid: i64) -> i32 {
     return 0
 }
 
-# Free every page of the tree (used by DROP TABLE).
+# Free every page of the tree (used by DROP TABLE). Overflow chains of all
+# leaf cells are released first so no overflow page is orphaned.
 export function btree_free_pages(db: ptr<DbFile>, pageno: i32) {
-    let pg: ptr<u8> = pager_get(db, pageno)
+    let mut pg: ptr<u8> = pager_get(db, pageno)
     let off: i32 = b_off(pageno)
     let typ: i32 = pg[off]
     if typ == TYPE_INT_TABLE {
@@ -1017,6 +1125,22 @@ export function btree_free_pages(db: ptr<DbFile>, pageno: i32) {
             i = i + 1
         }
         btree_free_pages(db, b_right(pg, off))
+    } else {
+        # leaf: release every cell's overflow chain
+        let n: i32 = b_count(pg, off)
+        let mut ci: i32 = 0
+        while ci < n {
+            let mut oi: i32 = b_ptr(pg, off, 8, ci)
+            let mut pl: u64 = 0
+            let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+            let mut rk: u64 = 0
+            pos = pos + get_varint(pg + pos, &rk)
+            if ovf_local(pl as i32) < (pl as i32) {
+                leaf_cell_ovf_free(db, rd32(pg, pos + ovf_local(pl as i32)))
+            }
+            pg = pager_get(db, pageno)
+            ci = ci + 1
+        }
     }
     pager_free(db, pageno)
 }
@@ -1043,6 +1167,9 @@ function cur_push(cur: ptr<BtreeCursor>, pageno: i32, cell: i32) {
 
 # push the path to the leftmost leaf of the subtree rooted at p. Each
 # interior frame's cell is the NEXT child index to enter (child 0 entered now).
+# A leaf frame is only pushed when the leaf holds at least one cell: an empty
+# leaf (left behind by a DELETE after a split) must never be read as a row, so
+# the interior frames above it stay and the walk continues past it.
 function descend_leftmost(db: ptr<DbFile>, cur: ptr<BtreeCursor>, p0: i32) {
     let mut p: i32 = p0
     while true {
@@ -1067,34 +1194,22 @@ function descend_leftmost(db: ptr<DbFile>, cur: ptr<BtreeCursor>, p0: i32) {
     }
 }
 
-export function btree_first(db: ptr<DbFile>, root: i32, cur: ptr<BtreeCursor>) {
-    cur[0].depth = 0
-    descend_leftmost(db, cur, root)
-}
-
-export function btree_cur_valid(cur: ptr<BtreeCursor>) -> i32 {
-    if cur[0].depth > 0 {
-        return 1
-    }
-    return 0
-}
-
-# advance to the next row in key order; returns 0 when exhausted
-export function btree_next(db: ptr<DbFile>, cur: ptr<BtreeCursor>) -> i32 {
-    while true {
+# Advance the walk from the cursor's current state until the top frame is a
+# leaf frame with a valid cell, or the walk is exhausted. Empty leaf subtrees
+# (right-most leaves emptied by DELETEs) are skipped by this loop — without
+# it the cursor would leave an interior frame on top and btree_cur_key would
+# read its pointer array as a leaf cell (rowid 0, payload 0).
+function cur_advance(db: ptr<DbFile>, cur: ptr<BtreeCursor>) -> i32 {
+    while cur[0].depth > 0 {
         let f: CFrame = cur[0].stk[cur[0].depth - 1]
         let pg: ptr<u8> = pager_get(db, f.pg)
         let off: i32 = b_off(f.pg)
         if pg[off] == TYPE_LEAF_TABLE {
             let n: i32 = b_count(pg, off)
-            if f.cell < n - 1 {
-                cur[0].stk[cur[0].depth - 1].cell = f.cell + 1
+            if f.cell < n {
                 return 1
             }
             cur[0].depth = cur[0].depth - 1
-            if cur[0].depth == 0 {
-                return 0
-            }
         } else {
             let n: i32 = b_count(pg, off)
             if f.cell <= n {
@@ -1106,15 +1221,43 @@ export function btree_next(db: ptr<DbFile>, cur: ptr<BtreeCursor>) -> i32 {
                 }
                 cur[0].stk[cur[0].depth - 1].cell = f.cell + 1
                 descend_leftmost(db, cur, child)
-                return 1
-            }
-            cur[0].depth = cur[0].depth - 1
-            if cur[0].depth == 0 {
-                return 0
+            } else {
+                cur[0].depth = cur[0].depth - 1
             }
         }
     }
     return 0
+}
+
+export function btree_first(db: ptr<DbFile>, root: i32, cur: ptr<BtreeCursor>) {
+    cur[0].depth = 0
+    descend_leftmost(db, cur, root)
+    # an empty root or an empty leftmost subtree leaves only interior frames
+    cur_advance(db, cur)
+}
+
+export function btree_cur_valid(cur: ptr<BtreeCursor>) -> i32 {
+    if cur[0].depth > 0 {
+        return 1
+    }
+    return 0
+}
+
+# advance to the next row in key order; returns 0 when exhausted
+export function btree_next(db: ptr<DbFile>, cur: ptr<BtreeCursor>) -> i32 {
+    if cur[0].depth == 0 {
+        return 0
+    }
+    let f: CFrame = cur[0].stk[cur[0].depth - 1]
+    let pg: ptr<u8> = pager_get(db, f.pg)
+    let off: i32 = b_off(f.pg)
+    if pg[off] == TYPE_LEAF_TABLE {
+        # step to the next cell on this leaf
+        cur[0].stk[cur[0].depth - 1].cell = f.cell + 1
+    }
+    # an interior top frame (an empty child was descended) or an advanced
+    # leaf: continue the walk from here
+    return cur_advance(db, cur)
 }
 
 export function btree_cur_key(db: ptr<DbFile>, cur: ptr<BtreeCursor>, key: ptr<i64>) {
@@ -1138,7 +1281,10 @@ export function btree_cur_payload(db: ptr<DbFile>, cur: ptr<BtreeCursor>, dst: p
     let mut pos: i32 = oi + get_varint(pg + oi, &pl)
     let mut k: u64 = 0
     pos = pos + get_varint(pg + pos, &k)
-    let mut l: i32 = pl as i32
+    let mut pln: i32 = pl as i32
+    let local: i32 = ovf_local(pln)
+    # copy the local payload
+    let mut l: i32 = local
     if l > cap {
         l = cap
     }
@@ -1147,5 +1293,30 @@ export function btree_cur_payload(db: ptr<DbFile>, cur: ptr<BtreeCursor>, dst: p
         dst[j] = pg[pos + j]
         j = j + 1
     }
-    len[0] = pl as i32
+    # follow the overflow chain: each page = [4-byte next][payload]
+    if local < pln {
+        let mut ovp: i32 = rd32(pg, pos + local)
+        while ovp != 0 and j < cap {
+            let mut opg: ptr<u8> = pager_get(db, ovp)
+            let mut n: i32 = 0
+            while n < OVFL_CAP and j < cap {
+                dst[j] = opg[4 + n]
+                j = j + 1
+                n = n + 1
+            }
+            ovp = rd32(opg, 0)
+        }
+    }
+    len[0] = pln
+}
+
+# the full payload length of the cursor's current cell (local + overflow)
+export function btree_cur_payload_len(db: ptr<DbFile>, cur: ptr<BtreeCursor>) -> i32 {
+    let f: CFrame = cur[0].stk[cur[0].depth - 1]
+    let pg: ptr<u8> = pager_get(db, f.pg)
+    let off: i32 = b_off(f.pg)
+    let oi: i32 = b_ptr(pg, off, 8, f.cell)
+    let mut pl: u64 = 0
+    get_varint(pg + oi, &pl)
+    return pl as i32
 }

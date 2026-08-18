@@ -278,6 +278,12 @@ export function tokenize(sql: string, toks: ptr<Token>, max_toks: i32) -> i32 {
                 } elif c == 60 and nxt == 62 {
                     # <> is a single not-equal operator
                     len = 2
+                } elif c == 60 and nxt == 60 {
+                    # << is a single shift-left operator
+                    len = 2
+                } elif c == 62 and nxt == 62 {
+                    # >> is a single shift-right operator
+                    len = 2
                 }
             } elif c == 124 and p[i + 1] as i32 == 124 {
                 # || is a single concatenation operator

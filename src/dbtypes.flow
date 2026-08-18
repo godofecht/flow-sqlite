@@ -75,7 +75,20 @@ export struct Table {
     schema_rowid: i64,  # rowid of this table's row in the page-1 catalog (0 for temp)
     check_count: i32,   # table-level CHECK constraints (raw SQL text)
     checks: ptr<NameBuf>,
-    checks_cap: i32
+    checks_cap: i32,
+    wr: i32,            # 1 = WITHOUT ROWID table: rows cluster in a keyed
+                        # b-tree keyed by the PRIMARY KEY columns (no implicit
+                        # rowid b-tree; rowid references are errors)
+    pk_count: i32,      # PRIMARY KEY column indices in declared order (the
+                        # WR key order; 0 when the table has no PK)
+    pk_cols: ptr<i32>,
+    pk_cap: i32,
+    pk_ainum: i32       # the sqlite_autoindex_<t>_<n> number sqlite assigns to
+                        # this WR PRIMARY KEY in index_list (0 for non-WR
+                        # tables: the pk autoindex is a real index there)
+    sql: ptr<u8>,       # the CREATE TABLE text as typed (what sqlite_master.sql
+                        # stores; reloads re-parse it to rebuild the table)
+    sql_len: i32
 }
 
 # A secondary index: a separate b-tree (see idxtree.flow) keyed by the
@@ -93,7 +106,10 @@ export struct Index {
     origin: i32,            # 0 = CREATE INDEX (c), 1 = UNIQUE constraint (u),
                             # 2 = PRIMARY KEY (pk) — PRAGMA index_list's origin
     rootpage: i32,          # root page of the index b-tree (0 for temp)
-    schema_rowid: i64       # rowid of this index's row in the page-1 catalog (0 for temp)
+    schema_rowid: i64,      # rowid of this index's row in the page-1 catalog (0 for temp)
+    sql: ptr<u8>,           # the CREATE INDEX text (sqlite_master.sql content;
+                            # reloads re-parse it to rebuild the index)
+    sql_len: i32
 }
 
 # A view: a named, stored SELECT whose body SQL is kept as text (like
@@ -105,7 +121,9 @@ export struct View {
     schema: i32,       # owning schema code (see Table.schema)
     ncol: i32,         # number of output columns (PRAGMA table_list's ncol)
     sql_len: i32,
-    sql: ptr<u8>,      # heap-copied body text (NUL-terminated)
+    sql: ptr<u8>,      # heap-copied full CREATE VIEW text (sqlite_master.sql)
+    body_len: i32,
+    body: ptr<u8>,     # heap-copied body SELECT text (re-parsed per query)
     schema_rowid: i64  # rowid of this view's row in the page-1 catalog (0 for temp)
 }
 
@@ -198,6 +216,10 @@ export struct Database {
     last_rowid: i64,    # last_insert_rowid()
     nchanges: i64,      # changes()
     total_changes: i64, # total_changes()
+    last_dml: i32,      # kind of the last top-level statement that was DML:
+                        # 0 none, 1 insert, 2 update, 3 delete (for the REPL's
+                        # PRAGMA count_changes output; trigger-made DML and
+                        # nested view/CTE evaluation are excluded)
     trig_depth: i32,    # > 0 while a trigger body is executing: changes made
                         # by trigger DML are excluded from changes() and
                         # last_insert_rowid() (SQLite semantics) but still
@@ -205,6 +227,33 @@ export struct Database {
     rng: i64,           # random() PRNG state
     foreign_keys: i32,  # PRAGMA foreign_keys flag (connection-scoped)
     cache_size: i32,    # PRAGMA cache_size (connection-scoped; 0 = unset)
+    # ---- connection-scoped PRAGMA flags (sqlite defaults; set-forms store
+    # the value and the get-form reports it, like sqlite's per-connection
+    # state — none of these alter query semantics here, they exist so the
+    # pragma surface round-trips exactly) ----
+    p_sync: i32,        # PRAGMA synchronous (2 = FULL, this build's default)
+    p_temp: i32,        # PRAGMA temp_store (0 = DEFAULT)
+    p_sec: i32,         # PRAGMA secure_delete (2 = fast, this build's default)
+    p_busy: i32,        # PRAGMA busy_timeout ms
+    p_qonly: i32,       # PRAGMA query_only (1 blocks all writes)
+    p_rtrig: i32,       # PRAGMA recursive_triggers
+    p_threads: i32,     # PRAGMA threads
+    p_mmap: i32,        # PRAGMA mmap_size
+    p_cspill: i32,      # PRAGMA cache_spill (20000 = this build's default)
+    p_wschema: i32,     # PRAGMA writable_schema
+    p_cell: i32,        # PRAGMA cell_size_check
+    p_trusted: i32,     # PRAGMA trusted_schema (0 = this build's default)
+    p_rev: i32,         # PRAGMA reverse_unordered_selects
+    p_rdu: i32,         # PRAGMA read_uncommitted
+    p_defer: i32,       # PRAGMA defer_foreign_keys
+    p_count: i32,       # PRAGMA count_changes
+    p_full: i32,        # PRAGMA full_column_names
+    p_short: i32,       # PRAGMA short_column_names (1 = this build's default)
+    p_legacy: i32,      # PRAGMA legacy_alter_table (1 = this build's default)
+    p_jsl: i32,         # PRAGMA journal_size_limit
+    p_soft: i32,        # PRAGMA soft_heap_limit
+    p_mpc: i32,         # PRAGMA max_page_count
+    p_avac: i32         # PRAGMA auto_vacuum (0; set only sticks on an empty db)
     attach_count: i32,  # number of ATTACHed schemas (attached[0..n-1])
     attached: ptr<AttachDb>,
     attach_cap: i32,
@@ -348,6 +397,30 @@ export function db_init(db: ptr<Database>) {
     db[0].total_changes = 0
     db[0].trig_depth = 0
     db[0].foreign_keys = 0
+    db[0].cache_size = 0
+    db[0].p_sync = 2
+    db[0].p_temp = 0
+    db[0].p_sec = 2
+    db[0].p_busy = 0
+    db[0].p_qonly = 0
+    db[0].p_rtrig = 0
+    db[0].p_threads = 0
+    db[0].p_mmap = 0
+    db[0].p_cspill = 20000
+    db[0].p_wschema = 0
+    db[0].p_cell = 0
+    db[0].p_trusted = 0
+    db[0].p_rev = 0
+    db[0].p_rdu = 0
+    db[0].p_defer = 0
+    db[0].p_count = 0
+    db[0].p_full = 0
+    db[0].p_short = 1
+    db[0].p_legacy = 1
+    db[0].p_jsl = 32768
+    db[0].p_soft = 0
+    db[0].p_mpc = 1073741823
+    db[0].p_avac = 0
     db[0].attach_count = 0
     db[0].stats_count = 0
     db[0].stat1_exists = 0
@@ -902,6 +975,16 @@ function temp_table_clone(src: Table) -> Table {
     d.rootpage = src.rootpage
     d.schema_rowid = src.schema_rowid
     d.check_count = src.check_count
+    d.wr = src.wr
+    d.pk_count = src.pk_count
+    if src.pk_count > 0 {
+        i32arr_grow(&d.pk_cols, &d.pk_cap, src.pk_count)
+        let mut pc: i32 = 0
+        while pc < src.pk_count {
+            d.pk_cols[pc] = src.pk_cols[pc]
+            pc = pc + 1
+        }
+    }
     if src.col_count > 0 {
         coldefarr_grow(&d.cols, &d.col_cap, src.col_count)
         let mut c: i32 = 0
@@ -1012,12 +1095,13 @@ export function temp_snap_take(db: ptr<Database>, snap: ptr<TempSnap>) {
         v = 0
         while v < db[0].view_count {
             if db[0].views[v].temp == 1 {
-                let mut dv: View = View { name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, ncol: 0, sql_len: 0, sql: null, schema_rowid: 0 }
+                let mut dv: View = View { name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, ncol: 0, sql_len: 0, sql: null, body_len: 0, body: null, schema_rowid: 0 }
                 buf_copy(dv.name.b, 127, db[0].views[v].name.b, 128)
                 dv.temp = 1
                 dv.schema = db[0].views[v].schema
                 dv.ncol = db[0].views[v].ncol
                 dv.sql_len = db[0].views[v].sql_len
+                dv.body_len = db[0].views[v].body_len
                 dv.schema_rowid = db[0].views[v].schema_rowid
                 if db[0].views[v].sql != null and db[0].views[v].sql_len > 0 {
                     dv.sql = malloc((db[0].views[v].sql_len + 1) as i64) as ptr<u8>
@@ -1027,6 +1111,15 @@ export function temp_snap_take(db: ptr<Database>, snap: ptr<TempSnap>) {
                         k2 = k2 + 1
                     }
                     dv.sql[db[0].views[v].sql_len] = 0
+                }
+                if db[0].views[v].body != null and db[0].views[v].body_len > 0 {
+                    dv.body = malloc((db[0].views[v].body_len + 1) as i64) as ptr<u8>
+                    let mut k3: i32 = 0
+                    while k3 < db[0].views[v].body_len {
+                        dv.body[k3] = db[0].views[v].body[k3]
+                        k3 = k3 + 1
+                    }
+                    dv.body[db[0].views[v].body_len] = 0
                 }
                 snap[0].vws[w3] = dv
                 w3 = w3 + 1
@@ -1084,6 +1177,7 @@ function temp_snap_free_arrays(db: ptr<Database>, snap: ptr<TempSnap>) {
         rowarr_free(snap[0].tabs[i].rows, snap[0].tabs[i].row_cap)
         mem_free(snap[0].tabs[i].cols as ptr<void>)
         mem_free(snap[0].tabs[i].checks as ptr<void>)
+        mem_free(snap[0].tabs[i].pk_cols as ptr<void>)
         i = i + 1
     }
     i = 0
@@ -1132,6 +1226,7 @@ export function temp_snap_restore(db: ptr<Database>, snap: ptr<TempSnap>) {
             rowarr_free(db[0].tables[t].rows, db[0].tables[t].row_cap)
             mem_free(db[0].tables[t].cols as ptr<void>)
             mem_free(db[0].tables[t].checks as ptr<void>)
+            mem_free(db[0].tables[t].pk_cols as ptr<void>)
         } else {
             if w != t {
                 db[0].tables[w] = db[0].tables[t]
@@ -1163,6 +1258,7 @@ export function temp_snap_restore(db: ptr<Database>, snap: ptr<TempSnap>) {
     while v < db[0].view_count {
         if db[0].views[v].temp == 1 {
             mem_free(db[0].views[v].sql as ptr<void>)
+            mem_free(db[0].views[v].body as ptr<void>)
         } else {
             if wv != v {
                 db[0].views[wv] = db[0].views[v]
@@ -2863,11 +2959,28 @@ export function resolve_expr_cols_multi(p: ptr<Parser>, db: ptr<Database>, tis: 
         }
         # rowid / _rowid_ / oid: the implicit rowid of a FROM table. A real
         # column of that name wins (already searched above, so reaching this
-        # means no real column matched). SQLite's rules: unqualified rowid
-        # needs exactly one FROM table (2+ is ambiguous, reported before any
-        # outer-scope lookup); qualified t.rowid resolves on that table (t is
-        # its FROM slot); with no FROM tables it falls through to the outer
-        # scope / no-such-column handling below.
+        # means no real column matched). WITHOUT ROWID tables have no implicit
+        # rowid: every alias is "no such column" (SQLite reports the plain
+        # message even for qualified t.rowid). SQLite's rules: unqualified
+        # rowid needs exactly one FROM table (2+ is ambiguous, reported
+        # before any outer-scope lookup); qualified t.rowid resolves on that
+        # table (t is its FROM slot); with no FROM tables it falls through to
+        # the outer scope / no-such-column handling below.
+        # WITHOUT ROWID tables have no implicit rowid: every alias is "no
+        # such column" (SQLite reports the plain message even for qualified
+        # t.rowid). This covers the unqualified case (t may be -1 when no
+        # column matched — the table is the single FROM entry) and the
+        # qualified case (t is the matching FROM slot).
+        if rowid_alias(e.colname.b) == 1 {
+            let mut wr_t: i32 = t
+            if wr_t < 0 and e.tabname.b[0] == 0 and ntis == 1 {
+                wr_t = 0
+            }
+            if wr_t >= 0 and db[0].tables[tis[wr_t]].wr == 1 {
+                db_set_err(db, "no such column")
+                return 1
+            }
+        }
         if rowid_alias(e.colname.b) == 1 {
             if e.tabname.b[0] != 0 {
                 if t >= 0 {

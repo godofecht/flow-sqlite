@@ -430,7 +430,26 @@ explain names it Rowid. Self-checks grew to **879**; the corpus gained
 `70_rowid.sql` and passes 70/70; ASan-clean on a rowid join/churn workload
 (the map-array sizing for rowid column lists was caught and fixed under
 ASan).
-Milestone 35 (this tag): **second sqllogictest port** — twenty more sources —
+Milestone 36 (this tag): **evidence/ port + the gaps it shook out** — the
+sqllogictest `evidence/slt_lang_*` files (aggfunc, createtrigger, createview,
+dropindex, droptable, droptrigger, dropview, reindex, replace, update)
+landed as `tests/corpus/98-107`. The port surfaced five real engine gaps,
+all now closed and diff-verified against sqlite3 3.51: the bitwise
+operators `<< >> & |` (tokenizer + parser precedence + VM/`eval_binary`
+coercion, including negative-shift direction flips and `1<<63` i64 wrap),
+the postfix `NULL`/`NOT NULL` operators (shorthands for `IS NULL` /
+`IS NOT NULL`), the `REPLACE INTO` alias for `INSERT OR REPLACE`, rejection
+of `count(DISTINCT *)` (`near "*": syntax error`), and SUM's
+`integer overflow` error when an all-integer accumulation exceeds i64
+(3.4x+ behavior; AVG stays real and never errors). Two harness bugs were
+fixed too: `sqllogictest_import.py` no longer drops the CREATE TABLE setup
+after an `onlyif <engine>`/`halt` pair, and `difftest.py`'s pty path feeds
+stdin from a thread so scripts over the ~64KB pipe buffer (like the 104KB
+`77_slt_select4.sql`) can't deadlock sqlite3 against a full output buffer.
+Self-checks: 912/912; corpus: 107 scripts, 1 known divergence
+(`66_explain_bytecode.sql`, flow's own opcode names by design).
+
+Milestone 35: **second sqllogictest port** — twenty more sources —
 the classic `select1-5` files plus `random/select`, `random/aggregates`,
 `random/groupby`, and `random/expr` slices — landed as `tests/corpus/74-93`
 (~6,500 statements), pushing the corpus to 93 scripts. Every record that
@@ -439,9 +458,7 @@ parenthesized FROMs, table aliases, and other unported syntax) diffs
 byte-identical against the system sqlite3 on the first run — zero semantic
 mismatches to fix — and the aggregate/group-by coverage (288 aggregate
 queries per `random/groupby` slice) exercises the VDBE's grouping and
-sorter paths against real randomized data. Self-checks: 912/912; corpus:
-93 scripts, 1 known divergence (`66_explain_bytecode.sql`, flow's own
-opcode names by design).
+sorter paths against real randomized data.
 Milestone 32 (this tag): **long text end-to-end + a feasible leaf split** —
 text is no longer truncated anywhere in the pipeline: literals are read
 straight from the original SQL via the token's start/len (the old 64-byte

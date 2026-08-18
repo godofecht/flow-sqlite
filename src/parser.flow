@@ -40,6 +40,7 @@ import sqlite.ast {
     WF_OFFSET_FOLLOWING, WF_UNBOUNDED_FOLLOWING,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
     OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT, OP_CONCAT,
+    OP_SHL, OP_SHR, OP_BAND, OP_BOR,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX, FN_GROUP_CONCAT,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
@@ -768,14 +769,17 @@ function op_prec(op: i32) -> i32 {
     if op == OP_LIKE or op == OP_GLOB or op == OP_IS or op == OP_ISNOT {
         return 3
     }
-    if op == OP_ADD or op == OP_SUB {
+    if op == OP_SHL or op == OP_SHR or op == OP_BAND or op == OP_BOR {
         return 4
     }
-    if op == OP_MUL or op == OP_DIV or op == OP_MOD {
+    if op == OP_ADD or op == OP_SUB {
         return 5
     }
-    if op == OP_CONCAT {
+    if op == OP_MUL or op == OP_DIV or op == OP_MOD {
         return 6
+    }
+    if op == OP_CONCAT {
+        return 7
     }
     return 0
 }
@@ -798,6 +802,18 @@ function op_from_op_tok(p: ptr<Parser>) -> i32 {
     }
     if p_op(p, "||") {
         return OP_CONCAT
+    }
+    if p_op(p, "<<") {
+        return OP_SHL
+    }
+    if p_op(p, ">>") {
+        return OP_SHR
+    }
+    if p_op(p, "&") {
+        return OP_BAND
+    }
+    if p_op(p, "|") {
+        return OP_BOR
     }
     if p_op(p, "=") {
         return OP_EQ
@@ -885,6 +901,9 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
                    tok_is_kw(p[0].toks, p[0].pos + 1, "GLOB") == 1 or
                    tok_is_kw(p[0].toks, p[0].pos + 1, "BETWEEN") == 1 {
                     neg = 1
+                }
+                if tok_is_kw(p[0].toks, p[0].pos + 1, "NULL") == 1 {
+                    neg = 2   # x NOT NULL: desugars to IS NOT NULL (no NOT wrap)
                 }
             }
         }
@@ -982,8 +1001,38 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
                     return 0
                 }
             }
+        } elif neg == 2 {
+            # x NOT NULL  ->  x IS NOT NULL (SQLite's postfix NULL operator:
+            # `expr NOT NULL` is shorthand for `expr IS NOT NULL`)
+            if op_prec(OP_IS) < min_prec {
+                break
+            }
+            p_advance(p)   # NOT
+            p_advance(p)   # NULL
+            let nnull: i32 = p_new_expr(p)
+            p[0].arena[nnull].kind = EX_LITERAL
+            p[0].arena[nnull].lit = v_null()
+            node = p_new_expr(p)
+            p[0].arena[node].kind = EX_BINARY
+            p[0].arena[node].op = OP_ISNOT
+            p[0].arena[node].left = left
+            p[0].arena[node].right = nnull
         } elif neg == 1 {
             break   # NOT followed by something else: leave it for the caller
+        } elif neg == 0 and p_kw(p, "NULL") == 1 {
+            # x NULL  ->  x IS NULL (SQLite's postfix NULL operator)
+            if op_prec(OP_IS) < min_prec {
+                break
+            }
+            p_advance(p)   # NULL
+            let nnull2: i32 = p_new_expr(p)
+            p[0].arena[nnull2].kind = EX_LITERAL
+            p[0].arena[nnull2].lit = v_null()
+            node = p_new_expr(p)
+            p[0].arena[node].kind = EX_BINARY
+            p[0].arena[node].op = OP_IS
+            p[0].arena[node].left = left
+            p[0].arena[node].right = nnull2
         } else {
             # LIKE / GLOB / IS [NOT] / symbolic operators
             let mut op: i32 = op_from_op_tok(p)
@@ -2077,6 +2126,11 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
             p_set_err(p, "DISTINCT is not allowed in a non-aggregate function")
             return 0
         }
+        if p_op(p, "*") == 1 {
+            # SQLite: `count(DISTINCT *)` is a syntax error (near "*")
+            p_set_err(p, "syntax error")
+            return 0
+        }
         p[0].arena[node].op = 1   # distinct flag (Expr.op is free for EX_FUNC)
         # parse exactly one argument; the trailing ) is consumed below
         let a1: i32 = p_parse_expr(p, 0)
@@ -3075,16 +3129,15 @@ function p_expr_has_window(p: ptr<Parser>, eidx: i32) -> i32 {
 # build a TEXT value from a string-literal token (strip quotes, collapse '')
 # The literal is read from the original SQL text (p.sql + t.start, t.len bytes)
 # — the tokenizer's `raw` field is only 64 bytes and would silently truncate
-# long literals, corrupting stored data. The buffer matches the Value text
-# capacity (the one-page record ceiling; larger values error cleanly at
-# record_encode instead of truncating).
+# long literals. The buffer is heap-allocated to the literal's size: with
+# overflow pages there is no one-page ceiling on stored values anymore.
 function string_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
-    let mut buf: array<u8, 4096> = []
-    let base: i32 = t[0].start   # offset of the opening quote in p.sql
     let total: i32 = t[0].len
+    let mut buf: ptr<u8> = malloc((total + 1) as i64) as ptr<u8>
+    let base: i32 = t[0].start   # offset of the opening quote in p.sql
     let mut i: i32 = 1
     let mut j: i32 = 0
-    while i < total - 1 and j < 4095 {
+    while i < total - 1 {
         let c: i32 = p[0].sql[base + i] as i32
         if c == 39 {
             # '' escape
@@ -3109,14 +3162,14 @@ function string_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
 # build a BLOB value from a blob-literal token (hex digits between the
 # quotes; the tokenizer guarantees an even digit count). Read from the
 # original SQL text like string_literal_value — the tokenizer's 64-byte raw
-# field caps blobs at 32 bytes, far below the Value/page ceiling.
+# field caps blobs at 32 bytes. The buffer is heap-allocated to the literal.
 function blob_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
-    let mut buf: array<u8, 4096> = []
-    let base: i32 = t[0].start
     let total: i32 = t[0].len
+    let mut buf: ptr<u8> = malloc((total + 1) as i64) as ptr<u8>
+    let base: i32 = t[0].start
     let mut i: i32 = 2   # skip x'
     let mut j: i32 = 0
-    while i < total - 1 and j < 4095 {
+    while i < total - 1 and j < total {
         let mut hi: i32 = p[0].sql[base + i] as i32
         if hi >= 97 {
             hi = hi - 87
@@ -3441,7 +3494,11 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_kw(p, "DROP") == 1 {
         return parse_drop(p, s)
     }
-    if p_kw(p, "INSERT") == 1 {
+    if p_kw(p, "INSERT") == 1 or p_kw(p, "REPLACE") == 1 {
+        # REPLACE INTO t ... is an alias for INSERT OR REPLACE INTO t ...
+        if p_kw(p, "REPLACE") == 1 {
+            s[0].insert.or_clause = OR_REPLACE
+        }
         return parse_insert(p, s)
     }
     if p_kw(p, "WITH") == 1 {
@@ -3468,6 +3525,11 @@ export function parse_statement(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
         if p_kw(p, "INSERT") == 1 {
             s[0].insert.cte = cte
+            return parse_insert(p, s)
+        }
+        if p_kw(p, "REPLACE") == 1 {
+            s[0].insert.cte = cte
+            s[0].insert.or_clause = OR_REPLACE
             return parse_insert(p, s)
         }
         if p_kw(p, "UPDATE") == 1 {
@@ -3959,6 +4021,30 @@ function p_parse_coltype(p: ptr<Parser>, tn: ptr<u8>, tncap: i32) -> i32 {
     return tnlen
 }
 
+# capture the exact source text spanning tokens [a, b) (token indices) into
+# a NUL-terminated heap buffer, returning its length via len_out. Used for
+# sqlite_master.sql: sqlite stores the CREATE text verbatim and re-parses it
+# on reload, so flow must too.
+function p_capture_sql(p: ptr<Parser>, a: i32, b: i32, len_out: ptr<i32>) -> ptr<u8> {
+    if b <= a {
+        len_out[0] = 0
+        return null
+    }
+    let s0: i32 = p[0].toks[a].start
+    let e0: i32 = p[0].toks[b - 1].start + p[0].toks[b - 1].len
+    let n: i32 = e0 - s0
+    let buf: ptr<u8> = malloc((n + 1) as i64) as ptr<u8>
+    let psrc: ptr<u8> = p[0].sql
+    let mut k: i32 = 0
+    while k < n {
+        buf[k] = psrc[s0 + k]
+        k = k + 1
+    }
+    buf[n] = 0
+    len_out[0] = n
+    return buf
+}
+
 function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     let cstart: i32 = p[0].pos   # token index of CREATE
     p_advance(p)   # CREATE
@@ -3971,7 +4057,7 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     }
     # CREATE [UNIQUE] INDEX name ON table (col, ...)
     if p_kw(p, "INDEX") == 1 or p_kw(p, "UNIQUE") == 1 {
-        return parse_create_index(p, s, temp_kw)
+        return parse_create_index(p, s, temp_kw, cstart)
     }
     # CREATE VIEW name AS select-stmt
     if p_kw(p, "VIEW") == 1 {
@@ -4023,6 +4109,9 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
         s[0].create.src_sub = sidx
         s[0].create.col_count = 0
+        # capture the full CTAS text: the reload re-runs the SELECT to re-
+        # derive the columns, so the text must include the AS SELECT body
+        s[0].create.sql = p_capture_sql(p, cstart, p[0].pos, &s[0].create.sql_len)
         return 1
     }
     if p_accept_op(p, "(") == 0 {
@@ -4122,6 +4211,7 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                     p_set_err(p, "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
                     return 0
                 }
+                s[0].create.ainc = 1
             } elif p_kw(p, "COLLATE") == 1 {
                 p_advance(p)
                 let mut cnm: NameBuf = NameBuf { b: [] }
@@ -4183,8 +4273,14 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                 return 0
             }
             tbl_pk_seen = 1
+            i32arr_grow(&s[0].create.tbl_kind, &s[0].create.tbl_kind_cap, s[0].create.tbl_kind_count + 1)
+            s[0].create.tbl_kind[s[0].create.tbl_kind_count] = 1
+            s[0].create.tbl_kind_count = s[0].create.tbl_kind_count + 1
         } elif p_kw(p, "UNIQUE") == 1 {
             p_advance(p)
+            i32arr_grow(&s[0].create.tbl_kind, &s[0].create.tbl_kind_cap, s[0].create.tbl_kind_count + 1)
+            s[0].create.tbl_kind[s[0].create.tbl_kind_count] = 0
+            s[0].create.tbl_kind_count = s[0].create.tbl_kind_count + 1
             i32arr_grow(&s[0].create.uq_offs, &s[0].create.uq_offs_cap, s[0].create.uq_count + 2)
             s[0].create.uq_offs[s[0].create.uq_count] = s[0].create.uq_flat_count
             if p_accept_op(p, "(") == 0 {
@@ -4250,13 +4346,62 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         p_set_err(p, "expected )")
         return 0
     }
-    # STRICT table option (SQLite 3.37+): every column's declared type must be
-    # exactly one of the six STRICT datatypes (INT, INTEGER, REAL, TEXT, BLOB,
-    # ANY) — a prepare-time error like SQLite's, reported before the
-    # statement is stored
-    if p_kw(p, "STRICT") == 1 {
-        s[0].create.strict = 1
-        p_advance(p)
+    # STRICT / WITHOUT ROWID trailing table options (SQLite 3.37+ / 3.8+): a
+    # comma-separated option list, in any order and any repetition (verified
+    # against sqlite3 3.51: "STRICT, WITHOUT ROWID", "WITHOUT ROWID, STRICT"
+    # and even "STRICT, WITHOUT ROWID, STRICT" all parse, while "STRICT
+    # WITHOUT ROWID" without the comma and a trailing comma are syntax
+    # errors). STRICT makes every column's declared type have to be exactly
+    # one of the six STRICT datatypes (checked below); WITHOUT ROWID makes
+    # the PRIMARY KEY cluster the table.
+    let mut opt_done: i32 = 0
+    while opt_done == 0 {
+        if p_kw(p, "STRICT") == 1 {
+            s[0].create.strict = 1
+            p_advance(p)
+        } elif p_kw(p, "WITHOUT") == 1 {
+            p_advance(p)
+            if p_kw(p, "ROWID") == 0 {
+                p_set_err(p, "syntax error")
+                return 0
+            }
+            p_advance(p)
+            s[0].create.wr = 1
+        } else {
+            opt_done = 1
+        }
+        if opt_done == 0 {
+            if p_accept_op(p, ",") == 0 {
+                # sqlite requires the comma between options
+                opt_done = 1
+            } elif p_kw(p, "STRICT") == 0 and p_kw(p, "WITHOUT") == 0 {
+                # a trailing comma is a syntax error ("WITHOUT ROWID,")
+                p_set_err(p, "syntax error")
+                return 0
+            }
+        }
+    }
+    # WITHOUT ROWID requires a PRIMARY KEY, and AUTOINCREMENT is disallowed on
+    # it (both are parse errors in SQLite, reported after the whole table
+    # definition is seen).
+    if s[0].create.wr == 1 {
+        if s[0].create.ainc == 1 {
+            p_set_err(p, "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")
+            return 0
+        }
+        let mut has_pk: i32 = 0
+        let mut pc: i32 = 0
+        while pc < ncols {
+            if s[0].create.cols[pc].pk == 1 {
+                has_pk = 1
+            }
+            pc = pc + 1
+        }
+        if has_pk == 0 and s[0].create.tbl_pk_count == 0 {
+            let pknm: string = s[0].create.table.b
+            p_set_err(p, "PRIMARY KEY missing on table " + pknm)
+            return 0
+        }
     }
     if s[0].create.strict == 1 {
         let mut vc: i32 = 0
@@ -4271,6 +4416,8 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             vc = vc + 1
         }
     }
+    # capture the full CREATE TABLE text for sqlite_master.sql
+    s[0].create.sql = p_capture_sql(p, cstart, p[0].pos, &s[0].create.sql_len)
     return 1
 }
 
@@ -4753,7 +4900,7 @@ function parse_create_trigger(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32, cstart
 # ...). The ON table name is unqualified (SQLite rejects qualified names
 # there); the index lands in temp when the TEMP keyword / temp. prefix says
 # so, or when the ON table resolves to a temp table.
-function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32) -> i32 {
+function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32, cstart: i32) -> i32 {
     s[0].kind = ST_CREATE_INDEX
     s[0].create_index.schema = SCHEMA_MAIN
     if temp_kw == 1 {
@@ -4812,6 +4959,8 @@ function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32) -> i32 {
         p_set_err(p, "syntax error")
         return 0
     }
+    # capture the full CREATE INDEX text for sqlite_master.sql
+    s[0].create_index.sql = p_capture_sql(p, cstart, p[0].pos, &s[0].create_index.sql_len)
     return 1
 }
 
@@ -5164,7 +5313,7 @@ function parse_drop(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
 }
 
 function parse_insert(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
-    p_advance(p)   # INSERT
+    p_advance(p)   # INSERT / REPLACE
     # INSERT OR <REPLACE|IGNORE|ABORT|FAIL|ROLLBACK> INTO ...
     if p_accept_kw(p, "OR") == 1 {
         if p_kw(p, "REPLACE") == 1 {

@@ -15,7 +15,9 @@ extern {
 }
 
 export const MAX_RECORD: i32 = 1024
-export const MAX_TEXT: i32 = 4095
+# text/blob length ceiling: lifted when overflow pages landed — records now
+# persist up to ~1GB, so decode no longer clamps at a one-page ceiling
+export const MAX_TEXT: i32 = 1073741823
 
 # ============================================================================
 # Varints (unsigned 64-bit; signed values cast to u64 for storage)
@@ -215,6 +217,29 @@ function payload_len(st: i32, v: Value) -> i32 {
 # Record encode / decode
 # ============================================================================
 
+# encoded byte length of n Values, without writing (for sizing a record
+# buffer before record_encode — records can now exceed one page via
+# overflow pages, so callers must size dynamically instead of using a
+# fixed stack array). Returns the byte count.
+export function record_size(vals: ptr<Value>, n: i32) -> i32 {
+    let mut tbytes: i32 = 0
+    let mut i: i32 = 0
+    while i < n {
+        tbytes = tbytes + varint_len(serial_type_of(vals[i]) as u64)
+        i = i + 1
+    }
+    let mut h: i32 = tbytes + 1
+    h = tbytes + varint_len(h as u64)
+    h = tbytes + varint_len(h as u64)
+    let mut total: i32 = h
+    i = 0
+    while i < n {
+        total = total + payload_len(serial_type_of(vals[i]), vals[i])
+        i = i + 1
+    }
+    return total
+}
+
 # Serialize n Values into dst (cap bytes). Returns bytes written, or -1.
 export function record_encode(vals: ptr<Value>, n: i32, dst: ptr<u8>, cap: i32) -> i32 {
     let t0: i64 = ph_now()
@@ -335,11 +360,7 @@ export function record_decode(src: ptr<u8>, len: i32, vals: ptr<Value>, maxn: i3
                 ph_add(PH_DECODE, ph_now() - t0)
                 return 0 - 1
             }
-            let mut l2: i32 = l
-            if l2 > MAX_TEXT {
-                l2 = MAX_TEXT
-            }
-            vals[vi] = v_text(src + pos, 0, l2)
+            vals[vi] = v_text(src + pos, 0, l)
             pos = pos + l
         } else {
             # BLOB (st >= 12, even) — the engine stores blobs (X'...' literals)
@@ -349,11 +370,7 @@ export function record_decode(src: ptr<u8>, len: i32, vals: ptr<Value>, maxn: i3
                 ph_add(PH_DECODE, ph_now() - t0)
                 return 0 - 1
             }
-            let mut l2: i32 = l
-            if l2 > MAX_TEXT {
-                l2 = MAX_TEXT
-            }
-            vals[vi] = v_blob(src + pos, 0, l2)
+            vals[vi] = v_blob(src + pos, 0, l)
             pos = pos + l
         }
         vi = vi + 1

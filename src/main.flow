@@ -72,7 +72,8 @@ function run_check_ok(dbp: ptr<Database>, sql: string, name: string) -> i32 {
     let mut rcb: array<u8, 96> = []
     fmt_i64(rcb, 96, rc as i64)
     let rcs: string = rcb
-    let msg: string = "  CHECK " + name + " rc=" + rcs
+    let errs: string = dbp[0].err
+    let msg: string = "  CHECK " + name + " rc=" + rcs + " err=" + errs
     printf("%s\n", msg)
     if rc == 0 {
         return 1
@@ -923,6 +924,18 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM jl, jr WHERE jl.k = jr.k", 500, "persist big hash join")
 
+    # TEMP DIAG: users right after seventh reopen
+    let mut diag1: i64 = 0
+    let drc1: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag1)
+    let mut d1b: array<u8, 96> = []
+    fmt_i64(d1b, 96, diag1)
+    let mut d1r: array<u8, 96> = []
+    fmt_i64(d1r, 96, drc1 as i64)
+    let ds1: string = d1b
+    let ds2: string = d1r
+    let derr: string = db.err
+    header("DIAG post-reopen7 users=" + ds1 + " rc=" + ds2 + " err=" + derr)
+
     # ---- milestone 6: expression completeness ----
     total = total + 1
     pass = pass + run_check_ok(dbp, "CREATE TABLE m6(a INTEGER, b TEXT, c REAL);", "m6 create")
@@ -1269,6 +1282,23 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "DROP TABLE sqlite_master;", "sqlite_master may not be dropped")
     total = total + 1
+    # TEMP DIAG: users right before M9 reopen
+    let mut diag7: i64 = 0
+    let drc7: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag7)
+    let mut d7b: array<u8, 96> = []
+    fmt_i64(d7b, 96, diag7)
+    let mut d7r: array<u8, 96> = []
+    fmt_i64(d7r, 96, drc7 as i64)
+    let ds13: string = d7b
+    let ds14: string = d7r
+    let derr7: string = db.err
+    header("DIAG pre-m9-reopen users=" + ds13 + " rc=" + ds14 + " err=" + derr7)
+    let mut um2: i64 = 0
+    let urc2: i32 = db_query_i64(dbp, "SELECT count(*) FROM sqlite_master WHERE name='users'", &um2)
+    let mut um2b: array<u8, 96> = []
+    fmt_i64(um2b, 96, um2)
+    let um2s: string = um2b
+    header("DIAG pre-m9-reopen master-users=" + um2s)
     # persistence of constraints across a reopen
     db_close(dbp)
     if db_open(dbp, "flow_test.db", 0) != 0 {
@@ -1278,9 +1308,32 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "SELECT a FROM m9d", 5, "DEFAULT survives reopen")
     total = total + 1
     pass = pass + run_check_err(dbp, "INSERT INTO m9u VALUES (1);", "UNIQUE survives reopen")
+    # TEMP DIAG: list first 6 table names right after M9 reopen
+    let mut ti0: i32 = 0
+    while ti0 < 6 {
+        let mut tn: array<u8, 64> = []
+        buf_copy(tn, 63, dbp[0].tables[ti0].name.b, 128)
+        let mut tib: array<u8, 16> = []
+        fmt_i64(tib, 16, ti0 as i64)
+        let tis: string = tib
+        let ts: string = tn
+        header("DIAG table[" + tis + "]=" + ts)
+        ti0 = ti0 + 1
+    }
     total = total + 1
     pass = pass + run_check_err(dbp, "INSERT INTO m9ck VALUES (0);", "CHECK survives reopen")
     total = total + 1
+    # TEMP DIAG: users after the CHECK failing-insert reload
+    let mut diag9: i64 = 0
+    let drc9: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag9)
+    let mut d9b: array<u8, 96> = []
+    fmt_i64(d9b, 96, diag9)
+    let mut d9r: array<u8, 96> = []
+    fmt_i64(d9r, 96, drc9 as i64)
+    let ds17: string = d9b
+    let ds18: string = d9r
+    let derr9: string = db.err
+    header("DIAG after-ck-reload users=" + ds17 + " rc=" + ds18 + " err=" + derr9)
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m9mr", 5, "rows survive reopen")
     total = total + 1
 
@@ -1331,6 +1384,18 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM (SELECT x FROM m10a LIMIT 2)", 2, "plain LIMIT still works")
     total = total + 1
 
+    # TEMP DIAG: users before m11
+    let mut diag8: i64 = 0
+    let drc8: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag8)
+    let mut d8b: array<u8, 96> = []
+    fmt_i64(d8b, 96, diag8)
+    let mut d8r: array<u8, 96> = []
+    fmt_i64(d8r, 96, drc8 as i64)
+    let ds15: string = d8b
+    let ds16: string = d8r
+    let derr8: string = db.err
+    header("DIAG pre-m11 users=" + ds15 + " rc=" + ds16 + " err=" + derr8)
+
     # ---- M11: ALTER TABLE (RENAME TO / ADD COLUMN / RENAME COLUMN /
     # ---- DROP COLUMN) — schema and rows must stay consistent
     header("")
@@ -1345,6 +1410,17 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_ok(dbp, "ALTER TABLE m11a RENAME TO m11u", "m11 rename table")
     total = total + 1
+    # TEMP DIAG: users after rename
+    let mut diag13: i64 = 0
+    let drc13: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag13)
+    let mut d13b: array<u8, 96> = []
+    fmt_i64(d13b, 96, diag13)
+    let mut d13r: array<u8, 96> = []
+    fmt_i64(d13r, 96, drc13 as i64)
+    let ds25: string = d13b
+    let ds26: string = d13r
+    let derr13: string = db.err
+    header("DIAG post-rename users=" + ds25 + " rc=" + ds26 + " err=" + derr13)
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m11u", 2, "rename rows survive")
     total = total + 1
     pass = pass + run_check_str(dbp, "SELECT b FROM m11u WHERE a = 1", "x", "rename column data")
@@ -1375,6 +1451,23 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_ok(dbp, "ALTER TABLE m11u DROP COLUMN d;", "m11 drop column")
     total = total + 1
+    # TEMP DIAG: users after successful drop column
+    let mut diag12: i64 = 0
+    let drc12: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag12)
+    let mut d12b: array<u8, 96> = []
+    fmt_i64(d12b, 96, diag12)
+    let mut d12r: array<u8, 96> = []
+    fmt_i64(d12r, 96, drc12 as i64)
+    let ds23: string = d12b
+    let ds24: string = d12r
+    let derr12: string = db.err
+    header("DIAG post-dropcol users=" + ds23 + " rc=" + ds24 + " err=" + derr12)
+    let mut um3: i64 = 0
+    db_query_i64(dbp, "SELECT count(*) FROM sqlite_master WHERE name='users'", &um3)
+    let mut um3b: array<u8, 96> = []
+    fmt_i64(um3b, 96, um3)
+    let um3s: string = um3b
+    header("DIAG post-dropcol master-users=" + um3s)
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m11u", 3, "drop column keeps rows")
     total = total + 1
     pass = pass + run_check(dbp, "SELECT f FROM m11u WHERE a = 3", 1, "drop column shifted data")
@@ -1395,10 +1488,33 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "ALTER TABLE m11u DROP COLUMN a;", "drop PK column rejected")
     total = total + 1
+    # TEMP DIAG: users after drop-PK rejected
+    let mut diag11: i64 = 0
+    let drc11: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag11)
+    let mut d11b: array<u8, 96> = []
+    fmt_i64(d11b, 96, diag11)
+    let mut d11r: array<u8, 96> = []
+    fmt_i64(d11r, 96, drc11 as i64)
+    let ds21: string = d11b
+    let ds22: string = d11r
+    let derr11: string = db.err
+    header("DIAG post-dropPK users=" + ds21 + " rc=" + ds22 + " err=" + derr11)
     pass = pass + run_check_err(dbp, "ALTER TABLE m11u DROP COLUMN bb;", "drop UNIQUE column rejected")
     total = total + 1
     pass = pass + run_check_err(dbp, "ALTER TABLE m11u DROP COLUMN zz;", "drop nonexistent column")
     total = total + 1
+
+    # TEMP DIAG: users right before m12
+    let mut diag6: i64 = 0
+    let drc6: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag6)
+    let mut d6b: array<u8, 96> = []
+    fmt_i64(d6b, 96, diag6)
+    let mut d6r: array<u8, 96> = []
+    fmt_i64(d6r, 96, drc6 as i64)
+    let ds11: string = d6b
+    let ds12: string = d6r
+    let derr6: string = db.err
+    header("DIAG pre-m12 users=" + ds11 + " rc=" + ds12 + " err=" + derr6)
 
     # ---- M12: INSERT conflict resolution (OR clauses + ON CONFLICT upsert) ----
     header("")
@@ -2132,6 +2248,18 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_err(dbp, "SELECT * FROM m21e, m21e", "ambiguous column")
 
+    # TEMP DIAG: users right before m22
+    let mut diag5: i64 = 0
+    let drc5: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag5)
+    let mut d5b: array<u8, 96> = []
+    fmt_i64(d5b, 96, diag5)
+    let mut d5r: array<u8, 96> = []
+    fmt_i64(d5r, 96, drc5 as i64)
+    let ds9: string = d5b
+    let ds10: string = d5r
+    let derr5: string = db.err
+    header("DIAG pre-m22 users=" + ds9 + " rc=" + ds10 + " err=" + derr5)
+
     # ---- milestone 22: TEMP tables & schema-qualified names ----
     db_exec(dbp, "CREATE TEMP TABLE m22t(a INTEGER);")
     db_exec(dbp, "INSERT INTO m22t VALUES (1), (2);")
@@ -2180,6 +2308,27 @@ function main() -> i32 {
     db_exec(dbp, "ROLLBACK;")
     total = total + 1
     pass = pass + run_check(dbp, "SELECT count(*) FROM m22x", 3, "temp rollback")
+    # TEMP DIAG: users after m22 rollback
+    let mut diag4: i64 = 0
+    let drc4: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag4)
+    let mut d4b: array<u8, 96> = []
+    fmt_i64(d4b, 96, diag4)
+    let mut d4r: array<u8, 96> = []
+    fmt_i64(d4r, 96, drc4 as i64)
+    let ds7: string = d4b
+    let ds8: string = d4r
+    let derr4: string = db.err
+    header("DIAG post-m22-rollback users=" + ds7 + " rc=" + ds8 + " err=" + derr4)
+    let mut ntab: array<u8, 96> = []
+    fmt_i64(ntab, 96, dbp[0].table_count as i64)
+    let nts: string = ntab
+    header("DIAG post-m22-rollback table_count=" + nts)
+    let mut um: i64 = 0
+    let urc: i32 = db_query_i64(dbp, "SELECT count(*) FROM sqlite_master WHERE name='users'", &um)
+    let mut umb: array<u8, 96> = []
+    fmt_i64(umb, 96, um)
+    let ums: string = umb
+    header("DIAG post-m22-rollback master-users=" + ums)
     db_exec(dbp, "BEGIN;")
     db_exec(dbp, "INSERT INTO m22x VALUES (5, 'five');")
     db_exec(dbp, "COMMIT;")
@@ -2190,6 +2339,18 @@ function main() -> i32 {
     # IF NOT EXISTS / DROP IF EXISTS are silent no-ops
     db_exec(dbp, "CREATE TEMP TABLE IF NOT EXISTS m22x(b TEXT);")
     db_exec(dbp, "DROP TABLE IF EXISTS nope;")
+
+    # TEMP DIAG: users right after m22 section
+    let mut diag3: i64 = 0
+    let drc3: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag3)
+    let mut d3b: array<u8, 96> = []
+    fmt_i64(d3b, 96, diag3)
+    let mut d3r: array<u8, 96> = []
+    fmt_i64(d3r, 96, drc3 as i64)
+    let ds5: string = d3b
+    let ds6: string = d3r
+    let derr3: string = db.err
+    header("DIAG post-m22 users=" + ds5 + " rc=" + ds6 + " err=" + derr3)
     db_exec(dbp, "DROP VIEW IF EXISTS nope;")
     total = total + 1
     pass = pass + run_check(dbp, "SELECT count(*) FROM sqlite_temp_master WHERE name='m22x'", 1, "if-not-exists no-op")
@@ -2451,6 +2612,18 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_str(dbp, "SELECT timediff('2024-03-05 12:00:00', '2024-03-05 13:30:00')", "-0000-00-00 01:30:00.000", "timediff negative hms")
     db_exec(dbp, "DROP TABLE vc;")
+
+    # TEMP DIAG: users right before attach section
+    let mut diag2: i64 = 0
+    let drc2: i32 = db_query_i64(dbp, "SELECT COUNT(*) FROM users", &diag2)
+    let mut d2b: array<u8, 96> = []
+    fmt_i64(d2b, 96, diag2)
+    let mut d2r: array<u8, 96> = []
+    fmt_i64(d2r, 96, drc2 as i64)
+    let ds3: string = d2b
+    let ds4: string = d2r
+    let derr2: string = db.err
+    header("DIAG pre-attach users=" + ds3 + " rc=" + ds4 + " err=" + derr2)
 
     # ---- ATTACH DATABASE: second pager, schema-qualified names ----
     # the aux file persists across runs; a stale copy makes the CREATE below
@@ -2781,6 +2954,74 @@ function main() -> i32 {
     pass = pass + run_check_ok(dbp, "DROP TABLE rwj;", "rowid cleanup 3")
     total = total + 1
     pass = pass + run_check_ok(dbp, "DROP TABLE rws;", "rowid cleanup 4")
+
+    # ---- WITHOUT ROWID tables (milestone 34) ----
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE wr1(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID;", "wr create")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO wr1 VALUES ('a', 1), ('b', 2), ('c', 3);", "wr insert")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT v FROM wr1 ORDER BY k LIMIT 1", 1, "wr pk order first")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT v FROM wr1 WHERE k = 'b'", 2, "wr pk lookup")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM wr1", 3, "wr count")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO wr1 VALUES ('b', 9);", "wr pk unique")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO wr1(k) VALUES (NULL);", "wr pk not null")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT rowid FROM wr1;", "wr rowid rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT _rowid_ FROM wr1;", "wr _rowid_ rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "SELECT k FROM wr1 WHERE oid = 1;", "wr oid rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO wr1(rowid, k, v) VALUES (9, 'z', 9);", "wr explicit rowid rejected")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "UPDATE wr1 SET v = 20 WHERE k = 'b';", "wr update")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT v FROM wr1 WHERE k = 'b'", 20, "wr update effect")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "UPDATE wr1 SET k = 'a' WHERE k = 'b';", "wr pk update conflict")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DELETE FROM wr1 WHERE k = 'c';", "wr delete")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM wr1", 2, "wr delete effect")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE wrc(a INT, b TEXT, v INT, PRIMARY KEY (a, b)) WITHOUT ROWID;", "wr composite pk")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "INSERT INTO wrc VALUES (1, 'x', 10), (2, 'x', 20), (1, 'y', 30);", "wr composite insert")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM wrc", 3, "wr composite count")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO wrc VALUES (1, 'x', 99);", "wr composite conflict")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "VACUUM;", "wr vacuum")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM wrc", 3, "wr vacuum keeps rows")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT v FROM wrc WHERE a = 2", 20, "wr after vacuum")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE wr2(x INT PRIMARY KEY) WITHOUT ROWID, STRICT;", "wr + strict order 1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE wr3(x INT PRIMARY KEY) STRICT, WITHOUT ROWID;", "wr + strict order 2")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "CREATE TABLE wr4(x INT PRIMARY KEY) WITHOUT ROWID, WITHOUT ROWID;", "wr option repeat ok")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE wr5(x) WITHOUT ROWID;", "wr requires pk")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TABLE wr6(i INTEGER PRIMARY KEY AUTOINCREMENT) WITHOUT ROWID;", "wr no autoincrement")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE wr1;", "wr cleanup 1")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE wrc;", "wr cleanup 2")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE wr2;", "wr cleanup 3")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE wr3;", "wr cleanup 4")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "DROP TABLE wr4;", "wr cleanup 5")
 
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")

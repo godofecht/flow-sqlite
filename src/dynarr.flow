@@ -29,11 +29,17 @@ export const SZ_EXPR: i64 = 472
 export const SZ_CORRFRAME: i64 = 72
 export const SZ_INSTR: i64 = 16
 export const SZ_AGGACC: i64 = 88
-export const SZ_TABLE: i64 = 224
-export const SZ_INDEX: i64 = 304
-export const SZ_SELECT: i64 = 328
+export const SZ_TABLE: i64 = 264   # +sql (8) +sql_len (4) + 4 pad
+                                    # (was 248: 16 short of the real struct —
+                                    # tabarr_grow under-allocated every slot)
+export const SZ_INDEX: i64 = 320    # +sql (8) +sql_len (4) + 4 pad
+                                    # (was 304: 16 short)
+export const SZ_SELECT: i64 = 384   # (was 328: 56 short — subs array in the
+                                    # parser under-allocated; masked by malloc
+                                    # slack until subquery-heavy workloads)
 export const SZ_WINSPEC: i64 = 216
-export const SZ_VIEW: i64 = 160
+export const SZ_VIEW: i64 = 176     # +body (8) +body_len (4) + 4 pad
+                                    # (was 160: 16 short)
 export const SZ_TRIGGER: i64 = 296   # 288 + temp flag (8 with alignment)
 export const SZ_ATTACH: i64 = 132488 # NameBuf (128) + 8 pad + DbFile (132352, +wal fields m31)
 export const SZ_RBUF: i64 = 16

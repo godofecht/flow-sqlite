@@ -38,6 +38,11 @@ FLOW = os.environ.get("FLOW", os.path.expanduser("~/flow/flow"))
 BUILD = os.path.join(ROOT, "build", "repl")
 SQLITE3 = os.environ.get("SQLITE3", "sqlite3")
 DB = os.path.join(ROOT, "repl.db")
+# sqlite3 runs against a temp FILE db (not :memory:) so the two engines share
+# the same environment: on a memory db sqlite reports journal_mode=memory and
+# hides mmap_size (no rows), both file-only behaviors that would diverge from
+# flow's file-backed repl.db for no real reason.
+SQLITE_DB = os.path.join(ROOT, "difftest_sqlite.db")
 
 # ---------------------------------------------------------------------------
 # Canonical error mapping (both engines -> one token)
@@ -219,16 +224,36 @@ def run_sqlite(sql: str) -> str:
     # the aux file must be fresh for sqlite too: flow may have just written
     # it in flow's own on-disk format, which sqlite cannot read
     _clean_attach_files()
+    # fresh file db (plus any journal/wal shards from a previous script)
+    for f in (SQLITE_DB, SQLITE_DB + "-journal", SQLITE_DB + "-wal", SQLITE_DB + "-shm"):
+        if os.path.exists(f):
+            os.remove(f)
     # run under a pty so stdout and stderr interleave in real time (errors
-    # stay at their statement's position in the script, like the flow side)
+    # stay at their statement's position in the script, like the flow side).
+    # stdin is fed from a thread: sqlite3 stops consuming stdin whenever its
+    # pty output buffer is full, so a blocking write of a large script (over
+    # the ~64KB pipe buffer) deadlocks unless draining and feeding overlap.
     import pty
+    import threading
     master, slave = pty.openpty()
-    p = subprocess.Popen([SQLITE3, "-header", ":memory:"],
+    p = subprocess.Popen([SQLITE3, "-header", SQLITE_DB],
                          stdin=subprocess.PIPE, stdout=slave,
                          stderr=subprocess.STDOUT)
     os.close(slave)
-    p.stdin.write(sql.encode())
-    p.stdin.close()
+
+    def _feed():
+        try:
+            p.stdin.write(sql.encode())
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+
+    feeder = threading.Thread(target=_feed, daemon=True)
+    feeder.start()
     out = b""
     while True:
         try:
@@ -240,6 +265,13 @@ def run_sqlite(sql: str) -> str:
         out += chunk
     p.wait()
     os.close(master)
+    # remove the sqlite file db so it never leaks into the repo or the next run
+    for f in (SQLITE_DB, SQLITE_DB + "-journal", SQLITE_DB + "-wal", SQLITE_DB + "-shm"):
+        if os.path.exists(f):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
     return out.decode(errors="replace")
 
 

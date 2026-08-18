@@ -38,6 +38,7 @@ import sqlite.ast {
     SUBQ_VALUE, SUBQ_EXISTS, SUBQ_IN, SUBQ_NOTIN,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
     OP_GT, OP_GE, OP_AND, OP_OR, OP_LIKE, OP_GLOB, OP_IS, OP_ISNOT,
+    OP_SHL, OP_SHR, OP_BAND, OP_BOR,
     FN_COUNT, FN_SUM, FN_AVG, FN_MIN, FN_MAX, FN_GROUP_CONCAT,
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
@@ -1348,6 +1349,40 @@ function vm_binary(op: i32, l: Value, r: Value, coll: i32) -> Value {
     if ln.t == TYPE_NULL or rn.t == TYPE_NULL {
         return v_null()
     }
+    # bitwise << >> & | : SQLite coerces both operands to i64 (reals
+    # truncate, non-numeric text becomes 0) and shifts mask the count to
+    # [0,63] via an explicit range check; the result is always an integer
+    if op == OP_SHL or op == OP_SHR or op == OP_BAND or op == OP_BOR {
+        let mut li: i64 = ln.i
+        if ln.t == TYPE_REAL {
+            li = ln.r as i64
+        }
+        let mut ri: i64 = rn.i
+        if rn.t == TYPE_REAL {
+            ri = rn.r as i64
+        }
+        if op == OP_BAND {
+            return v_int(li & ri)
+        }
+        if op == OP_BOR {
+            return v_int(li | ri)
+        }
+        if ri >= 64 or ri <= -64 {
+            return v_int(0)
+        }
+        if ri < 0 {
+            # SQLite: a negative count shifts the other way (x << -n = x >> n)
+            ri = 0 - ri
+            if op == OP_SHL {
+                return v_int(li >> ri)
+            }
+            return v_int(li << ri)
+        }
+        if op == OP_SHL {
+            return v_int(li << ri)
+        }
+        return v_int(li >> ri)
+    }
     if ln.t == TYPE_INTEGER and rn.t == TYPE_INTEGER {
         if op == OP_ADD {
             return v_int(ln.i + rn.i)
@@ -1481,21 +1516,22 @@ function acc_append_text(a: ptr<AggAcc>, v: Value, sep: Value, first: ptr<i32>) 
     }
 }
 
-function acc_step(fnc: i32, a: ptr<AggAcc>, v: Value, sep: Value, star: i32) {
+function acc_step(fnc: i32, a: ptr<AggAcc>, v: Value, sep: Value, star: i32) -> i32 {
+    # return 1 aborts the statement (SQLite's SUM raises "integer overflow")
     if fnc == FN_COUNT {
         if star == 1 or v.t != TYPE_NULL {
             a[0].count = a[0].count + 1
         }
-        return
+        return 0
     }
     if fnc == FN_MIN or fnc == FN_MAX {
         if v.t == TYPE_NULL {
-            return
+            return 0
         }
         if a[0].seen == 0 {
             a[0].best = v
             a[0].seen = 1
-            return
+            return 0
         }
         let cmp: i32 = v_compare(v, a[0].best)
         if fnc == FN_MIN {
@@ -1507,13 +1543,13 @@ function acc_step(fnc: i32, a: ptr<AggAcc>, v: Value, sep: Value, star: i32) {
                 a[0].best = v
             }
         }
-        return
+        return 0
     }
     if fnc == FN_GROUP_CONCAT {
         # NULL arguments are skipped (like SQLite); the separator is written
         # before every value except the first
         if v.t == TYPE_NULL {
-            return
+            return 0
         }
         let mut first: i32 = 0
         if a[0].count == 0 {
@@ -1521,14 +1557,14 @@ function acc_step(fnc: i32, a: ptr<AggAcc>, v: Value, sep: Value, star: i32) {
         }
         acc_append_text(a, v, sep, &first)
         a[0].count = a[0].count + 1
-        return
+        return 0
     }
     # SUM / AVG: coerce text like SQLite's sumStep (numeric text contributes
     # as a number, non-numeric text as REAL 0.0 which flips the sum to real).
     # On the int->real transition the running integer total is carried into
     # the real total, exactly like sqlite3's sumStep (SUM(1, 2.5) = 3.5).
     if v.t == TYPE_NULL {
-        return
+        return 0
     }
     let n: Value = to_sum_number(v)
     if n.t == TYPE_REAL {
@@ -1540,12 +1576,24 @@ function acc_step(fnc: i32, a: ptr<AggAcc>, v: Value, sep: Value, star: i32) {
         a[0].fsum = a[0].fsum + n.r
     } elif n.t == TYPE_INTEGER {
         if a[0].all_int == 1 {
+            # SQLite 3.4x+: SUM over integers raises "integer overflow" when
+            # the running i64 total would overflow. AVG finalizes as REAL and
+            # never errors; once a REAL value enters, no error either.
+            if fnc == FN_SUM and n.i > 0 and a[0].isum > 0 and
+               a[0].isum > 9223372036854775807 - n.i {
+                return 1
+            }
+            if fnc == FN_SUM and n.i < 0 and a[0].isum < 0 and
+               a[0].isum < (0 - 9223372036854775807 - 1) - n.i {
+                return 1
+            }
             a[0].isum = a[0].isum + n.i
         } else {
             a[0].fsum = a[0].fsum + (n.i as f64)
         }
     }
     a[0].count = a[0].count + 1
+    return 0
 }
 
 @inline
@@ -1770,9 +1818,11 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
         let ins: Instr = prog[0].instrs[vm[0].pc]
         let op: i32 = ins.op
         # arithmetic/comparison/logic share the AST opcode values (1..12),
-        # plus OP_MOD (17) and OP_CONCAT (18, after the LIKE/GLOB/IS block);
-        # checked first since expression-heavy queries issue them most
-        if (op >= OP_ADD and op <= OP_OR) or op == OP_MOD or op == OP_CONCAT {
+        # plus OP_MOD (17), OP_CONCAT (18) and the bitwise << >> & | (19..22,
+        # after the LIKE/GLOB/IS block); checked first since expression-heavy
+        # queries issue them most
+        if (op >= OP_ADD and op <= OP_OR) or op == OP_MOD or op == OP_CONCAT or
+           (op >= OP_SHL and op <= OP_BOR) {
             let mut r: Value = stk_pop(vm)
             let mut l: Value = stk_pop(vm)
             # comparison opcodes carry the comparison affinity in p2: apply it
@@ -1955,10 +2005,18 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
                     valarr_grow(&vm[0].dists[slot], &vm[0].dist_caps[slot], vm[0].dist_cnt[slot] + 1)
                     vm[0].dists[slot][vm[0].dist_cnt[slot]] = arg
                     vm[0].dist_cnt[slot] = vm[0].dist_cnt[slot] + 1
-                    acc_step(ins.p1, &vm[0].acc[slot], arg, sep, ins.p3)
+                    if acc_step(ins.p1, &vm[0].acc[slot], arg, sep, ins.p3) != 0 {
+                        db_set_err(db, "integer overflow")
+                        vm[0].pc = 0 - 1
+                        break
+                    }
                 }
             } else {
-                acc_step(ins.p1, &vm[0].acc[slot], arg, sep, ins.p3)
+                if acc_step(ins.p1, &vm[0].acc[slot], arg, sep, ins.p3) != 0 {
+                    db_set_err(db, "integer overflow")
+                    vm[0].pc = 0 - 1
+                    break
+                }
             }
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_AGG_FINAL {
@@ -2182,6 +2240,12 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
         } else {
             vm[0].pc = vm[0].pc + 1
         }
+    }
+    # a failing opcode (e.g. SUM integer overflow) forces pc out of range and
+    # records the message in the db error; a normal run always halts with
+    # pc >= 0, so a negative pc uniquely identifies an abort
+    if vm[0].pc < 0 {
+        return 1
     }
     # post-processing: ORDER BY sorts the permutation first, then DISTINCT
     # dedups the ordered output (sqlite dedups after the sort), then LIMIT

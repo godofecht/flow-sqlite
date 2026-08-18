@@ -129,6 +129,15 @@ def parse(path):
             gated = True
             i += 1
             continue
+        if line == "halt":
+            # `onlyif <engine>` followed by `halt` skips the rest of the file
+            # for THAT engine only. The reference engine here is sqlite3, and
+            # the gated engine (mssql/oracle) is never the reference, so the
+            # halt must clear the gate — otherwise the first real record
+            # (often the CREATE TABLE setup) would be wrongly dropped.
+            gated = False
+            i += 1
+            continue
         m = re.match(r"statement\s+(\w+)", line)
         if m:
             status = m.group(1)

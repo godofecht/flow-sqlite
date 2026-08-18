@@ -166,6 +166,10 @@ export const OP_IS: i32 = 15
 export const OP_ISNOT: i32 = 16
 export const OP_MOD: i32 = 17
 export const OP_CONCAT: i32 = 18
+export const OP_SHL: i32 = 19
+export const OP_SHR: i32 = 20
+export const OP_BAND: i32 = 21
+export const OP_BOR: i32 = 22
 
 # ---- Aggregate functions (fnc <= FN_MAX are aggregates) ----
 export const FN_COUNT: i32 = 1
@@ -369,7 +373,24 @@ export struct CreateStmt {
     # SELECT body (-1 = a normal column-list CREATE TABLE). The columns are
     # inferred from the SELECT's result, then the rows are copied in.
     src_sub: i32,
-    strict: i32   # 1 for CREATE TABLE ... ) STRICT (type-enforced storage)
+    strict: i32,   # 1 for CREATE TABLE ... ) STRICT (type-enforced storage)
+    wr: i32,       # 1 for CREATE TABLE ... ) WITHOUT ROWID: the PRIMARY KEY
+                   # clusters the table (no implicit rowid b-tree)
+    ainc: i32,     # 1 if any column used AUTOINCREMENT (rejected on WR tables
+                   # at exec_create: SQLite reports "AUTOINCREMENT is only
+                   # allowed on an INTEGER PRIMARY KEY" there)
+    # sqlite_autoindex_<t>_<n> numbering follows the DECLARATION order of
+    # the table-level constraints (SQLite assigns numbers as it parses). The
+    # parser records 1 for the table-level PRIMARY KEY and 0 for each
+    # table-level UNIQUE group, in declaration order; exec_create walks it.
+    tbl_kind: ptr<i32>,
+    tbl_kind_cap: i32,
+    tbl_kind_count: i32,
+    # the exact CREATE TABLE source text (heap copy, NUL-terminated) as
+    # typed — this is what sqlite_master.sql stores and what a reload
+    # re-parses to rebuild the table (sqlite keeps the text verbatim)
+    sql: ptr<u8>,
+    sql_len: i32
 }
 
 # WITH name AS (subquery) list attached to a statement (SELECT or a DML
@@ -509,7 +530,11 @@ export struct CreateIndexStmt {
     col_count: i32,
     cols: ptr<NameBuf>,   # indexed column names
     col_cap: i32,
-    unique: i32
+    unique: i32,
+    # the exact CREATE INDEX source text (heap copy, NUL-terminated) — what
+    # sqlite_master.sql stores and what a reload re-parses
+    sql: ptr<u8>,
+    sql_len: i32
 }
 
 export struct DropIndexStmt {
