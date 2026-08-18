@@ -8934,13 +8934,38 @@ function finish_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_r
             nb = nb + 1
             ob = ob + 1
         }
+        # rows arrive sorted only when an ORDER BY ran (or a window supplied
+        # its own order); otherwise duplicates may be anywhere, so fall back
+        # to scanning the kept rows (mirrors the VDBE's unsorted dedup)
+        let mut sorted2: i32 = 0
+        if sel.has_order == 1 and sel.order_count > 0 and ntis > 0 {
+            sorted2 = 1
+        }
+        if has_win == 1 and sel.has_order == 0 and worder != null {
+            sorted2 = 1
+        }
         let mut kept: ptr<i32> = null
         let mut kept_cap: i32 = 0
         let mut nkept: i32 = 0
         let mut prev: i32 = 0 - 1
         let mut di: i32 = 0
         while di < nb {
-            if prev >= 0 and t_rows_equal(built[prev], built[di], width) == 1 {
+            let mut dup2: i32 = 0
+            if sorted2 == 1 {
+                if prev >= 0 and t_rows_equal(built[prev], built[di], width) == 1 {
+                    dup2 = 1
+                }
+            } else {
+                let mut j2: i32 = 0
+                while j2 < nkept {
+                    if t_rows_equal(built[kept[j2]], built[di], width) == 1 {
+                        dup2 = 1
+                        break
+                    }
+                    j2 = j2 + 1
+                }
+            }
+            if dup2 == 1 {
                 di = di + 1
                 continue
             }
@@ -9403,16 +9428,37 @@ function finish_group(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, src_ro
         }
     }
     # DISTINCT dedups the sorted groups by full width, then LIMIT, then
-    # deep-copy the (sorted) rows into the caller's buffer
+    # deep-copy the (sorted) rows into the caller's buffer. With no ORDER BY
+    # the group rows are in first-seen order, so duplicates can be anywhere:
+    # scan the kept rows in that case (mirrors the VDBE's unsorted dedup).
     let mut outn: i32 = nout
     if sel.is_distinct == 1 {
+        let mut sorted3: i32 = 0
+        if sel.has_order == 1 and sel.order_count > 0 {
+            sorted3 = 1
+        }
         let mut kept: ptr<i32> = null
         let mut kept_cap: i32 = 0
         let mut nkept: i32 = 0
         let mut prev: i32 = 0 - 1
         let mut di: i32 = 0
         while di < nout {
-            if prev >= 0 and t_rows_equal(out[prev], out[di], width) == 1 {
+            let mut dup3: i32 = 0
+            if sorted3 == 1 {
+                if prev >= 0 and t_rows_equal(out[prev], out[di], width) == 1 {
+                    dup3 = 1
+                }
+            } else {
+                let mut j3: i32 = 0
+                while j3 < nkept {
+                    if t_rows_equal(out[kept[j3]], out[di], width) == 1 {
+                        dup3 = 1
+                        break
+                    }
+                    j3 = j3 + 1
+                }
+            }
+            if dup3 == 1 {
                 di = di + 1
                 continue
             }

@@ -12,12 +12,14 @@ Unsupported-syntax filter
 -------------------------
 flow-sqlite implements a deliberate subset of SQL: CREATE/DROP TABLE,
 INSERT/UPDATE/DELETE, SELECT with WHERE / GROUP BY / HAVING / ORDER BY /
-LIMIT, compound SELECTs (UNION/INTERSECT/EXCEPT), CREATE/DROP VIEW, the
-five aggregates (COUNT/SUM/AVG/MIN/MAX), and the operators
-+ - * / = != < <= > >= AND OR. Records that use anything else (CASE, BETWEEN,
-LIKE, IN, EXISTS, subqueries, DISTINCT, scalar functions, ordinal ORDER BY,
-...) are skipped so the corpus exercises only semantics the engine can
-express — every remaining record is expected to match sqlite3 exactly.
+LIMIT (incl. the OFFSET forms), compound SELECTs (UNION/INTERSECT/EXCEPT),
+CREATE/DROP VIEW, table aliases (AS and implicit), COLLATE, the aggregates
+(COUNT/SUM/AVG/MIN/MAX/GROUP_CONCAT), and the operators
++ - * / = != < <= > >= AND OR << >> & |. Records that use anything else
+(REGEXP, TOTAL, ZEROBLEN, RANDOM, FOREIGN KEY/REFERENCES, parenthesized
+FROM join groups, ...) are skipped so the corpus exercises only semantics
+the engine can express — every remaining record is expected to match
+sqlite3 exactly.
 
 Usage: python3 tests/sqllogictest_import.py FILE.test > out.sql
 """
@@ -40,34 +42,25 @@ UNSUPPORTED = [
     # regenerated records may need manual pruning for those.)
     # UNION / INTERSECT / EXCEPT / CREATE VIEW since milestone 8;
     # COUNT(DISTINCT x) since milestone 6; DEFAULT / AUTOINCREMENT / CHECK
-    # constraints since milestone 9 — no longer filtered. FOREIGN KEY /
-    # REFERENCES stay filtered: accepted-but-ignored on both sides, but the
-    # sqllogictest records assume enforcement and would diff wrong.
+    # constraints since milestone 9 — no longer filtered. Table aliases
+    # (FROM t AS a and implicit FROM t a) since milestone 11, COLLATE since
+    # milestone 29, GROUP_CONCAT / QUOTE / the LIMIT offset forms
+    # (LIMIT m, n and LIMIT n OFFSET m) since milestone 36 — no longer
+    # filtered either.
+    # REGEXP: not implemented (the CLI ships it via the shell-only
+    # extension). TOTAL / ZEROBLEN: not implemented.
     r"\bREGEXP\b",
-    r"\bCOLLATE\b",
+    r"\bTOTAL\s*\(", r"\bZEROBLEN\s*\(",
+    # FOREIGN KEY / REFERENCES: flow-sqlite still rejects REFERENCES clauses
+    # at parse time, so records that declare them would error where sqlite3
+    # (foreign_keys=OFF by default) accepts them
     r"\bFOREIGN\s+KEY\b", r"\bREFERENCES\b",
-    r"\bTOTAL\s*\(", r"\bGROUP_CONCAT\s*\(",
-    # scalar functions we don't ship (MIN/MAX with 2+ args are supported)
-    r"\b(?:QUOTE|ZEROBLEN|RANDOM|RANDOMBLOB)",
-    # LIMIT offset form (flow-sqlite parses a single LIMIT value)
-    r"LIMIT\s+\d+\s*,",
-    # table aliases in FROM (flow-sqlite parses table names only): any `AS
-    # name` after the FROM keyword is a table alias, e.g. `FROM t AS a`,
-    # `FROM ( t AS a JOIN u AS b )` — column aliases only occur before FROM
-    r"\bFROM\b[\s\S]*?\bAS\s+\w+",
-    # implicit table aliases: `FROM t a` (space-separated). The second word
-    # must not be a clause keyword, so `FROM t1 JOIN ...` / `FROM t1 CROSS
-    # JOIN ...` (which flow supports) stay in the corpus
-    r"\bFROM\s+\w+\s+"
-    r"(?!WHERE|GROUP|ORDER|HAVING|LIMIT|JOIN|ON|AS|INNER|CROSS|LEFT|RIGHT|"
-    r"NATURAL|FULL|UNION|INTERSECT|EXCEPT|AND|OR|NOT|IS|BETWEEN|LIKE|IN|BY)\w+",
-    # implicit aliases on later joined tables: `FROM a, b c`. The second word
-    # must not be a clause keyword, so plain `FROM a, b WHERE ...` is kept
-    r"\bFROM\b[\s\S]*?,\s*\w+\s+"
-    r"(?!WHERE|GROUP|ORDER|HAVING|LIMIT|JOIN|ON|AS|INNER|CROSS|LEFT|RIGHT|"
-    r"NATURAL|FULL|UNION|INTERSECT|EXCEPT|AND|OR|NOT|IS|BETWEEN|LIKE|IN|BY)\w+",
-    # parenthesized FROM (a joined/subquery source group) is not supported
-    r"\bFROM\s*\(",
+    # RANDOM / RANDOMBLOB: nondeterministic — the values cannot diff
+    r"\bRANDOM\s*\(", r"\bRANDOMBLOB\s*\(",
+    # parenthesized FROM *join groups* (`FROM (t1 JOIN t2)`) are not
+    # supported; a parenthesized subquery (`FROM (SELECT ...)`) IS, so only
+    # the non-SELECT form is dropped
+    r"\bFROM\s*\(\s*(?!SELECT|WITH)",
     # (unary plus IS supported: the parser treats `+ x` as identity, matching
     # SQLite, so those queries are kept and diffed rather than filtered)
 ]

@@ -663,7 +663,10 @@ function p_peek_is_alias(p: ptr<Parser>) -> i32 {
        tok_is_kw(p[0].toks, p[0].pos, "INTERSECT") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "EXCEPT") == 1 or
        tok_is_kw(p[0].toks, p[0].pos, "RETURNING") == 1 or
-       tok_is_kw(p[0].toks, p[0].pos, "AS") == 1 {
+       tok_is_kw(p[0].toks, p[0].pos, "AS") == 1 or
+       tok_is_kw(p[0].toks, p[0].pos, "NOT") == 1 or
+       tok_is_kw(p[0].toks, p[0].pos, "INDEXED") == 1 or
+       tok_is_kw(p[0].toks, p[0].pos, "BY") == 1 {
         return 0
     }
     return 1
@@ -749,6 +752,23 @@ function p_read_from_entry(p: ptr<Parser>, s: ptr<Stmt>, i: i32) -> i32 {
         }
     } elif p_peek_is_alias(p) == 1 {
         if p_read_name(p, s[0].select.from_alias[i].b, 127) == 0 {
+            return 0
+        }
+    }
+    # plan hints: `FROM t NOT INDEXED` and `FROM t INDEXED BY idx` are
+    # accepted-and-ignored (they only influence the plan, never the result,
+    # so ignoring them is observably identical to sqlite)
+    if p_kw(p, "NOT") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and
+       tok_is_kw(p[0].toks, p[0].pos + 1, "INDEXED") == 1 {
+        p_advance(p)
+        p_advance(p)
+    }
+    if p_kw(p, "INDEXED") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and
+       tok_is_kw(p[0].toks, p[0].pos + 1, "BY") == 1 {
+        p_advance(p)
+        p_advance(p)
+        let mut ixnm: NameBuf = NameBuf { b: [] }
+        if p_read_name(p, ixnm.b, 127) == 0 {
             return 0
         }
     }
@@ -2120,6 +2140,28 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
         p[0].arena[node].right = star
         nargs = 1
         p_advance(p)
+    } elif p_kw(p, "ALL") == 1 {
+        # `ALL` is the default aggregate quantifier: accept-and-ignore it
+        # (SQLite treats `AVG(ALL x)` identically to `AVG(x)`)
+        p_advance(p)
+        let a1: i32 = p_parse_expr(p, 0)
+        if p[0].ok == 0 {
+            return 0
+        }
+        p[0].arena[node].right = a1
+        nargs = 1
+        if p_accept_op(p, ",") == 1 {
+            let a2: i32 = p_parse_expr(p, 0)
+            if p[0].ok == 0 {
+                return 0
+            }
+            p[0].arena[node].col = a2
+            nargs = 2
+            if p_accept_op(p, ",") == 1 {
+                p_set_err(p, "too many arguments")
+                return 0
+            }
+        }
     } elif p_kw(p, "DISTINCT") == 1 {
         p_advance(p)   # DISTINCT
         if fnc != FN_GROUP_CONCAT and (fnc < FN_COUNT or fnc > FN_MAX) {

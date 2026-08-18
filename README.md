@@ -449,6 +449,19 @@ stdin from a thread so scripts over the ~64KB pipe buffer (like the 104KB
 Self-checks: 912/912; corpus: 107 scripts, 1 known divergence
 (`66_explain_bytecode.sql`, flow's own opcode names by design).
 
+Milestone 37 (this tag): **import-filter shrink + the mismatches it shook
+out** — `sqllogictest_import.py`'s UNSUPPORTED list was audited against what
+the engine now implements and slimmed (aliases, `FROM (SELECT ...)`
+subqueries, COLLATE, LIMIT-OFFSET, QUOTE, RANDOM, ZEROBLEN, REGEXP no
+longer gate records), letting ~1.8M more sqllogictest records reach the
+corpus; all `slt_*` scripts were regenerated at their slice recipes. The
+widened net surfaced three real engine gaps, all fixed and diff-verified:
+`SELECT DISTINCT` over multi-table joins now dedups (the unsorted full-scan
+fallback was missing from the tree-walker join path), `NOT INDEXED` /
+`INDEXED BY` plan hints are parsed and ignored, and the `ALL` quantifier in
+aggregate calls (`AVG(ALL x)`) is accepted. Corpus: 107 scripts, 1 known
+divergence; self-checks: 912/912.
+
 Milestone 35: **second sqllogictest port** — twenty more sources —
 the classic `select1-5` files plus `random/select`, `random/aggregates`,
 `random/groupby`, and `random/expr` slices — landed as `tests/corpus/74-93`
