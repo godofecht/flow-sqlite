@@ -92,14 +92,14 @@ import sqlite.dynarr {
 }
 import sqlite.idxtree {
     IdxCursor, idx_insert, idx_delete, idx_seek, idx_first, idx_next,
-    idx_cur_valid, idx_cur_key, idx_free_pages,
+    idx_cur_valid, idx_cur_key, idx_cur_rowid, idx_free_pages,
     ikey_put_value, ikey_put_int, ikey_prefix, ikey_rowid_of_entry
 }
 import sqlite.wrbtree {
     WCursor, w_insert, w_delete, w_seek, w_first, w_next, w_cur_valid,
     w_cur_key, w_cur_payload, w_find, w_free_pages, WMAX_KEY
 }import sqlite.vdbe {
-    exec_select_vdbe, exec_select_vdbe_r, vdbe_run_r, compile_select,
+    exec_select_vdbe, exec_select_vdbe_r, exec_select_vdbe_r2, vdbe_run_r, compile_select,
     program_free, vm_free, Program, Vm, Instr,
     OP_INIT, OP_NEXT_ROW, OP_COLUMN, OP_LITERAL, OP_NEG, OP_IF_NOT, OP_IF,
     OP_JUMP, OP_AGG_STEP, OP_AGG_FINAL, OP_GROUP_MATCH, OP_GROUP_FIRST,
@@ -739,8 +739,11 @@ function vacuum_write_all(db: ptr<Database>, nf: ptr<DbFile>) -> i32 {
             if tti >= 0 {
                 let mut r2: i32 = 0
                 while r2 < db[0].tables[tti].row_count {
-                    let mut key: array<u8, 700> = []
-                    let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r2], key, 700)
+                    # key buffer sized for the worst-case index entry (an
+                    # entry must fit one page; the order-preserving text
+                    # encoding can double a value's length)
+                    let mut key: array<u8, 4096> = []
+                    let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r2], key, 4096)
                     let ir2: i32 = idx_insert(nf, rp2, key, klen)
                     if ir2 < 0 {
                         return 1
@@ -1315,8 +1318,11 @@ function reindex_one(db: ptr<Database>, ii: i32) -> i32 {
     let mut newroot: i32 = pager_alloc(f)
     let mut r: i32 = 0
     while r < db[0].tables[tti].row_count {
-        let mut key: array<u8, 700> = []
-        let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r], key, 700)
+        # key buffer sized for the worst-case index entry (an entry must fit
+        # one page; the order-preserving text encoding can double a value's
+        # length)
+        let mut key: array<u8, 4096> = []
+        let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r], key, 4096)
         let ir: i32 = idx_insert(f, newroot, key, klen)
         if ir < 0 {
             db_set_err(db, "index write failed")
@@ -4387,16 +4393,18 @@ function idx_maintain_insert(db: ptr<Database>, ti: i32, ii: i32, row: Row) -> i
         return 0
     }
     let mut f: ptr<DbFile> = db_schema_file(db, db[0].indexes[ii].schema)
-    let mut key: array<u8, 700> = []
-    let klen: i32 = idx_entry_key(db, ii, row, key, 700)
+    # key buffer sized for the worst-case index entry (an entry must fit one
+    # page; the order-preserving text encoding can double a value's length)
+    let mut key: array<u8, 4096> = []
+    let klen: i32 = idx_entry_key(db, ii, row, key, 4096)
     # unique constraint: no existing entry with the same index-column values
     if db[0].indexes[ii].unique == 1 and idx_cols_have_null(db, ii, row) == 0 {
-        let mut pref: array<u8, 700> = []
-        let plen: i32 = idx_cols_key(db, ii, row, pref, 700)
+        let mut pref: array<u8, 4096> = []
+        let plen: i32 = idx_cols_key(db, ii, row, pref, 4096)
         let mut cur: IdxCursor = IdxCursor { stk: [], depth: 0 }
         idx_seek(f, db[0].indexes[ii].rootpage, pref, plen, &cur)
         if idx_cur_valid(&cur) == 1 {
-            let mut ek: array<u8, 700> = []
+            let mut ek: array<u8, 4096> = []
             let mut elen: i32 = 0
             idx_cur_key(f, &cur, ek, 700, &elen)
             if ikey_prefix(ek, elen, pref, plen) == 1 {
@@ -4427,8 +4435,10 @@ function idx_maintain_delete(db: ptr<Database>, ii: i32, row: Row) {
         return
     }
     let mut f: ptr<DbFile> = db_schema_file(db, db[0].indexes[ii].schema)
-    let mut key: array<u8, 700> = []
-    let klen: i32 = idx_entry_key(db, ii, row, key, 700)
+    # key buffer sized for the worst-case index entry (an entry must fit one
+    # page; the order-preserving text encoding can double a value's length)
+    let mut key: array<u8, 4096> = []
+    let klen: i32 = idx_entry_key(db, ii, row, key, 4096)
     idx_delete(f, db[0].indexes[ii].rootpage, key, klen)
 }
 
@@ -4792,14 +4802,14 @@ function find_conflict(db: ptr<Database>, ti: i32, row: Row, ckind: ptr<i32>, ci
                 # b-tree point lookup on the index columns (same probe as
                 # idx_maintain_insert); on a hit, scan for the row index
                 let mut f2: ptr<DbFile> = db_schema_file(db, db[0].indexes[ki].schema)
-                let mut pref: array<u8, 700> = []
-                let plen: i32 = idx_cols_key(db, ki, row, pref, 700)
+                let mut pref: array<u8, 4096> = []
+                let plen: i32 = idx_cols_key(db, ki, row, pref, 4096)
                 let mut cur: IdxCursor = IdxCursor { stk: [], depth: 0 }
                 idx_seek(f2, db[0].indexes[ki].rootpage, pref, plen, &cur)
                 if idx_cur_valid(&cur) == 1 {
-                    let mut ek: array<u8, 700> = []
+                    let mut ek: array<u8, 4096> = []
                     let mut elen: i32 = 0
-                    idx_cur_key(f2, &cur, ek, 700, &elen)
+                    idx_cur_key(f2, &cur, ek, 4096, &elen)
                     if ikey_prefix(ek, elen, pref, plen) == 1 {
                         let mut r3: i32 = 0
                         while r3 < db[0].tables[ti].row_count {
@@ -11805,8 +11815,8 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
     if kv.t == TYPE_NULL {
         return   # col = NULL never matches (the full scan agrees)
     }
-    let mut pref: array<u8, 700> = []
-    let plen: i32 = ikey_put_value(pref, 700, 0, kv)
+    let mut pref: array<u8, 4096> = []
+    let plen: i32 = ikey_put_value(pref, 4096, 0, kv)
     # walk the index from the first entry >= pref, collecting the rowids of
     # entries that start with pref (equal key values, ordered by rowid)
     let mut f: ptr<DbFile> = db_schema_file(db, db[0].indexes[ii].schema)
@@ -11816,9 +11826,9 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
     let mut rids_cap: i32 = 0
     let mut nrids: i32 = 0
     while idx_cur_valid(&cur) == 1 {
-        let mut ek: array<u8, 700> = []
+        let mut ek: array<u8, 4096> = []
         let mut elen: i32 = 0
-        idx_cur_key(f, &cur, ek, 700, &elen)
+        idx_cur_key(f, &cur, ek, 4096, &elen)
         if elen < plen or ikey_prefix(ek, elen, pref, plen) == 0 {
             break
         }
@@ -11858,6 +11868,334 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
         c2 = c2 + 1
     }
     mem_free(rids as ptr<void>)
+}
+
+# ============================================================================
+# Index-ordered scans for ORDER BY / GROUP BY (milestone 42)
+#
+# A secondary index whose leading columns match the ORDER BY / GROUP BY terms
+# (in order, same direction, BINARY collation) can serve the scan itself:
+# walk the index b-tree in key order, map each entry back to a row index, and
+# let the VDBE visit rows in that order — the sort (or the group-key sort)
+# becomes unnecessary, exactly like sqlite's "SCAN ... USING INDEX ... FOR
+# ORDER BY / GROUP BY" plans.
+# ============================================================================
+
+# does column `col` of table `ti` hold BOTH INTEGER and REAL values? The
+# index key encoding tags INT < REAL, but v_compare (like sqlite) orders the
+# two numerically, so an index-ordered scan would diverge from the ORDER BY
+# comparator on mixed columns. TEXT-affinity columns are always safe (values
+# are stored as text); every other affinity can hold both.
+function col_has_mixed_numeric(db: ptr<Database>, ti: i32, col: i32) -> i32 {
+    let tbl: ptr<Table> = &db[0].tables[ti]
+    let mut has_int: i32 = 0
+    let mut has_real: i32 = 0
+    let mut r: i32 = 0
+    while r < tbl[0].row_count {
+        let v: Value = tbl[0].rows[r].cells[col]
+        if v.t == TYPE_INTEGER {
+            has_int = 1
+        } elif v.t == TYPE_REAL {
+            has_real = 1
+        }
+        if has_int == 1 and has_real == 1 {
+            return 1
+        }
+        r = r + 1
+    }
+    return 0
+}
+
+# is the term expression a plain resolved column reference with the given
+# index column, BINARY collation (term and column), and a type-safe column?
+function idx_term_matches(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, eidx: i32, col: i32) -> i32 {
+    let e: Expr = p[0].arena[eidx]
+    if e.kind != EX_COLUMN or e.col != col {
+        return 0
+    }
+    let mut tcoll: i32 = e.coll
+    if tcoll == 0 {
+        tcoll = e.ccoll
+    }
+    if tcoll != COLL_BINARY or db[0].tables[ti].cols[col].coll != COLL_BINARY {
+        return 0
+    }
+    if db[0].tables[ti].cols[col].aff != AFF_TEXT and col_has_mixed_numeric(db, ti, col) == 1 {
+        return 0
+    }
+    return 1
+}
+
+# mark resolved column indices referenced by an expression tree in `seen`
+# (EX_COLUMN with ti == 0; correlated outer refs carry ti < 0 and are not
+# table columns)
+function mark_expr_cols(p: ptr<Parser>, eidx: i32, seen: ptr<i32>) {
+    if eidx < 0 {
+        return
+    }
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_COLUMN and e.ti == 0 and e.col >= 0 {
+        seen[e.col] = 1
+        return
+    }
+    mark_expr_cols(p, e.left, seen)
+    mark_expr_cols(p, e.right, seen)
+    mark_expr_cols(p, e.col, seen)
+    mark_expr_cols(p, e.more, seen)
+    mark_expr_cols(p, e.filter_expr, seen)
+}
+
+# resolved counterpart of qp_covering: is every column the SELECT references
+# (select list incl. stars, WHERE, GROUP BY, HAVING, ORDER BY) among the
+# index's columns? The planner prefers covering indexes like sqlite's cost
+# model (SELECT a, b FROM t ORDER BY a with t_a and t_ab scans t_ab, not
+# t_a — the covering index decides the tie order).
+function idx_covering(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, ix: Index) -> i32 {
+    let tbl: ptr<Table> = &db[0].tables[ti]
+    let mut seen: ptr<i32> = i32arr_alloc(tbl[0].col_count + 1)
+    let mut z: i32 = 0
+    while z <= tbl[0].col_count {
+        seen[z] = 0
+        z = z + 1
+    }
+    let mut cc: i32 = 0
+    while cc < sel.col_count {
+        if sel.cols[cc].is_star == 1 {
+            let mut a: i32 = 0
+            while a < tbl[0].col_count {
+                seen[a] = 1
+                a = a + 1
+            }
+        } else {
+            mark_expr_cols(p, sel.cols[cc].expr, seen)
+        }
+        cc = cc + 1
+    }
+    if sel.has_where == 1 {
+        mark_expr_cols(p, sel.where_expr, seen)
+    }
+    if sel.has_group == 1 {
+        let mut g: i32 = 0
+        while g < sel.group_count {
+            mark_expr_cols(p, sel.group_exprs[g], seen)
+            g = g + 1
+        }
+    }
+    if sel.has_having == 1 {
+        mark_expr_cols(p, sel.having_expr, seen)
+    }
+    if sel.has_order == 1 {
+        let mut o: i32 = 0
+        while o < sel.order_count {
+            mark_expr_cols(p, sel.order_exprs[o], seen)
+            o = o + 1
+        }
+    }
+    let mut cov: i32 = 1
+    let mut a2: i32 = 0
+    while a2 < tbl[0].col_count {
+        if seen[a2] == 1 {
+            # the INTEGER PRIMARY KEY alias is the rowid, stored in every
+            # index entry — sqlite counts it as covered (SELECT p, q FROM w
+            # ORDER BY q with only w_q(q) is COVERING)
+            if tbl[0].cols[a2].pk_rowid == 1 {
+                a2 = a2 + 1
+                continue
+            }
+            let mut inix: i32 = 0
+            let mut t2: i32 = 0
+            while t2 < ix.col_count {
+                if ix.cols[t2] == a2 {
+                    inix = 1
+                    break
+                }
+                t2 = t2 + 1
+            }
+            if inix == 0 {
+                cov = 0
+                break
+            }
+        }
+        a2 = a2 + 1
+    }
+    mem_free(seen as ptr<void>)
+    return cov
+}
+
+# scan all non-temp indexes of sel's single FROM table for one whose first
+# `n` columns of `list` match, all same direction (has_descs/descs carry the
+# per-term ASC/DESC; GROUP BY terms are all ASC), BINARY-collated and type-
+# safe. Fills best/best_dir; among candidates, covering indexes win, then
+# the narrowest (sqlite's cost model: SELECT a, b FROM t ORDER BY a with
+# t_a and t_ab scans the covering t_ab; SELECT * scans the narrower t_a).
+function idx_find_ix(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, n: i32, list: ptr<i32>, has_descs: i32, descs: ptr<i32>, best: ptr<i32>, best_dir: ptr<i32>) {
+    if n < 1 {
+        return
+    }
+    let mut best_cov: i32 = 0 - 1
+    let mut k: i32 = 0
+    while k < db[0].index_count {
+        let ix: Index = db[0].indexes[k]
+        if ix.temp == 1 or ix.rootpage == 0 or ix.col_count < n {
+            k = k + 1
+            continue
+        }
+        if buf_eq_ci(ix.table.b, sel.from_tables[0].b) == 0 {
+            k = k + 1
+            continue
+        }
+        let mut dir: i32 = 0 - 1   # -1 = unset, else the shared direction
+        let mut ok: i32 = 1
+        let mut t: i32 = 0
+        while t < n {
+            if idx_term_matches(db, p, sel, ti, list[t], ix.cols[t]) == 0 {
+                ok = 0
+                break
+            }
+            let mut d: i32 = 0
+            if has_descs == 1 and descs[t] != 0 {
+                d = 1
+            }
+            if dir < 0 {
+                dir = d
+            } elif dir != d {
+                ok = 0
+                break
+            }
+            t = t + 1
+        }
+        if ok == 1 and dir >= 0 {
+            let cov: i32 = idx_covering(db, p, sel, ti, ix)
+            if best[0] < 0 or cov > best_cov or (cov == best_cov and ix.col_count < db[0].indexes[best[0]].col_count) {
+                best[0] = k
+                best_dir[0] = dir
+                best_cov = cov
+            }
+        }
+        k = k + 1
+    }
+}
+
+# Try to satisfy ORDER BY (primary) / GROUP BY (secondary) from an index
+# scan instead of a sort. Fills restr[0..nrestr) with row indices in index-
+# key order (reversed for an all-DESC ORDER BY, which sqlite satisfies with
+# a backwards index scan) and sets *ordered (bit 1 = ORDER BY terms, bit 2 =
+# GROUP BY keys, both already ordered by the scan). Returns 1 when an index
+# plan was chosen (the caller skips the corresponding sorts); 0 keeps the
+# full scan + sort. Only runs on single-table, non-temp, non-WITHOUT ROWID
+# queries whose scan is otherwise unrestricted (nrestr == 0): temp tables
+# have no b-tree, WR entries end in the PK key instead of a rowid, and an
+# existing WHERE index lookup already fixes the scan order.
+function idx_order_plan(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, restr: ptr<ptr<i32> >, restr_cap: ptr<i32>, nrestr: ptr<i32>, ordered: ptr<i32>) -> i32 {
+    ordered[0] = 0
+    nrestr[0] = 0
+    if ti < 0 or sel.has_from == 0 or sel.from_count != 1 {
+        return 0
+    }
+    if sel.has_order == 0 and sel.has_group == 0 {
+        return 0
+    }
+    let tbl: ptr<Table> = &db[0].tables[ti]
+    if tbl[0].temp == 1 or tbl[0].wr == 1 or db[0].index_count == 0 {
+        return 0
+    }
+    # ORDER BY wins the scan (it fixes the output order); when no index
+    # satisfies it, a GROUP BY index still serves the scan (groups created in
+    # key order, output re-sorted for ORDER BY as needed)
+    let mut best: i32 = 0 - 1
+    let mut best_dir: i32 = 0   # 0 = forward walk, 1 = reversed (all-DESC)
+    let mut ord_found: i32 = 0
+    if sel.has_order == 1 and sel.order_count >= 1 {
+        idx_find_ix(db, p, sel, ti, sel.order_count, sel.order_exprs, 1, sel.order_descs, &best, &best_dir)
+        if best >= 0 {
+            ord_found = 1
+        }
+    }
+    if best < 0 and sel.has_group == 1 and sel.group_count >= 1 {
+        idx_find_ix(db, p, sel, ti, sel.group_count, sel.group_exprs, 0, null, &best, &best_dir)
+    }
+    if best < 0 {
+        return 0
+    }
+    if ord_found == 1 {
+        ordered[0] = ordered[0] | 1
+    }
+    # GROUP BY keys: satisfied by the chosen index when they prefix-match it
+    if sel.has_group == 1 {
+        let mut gok: i32 = 1
+        let mut g: i32 = 0
+        while g < sel.group_count {
+            if g >= db[0].indexes[best].col_count {
+                gok = 0
+                break
+            }
+            if idx_term_matches(db, p, sel, ti, sel.group_exprs[g], db[0].indexes[best].cols[g]) == 0 {
+                gok = 0
+                break
+            }
+            g = g + 1
+        }
+        if gok == 1 {
+            ordered[0] = ordered[0] | 2
+        }
+    }
+    # walk the chosen index in key order, collecting rowids, then map them
+    # back to row indices (rows are sorted by rowid: binary search). The
+    # restr list is the scan order, so the WHERE filter (applied per row
+    # inside the VDBE loop) preserves it.
+    let ix2: Index = db[0].indexes[best]
+    let mut f: ptr<DbFile> = db_schema_file(db, ix2.schema)
+    let mut cur: IdxCursor = IdxCursor { stk: [], depth: 0 }
+    idx_first(f, ix2.rootpage, &cur)
+    let mut rids: ptr<i64> = null
+    let mut rids_cap: i32 = 0
+    let mut nrids: i32 = 0
+    while idx_cur_valid(&cur) == 1 {
+        i64arr_grow(&rids, &rids_cap, nrids + 1)
+        idx_cur_rowid(f, &cur, &rids[nrids])
+        nrids = nrids + 1
+        idx_next(f, &cur)
+    }
+    let mut c2: i32 = 0
+    while c2 < nrids {
+        let mut lo: i32 = 0
+        let mut hi: i32 = tbl[0].row_count - 1
+        let mut ridx: i32 = 0 - 1
+        while lo <= hi {
+            let mid: i32 = (lo + hi) / 2
+            let mrid: i64 = tbl[0].rows[mid].rowid
+            if mrid == rids[c2] {
+                ridx = mid
+                break
+            }
+            if mrid < rids[c2] {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        if ridx >= 0 {
+            i32arr_grow(restr, restr_cap, nrestr[0] + 1)
+            restr[0][nrestr[0]] = ridx
+            nrestr[0] = nrestr[0] + 1
+        }
+        c2 = c2 + 1
+    }
+    mem_free(rids as ptr<void>)
+    if best_dir == 1 {
+        # all-DESC ORDER BY: reverse the walk — the scan then visits rows in
+        # (key DESC, rowid DESC), exactly sqlite's backwards index scan
+        let mut a: i32 = 0
+        let mut b2: i32 = nrestr[0] - 1
+        while a < b2 {
+            let tmp: i32 = restr[0][a]
+            restr[0][a] = restr[0][b2]
+            restr[0][b2] = tmp
+            a = a + 1
+            b2 = b2 - 1
+        }
+    }
+    return 1
 }
 
 # ============================================================================
@@ -13731,10 +14069,19 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
     let mut restr_cap: i32 = 0
     let mut nrestr: i32 = 0
     idx_restrict(db, p, sel, ti, &restr, &restr_cap, &nrestr)
+    # planner (milestone 42): when the WHERE has no index restriction, a
+    # secondary index can serve ORDER BY / GROUP BY directly — the scan
+    # visits rows in index-key order and the sort is skipped. Only kicks in
+    # when the scan is otherwise unrestricted; the WHERE filter still runs
+    # per row inside the VDBE loop, so the restricted scan is equivalent.
+    let mut ordered: i32 = 0
+    if nrestr == 0 {
+        idx_order_plan(db, p, sel, ti, &restr, &restr_cap, &nrestr, &ordered)
+    }
     if mode == 1 {
-        rc = exec_select_vdbe_r(db, p, sel, res, nres, restr, nrestr)
+        rc = exec_select_vdbe_r2(db, p, sel, res, nres, restr, nrestr, ordered)
     } else {
-        rc = exec_select_vdbe_r(db, p, sel, &scratch, &nr, restr, nrestr)
+        rc = exec_select_vdbe_r2(db, p, sel, &scratch, &nr, restr, nrestr, ordered)
         if rc == 0 {
             print_result(db, sel, tis, ntis, bases, &scratch, nr)
         }
@@ -13832,6 +14179,242 @@ function qp_search_ix(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
 
 # resolve a FROM entry to a table index, honoring its schema qualifier
 # (SCHEMA_ATTACH entries resolve the raw name against the attached list)
+# mark the columns referenced by an expression (matched BY NAME against the
+# single FROM table, like the other structural planner code) in `seen`
+function qp_mark_cols(p: ptr<Parser>, eidx: i32, tbl: ptr<Table>, seen: ptr<i32>) {
+    if eidx < 0 {
+        return
+    }
+    let e: Expr = p[0].arena[eidx]
+    if e.kind == EX_COLUMN and e.ti == 0 {
+        let mut ci: i32 = 0 - 1
+        let mut j: i32 = 0
+        while j < tbl[0].col_count {
+            if buf_eq_ci(e.colname.b, tbl[0].cols[j].name.b) == 1 {
+                ci = j
+                break
+            }
+            j = j + 1
+        }
+        if ci >= 0 {
+            seen[ci] = 1
+        }
+        return
+    }
+    qp_mark_cols(p, e.left, tbl, seen)
+    qp_mark_cols(p, e.right, tbl, seen)
+    qp_mark_cols(p, e.col, tbl, seen)
+    qp_mark_cols(p, e.more, tbl, seen)
+    qp_mark_cols(p, e.filter_expr, tbl, seen)
+}
+
+# is the chosen index covering — every column the SELECT references (select
+# list incl. stars, WHERE, GROUP BY, HAVING, ORDER BY) is among its columns?
+# (EXPLAIN QUERY PLAN's "USING COVERING INDEX" vs "USING INDEX".)
+function qp_covering(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, ix: Index) -> i32 {
+    let tbl: ptr<Table> = &db[0].tables[ti]
+    let mut seen: ptr<i32> = i32arr_alloc(tbl[0].col_count + 1)
+    let mut z: i32 = 0
+    while z <= tbl[0].col_count {
+        seen[z] = 0
+        z = z + 1
+    }
+    let mut cc: i32 = 0
+    while cc < sel.col_count {
+        if sel.cols[cc].is_star == 1 {
+            let mut a: i32 = 0
+            while a < tbl[0].col_count {
+                seen[a] = 1
+                a = a + 1
+            }
+        } else {
+            qp_mark_cols(p, sel.cols[cc].expr, tbl, seen)
+        }
+        cc = cc + 1
+    }
+    if sel.has_where == 1 {
+        qp_mark_cols(p, sel.where_expr, tbl, seen)
+    }
+    if sel.has_group == 1 {
+        let mut g: i32 = 0
+        while g < sel.group_count {
+            qp_mark_cols(p, sel.group_exprs[g], tbl, seen)
+            g = g + 1
+        }
+    }
+    if sel.has_having == 1 {
+        qp_mark_cols(p, sel.having_expr, tbl, seen)
+    }
+    if sel.has_order == 1 {
+        let mut o: i32 = 0
+        while o < sel.order_count {
+            qp_mark_cols(p, sel.order_exprs[o], tbl, seen)
+            o = o + 1
+        }
+    }
+    let mut cov: i32 = 1
+    let mut a2: i32 = 0
+    while a2 < tbl[0].col_count {
+        if seen[a2] == 1 {
+            # the INTEGER PRIMARY KEY alias is the rowid, stored in every
+            # index entry — sqlite counts it as covered
+            if tbl[0].cols[a2].pk_rowid == 1 {
+                a2 = a2 + 1
+                continue
+            }
+            let mut inix: i32 = 0
+            let mut t2: i32 = 0
+            while t2 < ix.col_count {
+                if ix.cols[t2] == a2 {
+                    inix = 1
+                    break
+                }
+                t2 = t2 + 1
+            }
+            if inix == 0 {
+                cov = 0
+                break
+            }
+        }
+        a2 = a2 + 1
+    }
+    mem_free(seen as ptr<void>)
+    return cov
+}
+
+# structural term-list check: do the first `n` terms of `list` (descs in
+# `descs` when has_descs, else all ASC) match index ix's leading columns BY
+# NAME, all same direction, BINARY collation, type-safe? dir receives the
+# shared direction (0 = ASC/forward, 1 = DESC/reversed).
+function qp_terms_match_ix(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, ix: Index, n: i32, list: ptr<i32>, has_descs: i32, descs: ptr<i32>, dir: ptr<i32>) -> i32 {
+    if ix.col_count < n or n < 1 {
+        return 0
+    }
+    let tbl: ptr<Table> = &db[0].tables[ti]
+    let mut d0: i32 = 0 - 1
+    let mut t: i32 = 0
+    while t < n {
+        let e: Expr = p[0].arena[list[t]]
+        if e.kind != EX_COLUMN or e.ti != 0 {
+            return 0
+        }
+        let mut ci: i32 = 0 - 1
+        let mut j: i32 = 0
+        while j < tbl[0].col_count {
+            if buf_eq_ci(e.colname.b, tbl[0].cols[j].name.b) == 1 {
+                ci = j
+                break
+            }
+            j = j + 1
+        }
+        if ci < 0 or ci != ix.cols[t] {
+            return 0
+        }
+        # effective collation: an explicit COLLATE wins, else the column's
+        # declared collation (EX_COLUMN.ccoll is only stamped by resolution,
+        # which the structural planner never runs — look it up on the table)
+        let mut tcoll: i32 = e.coll
+        if tcoll == 0 {
+            tcoll = tbl[0].cols[ci].coll
+        }
+        if tcoll != COLL_BINARY or tbl[0].cols[ci].coll != COLL_BINARY {
+            return 0
+        }
+        if tbl[0].cols[ci].aff != AFF_TEXT and col_has_mixed_numeric(db, ti, ci) == 1 {
+            return 0
+        }
+        let mut d: i32 = 0
+        if has_descs == 1 and descs[t] != 0 {
+            d = 1
+        }
+        if d0 < 0 {
+            d0 = d
+        } elif d0 != d {
+            return 0
+        }
+        t = t + 1
+    }
+    dir[0] = d0
+    return 1
+}
+
+# structural index-order detection for EXPLAIN QUERY PLAN: the index whose
+# leading columns match ORDER BY (precedence) else GROUP BY, by NAME — the
+# structural planner never resolves EX_COLUMN.col. Fills ixname + covering;
+# ord_sat / grp_sat say which clause the chosen scan satisfies, so the caller
+# can suppress the corresponding "USE TEMP B-TREE" rows. Returns 1 when an
+# index serves the scan (the FROM row then reads SCAN ... USING INDEX).
+function qp_order_plan(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i32, ixname: ptr<u8>, covering: ptr<i32>, ord_sat: ptr<i32>, grp_sat: ptr<i32>) -> i32 {
+    ord_sat[0] = 0
+    grp_sat[0] = 0
+    covering[0] = 0
+    if ti < 0 or sel.has_from == 0 or sel.from_count != 1 {
+        return 0
+    }
+    if sel.has_order == 0 and sel.has_group == 0 {
+        return 0
+    }
+    let tbl: ptr<Table> = &db[0].tables[ti]
+    if tbl[0].temp == 1 or tbl[0].wr == 1 or db[0].index_count == 0 {
+        return 0
+    }
+    let mut best: i32 = 0 - 1
+    let mut best_cov: i32 = 0 - 1
+    let mut dir: i32 = 0
+    if sel.has_order == 1 and sel.order_count >= 1 {
+        let mut k: i32 = 0
+        while k < db[0].index_count {
+            let ix: Index = db[0].indexes[k]
+            if ix.temp == 1 or ix.rootpage == 0 or buf_eq_ci(ix.table.b, sel.from_tables[0].b) == 0 {
+                k = k + 1
+                continue
+            }
+            if qp_terms_match_ix(db, p, sel, ti, ix, sel.order_count, sel.order_exprs, 1, sel.order_descs, &dir) == 1 {
+                let cov: i32 = qp_covering(db, p, sel, ti, ix)
+                if best < 0 or cov > best_cov or (cov == best_cov and ix.col_count < db[0].indexes[best].col_count) {
+                    best = k
+                    best_cov = cov
+                }
+            }
+            k = k + 1
+        }
+        if best >= 0 {
+            ord_sat[0] = 1
+        }
+    }
+    if best < 0 and sel.has_group == 1 and sel.group_count >= 1 {
+        let mut k2: i32 = 0
+        while k2 < db[0].index_count {
+            let ix2: Index = db[0].indexes[k2]
+            if ix2.temp == 1 or ix2.rootpage == 0 or buf_eq_ci(ix2.table.b, sel.from_tables[0].b) == 0 {
+                k2 = k2 + 1
+                continue
+            }
+            if qp_terms_match_ix(db, p, sel, ti, ix2, sel.group_count, sel.group_exprs, 0, null, &dir) == 1 {
+                let cov2: i32 = qp_covering(db, p, sel, ti, ix2)
+                if best < 0 or cov2 > best_cov or (cov2 == best_cov and ix2.col_count < db[0].indexes[best].col_count) {
+                    best = k2
+                    best_cov = cov2
+                }
+            }
+            k2 = k2 + 1
+        }
+    }
+    if best < 0 {
+        return 0
+    }
+    if sel.has_group == 1 {
+        # group keys satisfied when they prefix-match the chosen index
+        let mut dir2: i32 = 0
+        if qp_terms_match_ix(db, p, sel, ti, db[0].indexes[best], sel.group_count, sel.group_exprs, 0, null, &dir2) == 1 {
+            grp_sat[0] = 1
+        }
+    }
+    covering[0] = qp_covering(db, p, sel, ti, db[0].indexes[best])
+    buf_copy(ixname, 127, db[0].indexes[best].name.b, buf_len(db[0].indexes[best].name.b))
+    return 1
+}
+
 function qp_from_ti(db: ptr<Database>, sel: SelectStmt, f: i32) -> i32 {
     let sc: i32 = sel.from_schema[f]
     if sc == SCHEMA_ATTACH {
@@ -13867,7 +14450,22 @@ function qp_from_entry(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, f: i3
             let cls: string = colname
             detail = "SEARCH " + nms + " USING INDEX " + ixs + " (" + cls + "=?)"
         } else {
-            detail = "SCAN " + nms
+            # index-ordered scan (milestone 42): ORDER BY / GROUP BY satisfied
+            # by a secondary index — the FROM row shows the index like sqlite
+            let mut oix: array<u8, 128> = []
+            let mut ocov: i32 = 0
+            let mut osat: i32 = 0
+            let mut gsat: i32 = 0
+            if qp_order_plan(db, p, sel, ti, oix, &ocov, &osat, &gsat) == 1 {
+                let ois: string = oix
+                if ocov == 1 {
+                    detail = "SCAN " + nms + " USING COVERING INDEX " + ois
+                } else {
+                    detail = "SCAN " + nms + " USING INDEX " + ois
+                }
+            } else {
+                detail = "SCAN " + nms
+            }
         }
     }
     let fid: i32 = nid[0]
@@ -13948,7 +14546,20 @@ function qp_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, b: ptr<Re
         }
         f = f + 1
     }
-    if sel.has_group == 1 {
+    # an index-ordered scan (milestone 42) suppresses the sort rows for the
+    # clauses it satisfies — sqlite reports SCAN ... USING INDEX instead
+    let mut oix: array<u8, 128> = []
+    let mut ocov: i32 = 0
+    let mut osat: i32 = 0
+    let mut gsat: i32 = 0
+    let mut oplan: i32 = 0
+    if sel.from_count == 1 {
+        let oti: i32 = qp_from_ti(db, sel, 0)
+        if oti >= 0 {
+            oplan = qp_order_plan(db, p, sel, oti, oix, &ocov, &osat, &gsat)
+        }
+    }
+    if sel.has_group == 1 and (oplan == 0 or gsat == 0) {
         let gid: i32 = nid[0]
         nid[0] = nid[0] + 1
         qp_add_row(b, n, gid, parent, "USE TEMP B-TREE FOR GROUP BY")
@@ -13958,7 +14569,7 @@ function qp_select(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, b: ptr<Re
         nid[0] = nid[0] + 1
         qp_add_row(b, n, did, parent, "USE TEMP B-TREE FOR DISTINCT")
     }
-    if sel.has_order == 1 {
+    if sel.has_order == 1 and (oplan == 0 or osat == 0) {
         let orid: i32 = nid[0]
         nid[0] = nid[0] + 1
         qp_add_row(b, n, orid, parent, "USE TEMP B-TREE FOR ORDER BY")

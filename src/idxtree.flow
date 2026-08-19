@@ -10,8 +10,9 @@
 #   NULL  -> 0x00
 #   INT   -> 0x01 + 8-byte two's-complement BE with the high bit flipped
 #   REAL  -> 0x02 + IEEE-754 BE with the standard float-to-sortable transform
-#   TEXT  -> 0x03 + varint(len) + bytes + 0x00   (trailing 0x00 so no key is
-#            a prefix of another)
+#   TEXT  -> 0x03 + escaped bytes + 0x00 0x01   (memcomparable: 0x00 -> 0x00
+#            0xFF, 0xFF -> 0xFF 0x00, others raw; the 0x00 0x01 terminator
+#            makes the encoding prefix-free and lexicographic)
 #   BLOB  -> 0x04 + varint(len) + bytes + 0x00   (engine stores none yet)
 # The rowid is appended as a final INT column, so every entry key is unique
 # and entries with equal index-column values sort by rowid (like SQLite).
@@ -169,19 +170,37 @@ export function ikey_put_real(dst: ptr<u8>, cap: i32, pos: i32, v: f64) -> i32 {
 export function ikey_put_text(dst: ptr<u8>, cap: i32, pos: i32, txt: ptr<u8>, len: i32) -> i32 {
     # capacity first, like ikey_put_int/ikey_put_real: on overflow return pos
     # unchanged so the caller's key isn't silently corrupted
-    if pos + 1 + 10 + len > cap {
+    if pos + 2 * len + 3 > cap {
         return pos
     }
+    # order-preserving, prefix-free encoding (memcomparable, like LevelDB's
+    # strings): 0x00 -> 0x00 0xFF, 0xFF -> 0xFF 0x00, all other bytes raw,
+    # then the 0x00 0x01 terminator. The encoding is injective and prefix-
+    # free, and memcmp(enc(a), enc(b)) < 0 iff a < b lexicographically — the
+    # old length-first varint encoding sorted by (length, bytes), which
+    # broke text range scans and made indexes useless for ORDER BY/GROUP BY.
     dst[pos] = 3
     let mut p: i32 = pos + 1
-    p = p + put_varint(dst + p, len as u64)
     let mut j: i32 = 0
     while j < len {
-        dst[p + j] = txt[j]
+        let b: i32 = txt[j] as i32
+        if b == 0 {
+            dst[p] = 0
+            dst[p + 1] = 255
+            p = p + 2
+        } elif b == 255 {
+            dst[p] = 255
+            dst[p + 1] = 0
+            p = p + 2
+        } else {
+            dst[p] = b as u8
+            p = p + 1
+        }
         j = j + 1
     }
-    dst[p + len] = 0   # terminator: no key is a prefix of another
-    return p + len + 1
+    dst[p] = 0
+    dst[p + 1] = 1
+    return p + 2
 }
 
 export function ikey_put_value(dst: ptr<u8>, cap: i32, pos: i32, v: Value) -> i32 {
@@ -1134,6 +1153,19 @@ export function idx_next(db: ptr<DbFile>, cur: ptr<IdxCursor>) -> i32 {
         cur[0].stk[cur[0].depth - 1].cell = f.cell + 1
     }
     return idx_advance(db, cur)
+}
+
+# decode the rowid at the END of the current entry's key directly from the
+# leaf cell (no full-key copy, so values of any length work — a copied key
+# would be truncated at the buffer cap and the rowid sits past the truncation
+# point)
+export function idx_cur_rowid(db: ptr<DbFile>, cur: ptr<IdxCursor>, rid: ptr<i64>) {
+    let f: IFrame = cur[0].stk[cur[0].depth - 1]
+    let pg: ptr<u8> = pager_get(db, f.pg)
+    let oi: i32 = i_ptr(pg, 0, 8, f.cell)
+    let mut pl: u64 = 0
+    let mut pos: i32 = oi + get_varint(pg + oi, &pl)
+    rid[0] = ikey_rowid_of_entry(pg + pos, pl as i32)
 }
 
 # copy the current entry's full key into dst; len receives its length

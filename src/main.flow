@@ -2981,6 +2981,54 @@ function main() -> i32 {
     pass = pass + run_check_err(dbp, "EXPLAIN;", "explain bare error")
     total = total + 1
     pass = pass + run_check_err(dbp, "EXPLAIN QUERY PLAN;", "explain qp bare error")
+
+    # ---- index-ordered scans for ORDER BY / GROUP BY (milestone 42) ----
+    # a secondary index whose leading columns match the ORDER BY / GROUP BY
+    # terms serves the scan itself — the sort (or group-key sort) is skipped
+    # and EXPLAIN QUERY PLAN shows the index, exactly like sqlite
+    db_exec(dbp, "CREATE INDEX ex_t_b ON ex_t(b);")
+    db_exec(dbp, "INSERT INTO ex_t VALUES (1,'a'),(3,'z'),(2,'m'),(1,'b'),(2,'a');")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT * FROM ex_t ORDER BY b", 0, 3, "SCAN ex_t USING INDEX ex_t_b", "m42 qp order index")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT b, count(*) FROM ex_t GROUP BY b", 0, 3, "SCAN ex_t USING COVERING INDEX ex_t_b", "m42 qp group covering")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT a, b FROM ex_t ORDER BY a", 0, 3, "SCAN ex_t USING INDEX ex_t_a", "m42 qp order noncovering")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT * FROM ex_t ORDER BY b DESC", 0, 3, "SCAN ex_t USING INDEX ex_t_b", "m42 qp order desc")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT * FROM ex_t ORDER BY a, b", 1, 3, "USE TEMP B-TREE FOR ORDER BY", "m42 qp sort fallback")
+    # result order now comes from the index walk (ties in index order, NULLs
+    # first on ASC / last on DESC) — verified differentially against sqlite
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM ex_t ORDER BY b LIMIT 1", "a", "m42 order asc first")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM ex_t ORDER BY b DESC LIMIT 1", "z", "m42 order desc first")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT a FROM ex_t ORDER BY a, b LIMIT 1", "1", "m42 order tie")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM ex_t GROUP BY b ORDER BY b LIMIT 1", "a", "m42 group order")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM ex_t GROUP BY b ORDER BY b LIMIT 1", 2, "m42 group count tie")
+    # temp tables have no index b-tree: the planner falls back to the sort
+    db_exec(dbp, "CREATE TEMP TABLE ex_tt(a INTEGER, b TEXT);")
+    db_exec(dbp, "CREATE INDEX ex_tt_b ON ex_tt(b);")
+    db_exec(dbp, "INSERT INTO ex_tt VALUES (1,'y'),(2,'x');")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT * FROM ex_tt ORDER BY b", 1, 3, "USE TEMP B-TREE FOR ORDER BY", "m42 qp temp no index")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT b FROM ex_tt ORDER BY b LIMIT 1", "x", "m42 temp sort")
+    db_exec(dbp, "DROP TABLE ex_tt;")
+    # mixed INT/REAL columns must NOT use the index (byte order would diverge
+    # from the numeric ORDER BY comparator): the sort stays correct
+    db_exec(dbp, "CREATE TABLE ex_mx(a INTEGER);")
+    db_exec(dbp, "CREATE INDEX ex_mx_a ON ex_mx(a);")
+    db_exec(dbp, "INSERT INTO ex_mx VALUES (5),(1.5),(3),(2.5);")
+    total = total + 1
+    pass = pass + run_check_explain(dbp, "EXPLAIN QUERY PLAN SELECT a FROM ex_mx ORDER BY a", 1, 3, "USE TEMP B-TREE FOR ORDER BY", "m42 qp mixed numeric sort")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT CAST(a AS TEXT) FROM ex_mx ORDER BY a LIMIT 1", "1.5", "m42 mixed numeric sort")
+    db_exec(dbp, "DROP TABLE ex_mx;")
     db_exec(dbp, "DROP TABLE ex_t;")
 
     # ---- COLLATE collations (milestone 29) ----

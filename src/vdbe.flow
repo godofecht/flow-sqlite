@@ -311,6 +311,9 @@ export struct Vm {
     dist_caps: ptr<i32>,
     dist_cnt: ptr<i32>,
     dist_meta_cap: i32,
+    ordered: i32,       # planner flag (milestone 42): bit 1 = scan is already in
+                        # ORDER BY order (skip the sort); bit 2 = scan is in
+                        # GROUP BY key order (skip the group-key sort)
     raise_kind: i32     # RAISE_* when a trigger-body RAISE() evaluated
     raise_msg: array<u8, 128>   # optional RAISE(..., 'message') text
 }
@@ -1778,8 +1781,11 @@ function vm_sort(vm: ptr<Vm>, descs: ptr<i32>, colls: ptr<i32>, nkeys: i32) {
 # with result rows. Only scalar fields are reset, so a program + VM can be
 # executed repeatedly (sqlite3_prepare + sqlite3_step semantics). restr is an
 # optional list of row indices (from an index lookup) that the scan visits
-# instead of the whole table — NULL/0 for a full scan.
-export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<ResultBuf>, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32) -> i32 {
+# instead of the whole table — NULL/0 for a full scan. ordered is the planner
+# flag (bit 1 = scan already in ORDER BY order, bit 2 = in GROUP BY key
+# order): the corresponding sorts are skipped, since the scan ran in index
+# order (milestone 42).
+export function vdbe_run_r2(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<ResultBuf>, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32, ordered: i32) -> i32 {
     nres[0] = 0
     vm[0].pc = 0
     vm[0].sp = 0
@@ -1793,6 +1799,7 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
     vm[0].mcnt = 0
     vm[0].mcur = 0
     vm[0].rpos = 0 - 1
+    vm[0].ordered = ordered
     vm[0].nrestrict = nrestr
     vm[0].stride = prog[0].nkeys
     if vm[0].stride < 1 {
@@ -2089,23 +2096,27 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
             group_first(vm)
             if prog[0].is_grouped == 1 {
                 # sqlite3 emits GROUP BY rows in group-key order (NULLs first):
-                # sort the group indices by their stored key values
+                # sort the group indices by their stored key values — unless
+                # the planner ran the scan in index order (ordered bit 2), in
+                # which case groups were first seen in key order already
                 i32arr_grow(&vm[0].gperm, &vm[0].gperm_cap, vm[0].ngroups + 1)
                 let mut gi: i32 = 0
                 while gi < vm[0].ngroups {
                     vm[0].gperm[gi] = gi
                     gi = gi + 1
                 }
-                let mut a: i32 = 1
-                while a < vm[0].ngroups {
-                    let key: i32 = vm[0].gperm[a]
-                    let mut b: i32 = a
-                    while b > 0 and group_key_lt(vm, key, vm[0].gperm[b - 1], ins.p1, prog[0].gcolls) == 1 {
-                        vm[0].gperm[b] = vm[0].gperm[b - 1]
-                        b = b - 1
+                if (vm[0].ordered & 2) == 0 {
+                    let mut a: i32 = 1
+                    while a < vm[0].ngroups {
+                        let key: i32 = vm[0].gperm[a]
+                        let mut b: i32 = a
+                        while b > 0 and group_key_lt(vm, key, vm[0].gperm[b - 1], ins.p1, prog[0].gcolls) == 1 {
+                            vm[0].gperm[b] = vm[0].gperm[b - 1]
+                            b = b - 1
+                        }
+                        vm[0].gperm[b] = key
+                        a = a + 1
                     }
-                    vm[0].gperm[b] = key
-                    a = a + 1
                 }
                 vm[0].cur_group = 0 - 1
             } else {
@@ -2252,7 +2263,19 @@ export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: p
     # truncates. Every result row is copied via rbuf_put, so the caller owns
     # its cells and the VM can free its internal buffers afterwards.
     if prog[0].has_order == 1 and prog[0].nkeys > 0 {
-        vm_sort(vm, prog[0].order_descs, prog[0].order_colls, prog[0].nkeys)
+        if (vm[0].ordered & 1) == 1 {
+            # the scan already ran in ORDER BY order (index-ordered plan):
+            # keep the identity permutation so the LIMIT/DISTINCT paths below
+            # read sortord as-is
+            i32arr_grow(&vm[0].sortord, &vm[0].sortord_cap, vm[0].nout)
+            let mut oi0: i32 = 0
+            while oi0 < vm[0].nout {
+                vm[0].sortord[oi0] = oi0
+                oi0 = oi0 + 1
+            }
+        } else {
+            vm_sort(vm, prog[0].order_descs, prog[0].order_colls, prog[0].nkeys)
+        }
     }
     if prog[0].is_distinct == 1 {
         let mut kept: ptr<i32> = null
@@ -2439,7 +2462,22 @@ function sel_materialize_v(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt) -
 # (mirrors exec_select_tree's contract: takes the same args, resolves the
 # select's own trees internally). restr/nrestr optionally restrict the scan to
 # an index lookup's row indices.
+export function vdbe_run_r(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: ptr<Vm>, res: ptr<ResultBuf>, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32) -> i32 {
+    return vdbe_run_r2(db, ti, prog, vm, res, nres, restr, nrestr, 0)
+}
+
+# 7-arg entry point (no planner flag): kept for subquery evaluation and
+# older callers — identical to exec_select_vdbe_r2 with ordered = 0
 export function exec_select_vdbe_r(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<ResultBuf>, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32) -> i32 {
+    return exec_select_vdbe_r2(db, p, sel, res, nres, restr, nrestr, 0)
+}
+
+# entry point: materialize temp tables, resolve columns, compile, execute
+# (mirrors exec_select_tree's contract: takes the same args, resolves the
+# select's own trees internally). restr/nrestr optionally restrict the scan to
+# an index lookup's row indices. ordered is the planner flag from
+# idx_order_plan: bit 1 skips the ORDER BY sort, bit 2 the GROUP BY key sort.
+export function exec_select_vdbe_r2(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, res: ptr<ResultBuf>, nres: ptr<i32>, restr: ptr<i32>, nrestr: i32, ordered: i32) -> i32 {
     nres[0] = 0
     p[0].db = db as ptr<void>
     if sel_materialize_v(db, p, sel) != 0 {
@@ -2460,7 +2498,7 @@ export function exec_select_vdbe_r(db: ptr<Database>, p: ptr<Parser>, sel: Selec
         program_free(&prog)
         return 1
     }
-    let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0, dists: null, dist_caps: null, dist_cnt: null, dist_meta_cap: 0, raise_kind: 0, raise_msg: [] }
+    let mut vm: Vm = Vm { pc: 0, sp: 0, cur: 0, row_count: 0, cur_group: 0, ngroups: 0, nsel: 0, nout: 0, mrow: 0, mbase: 0, mcnt: 0, mcur: 0, dists: null, dist_caps: null, dist_cnt: null, dist_meta_cap: 0, ordered: ordered, raise_kind: 0, raise_msg: [] }
     let rc: i32 = vdbe_run_r(db, ti, &prog, &vm, res, nres, restr, nrestr)
     if vm.raise_kind != 0 {
         # propagate a trigger-body RAISE() to the caller (the trigger runner
