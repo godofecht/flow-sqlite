@@ -16,12 +16,14 @@ extern {
 
 import sqlite.value { Value }
 import sqlite.tokenizer { Token }
-import sqlite.ast { Expr, ColDef, NameBuf, SelCol, WinSpec }
+import sqlite.ast { Expr, ColDef, NameBuf, SelCol, WinSpec, FkDef }
 
 # ---- struct sizes (must match the generated C; verify on struct changes) ----
 export const SZ_VALUE: i64 = 40
 export const SZ_ROW: i64 = 40
 export const SZ_COLDEF: i64 = 416
+export const SZ_FKDEF: i64 = 4372  # two array<NameBuf,16> + two array<i32,16>
+                                    # + NameBuf + 4 i32s (verified vs C)
 export const SZ_NAMEBUF: i64 = 128
 export const SZ_SELCOL: i64 = 268
 export const SZ_TOKEN: i64 = 144
@@ -29,9 +31,8 @@ export const SZ_EXPR: i64 = 472
 export const SZ_CORRFRAME: i64 = 72
 export const SZ_INSTR: i64 = 16
 export const SZ_AGGACC: i64 = 88
-export const SZ_TABLE: i64 = 272   # +ainc (4) since m38 +sql (8) +sql_len (4)
-                                    # (was 248: 16 short of the real struct —
-                                    # tabarr_grow under-allocated every slot)
+export const SZ_TABLE: i64 = 288   # +fks (8) +fk_cap (4) +fk_count (4) since m39
+                                    # (+ainc (4) since m38 +sql (8) +sql_len (4))
 export const SZ_INDEX: i64 = 320    # +sql (8) +sql_len (4) + 4 pad
                                     # (was 304: 16 short)
 export const SZ_SELECT: i64 = 384   # (was 328: 56 short — subs array in the
@@ -197,6 +198,32 @@ export function exparr_grow(a: ptr<ptr<Expr> >, cap: ptr<i32>, need: i32) {
             schname: NameBuf { b: [] },
             lit: Value { t: 0, i: 0, r: 0.0, tlen: 0, txt: null },
             left: 0, right: 0, ti: 0, filter_expr: 0 - 1, more: 0 - 1
+        }
+        i = i + 1
+    }
+    cap[0] = nc
+}
+
+# grow a foreign-key array (new slots zero-initialized; exec_create fills
+# them in full before use)
+export function fkarr_grow(a: ptr<ptr<FkDef> >, cap: ptr<i32>, need: i32) {
+    if need <= cap[0] {
+        return
+    }
+    let mut nc: i32 = cap[0] * 2
+    if nc < 4 {
+        nc = 4
+    }
+    while nc < need {
+        nc = nc * 2
+    }
+    a[0] = realloc(a[0] as ptr<void>, (nc as i64) * SZ_FKDEF) as ptr<FkDef>
+    let mut i: i32 = cap[0]
+    while i < nc {
+        a[0][i] = FkDef {
+            ncols: 0, cnames: [], cidx: [], pnames: [], pidx: [],
+            parent: NameBuf { b: [] }, pcol_given: 0, on_delete: 0,
+            on_update: 0, deferrable: 0
         }
         i = i + 1
     }

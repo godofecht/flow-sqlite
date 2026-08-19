@@ -1301,6 +1301,73 @@ function main() -> i32 {
     total = total + 1
     pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m9d'", "CREATE TABLE m9d(a INTEGER DEFAULT 5, b TEXT DEFAULT 'x')", "table sql text in sqlite_master")
     total = total + 1
+    # ---- FOREIGN KEY enforcement (milestone 39) ----
+    db_exec(dbp, "PRAGMA foreign_keys=ON;")
+    db_exec(dbp, "CREATE TABLE m9fp(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "CREATE TABLE m9fc(x INTEGER, y INTEGER REFERENCES m9fp(a));")
+    db_exec(dbp, "INSERT INTO m9fp VALUES (1, 'one');")
+    db_exec(dbp, "INSERT INTO m9fc VALUES (10, 1);")
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m9fc", 1, "FK child insert with valid parent")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m9fc VALUES (11, 99);", "FK child insert with missing parent rejected")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m9fc", 1, "FK rejection rolls back the insert")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m9fc VALUES (11, NULL);")
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m9fc", 2, "FK NULL child passes (MATCH SIMPLE)")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "DELETE FROM m9fp WHERE a = 1;", "parent delete with child rows rejected")
+    total = total + 1
+    # a sibling NO ACTION child blocks the delete entirely (sqlite: the
+    # cascade is not applied when ANY immediate FK rejects the statement)
+    db_exec(dbp, "CREATE TABLE m9cc(x INTEGER, y INTEGER REFERENCES m9fp(a) ON DELETE CASCADE);")
+    db_exec(dbp, "INSERT INTO m9cc VALUES (20, 1);")
+    db_exec(dbp, "INSERT INTO m9cc VALUES (21, 1);")
+    pass = pass + run_check_err(dbp, "DELETE FROM m9fp WHERE a = 1;", "NO ACTION child blocks a sibling cascade")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m9cc", 2, "cascade not applied when statement rejected")
+    total = total + 1
+    # isolated parent for the action tests: no NO ACTION children in the way
+    db_exec(dbp, "CREATE TABLE m9fp2(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "CREATE TABLE m9cd(x INTEGER, y INTEGER REFERENCES m9fp2(a) ON DELETE SET NULL);")
+    db_exec(dbp, "INSERT INTO m9fp2 VALUES (5, 'five');")
+    db_exec(dbp, "INSERT INTO m9cd VALUES (30, 5);")
+    db_exec(dbp, "DELETE FROM m9fp2 WHERE a = 5;")
+    pass = pass + run_check(dbp, "SELECT y IS NULL FROM m9cd", 1, "ON DELETE SET NULL nulls child FK")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9fp3(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "CREATE TABLE m9cu(x INTEGER, y INTEGER REFERENCES m9fp3(a) ON UPDATE CASCADE);")
+    db_exec(dbp, "INSERT INTO m9fp3 VALUES (7, 'seven');")
+    db_exec(dbp, "INSERT INTO m9cu VALUES (40, 7);")
+    db_exec(dbp, "UPDATE m9fp3 SET a = 8 WHERE a = 7;")
+    pass = pass + run_check(dbp, "SELECT y FROM m9cu", 8, "ON UPDATE CASCADE follows new parent key")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "UPDATE m9fc SET y = 77 WHERE x = 10;", "child UPDATE to missing parent rejected")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9fp4(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "CREATE TABLE m9df(x INTEGER, y INTEGER DEFAULT 9 REFERENCES m9fp4(a) ON DELETE SET DEFAULT);")
+    db_exec(dbp, "INSERT INTO m9fp4 VALUES (9, 'nine');")
+    db_exec(dbp, "INSERT INTO m9df VALUES (50, 9);")
+    db_exec(dbp, "DELETE FROM m9fp4 WHERE a = 9;")
+    pass = pass + run_check(dbp, "SELECT y FROM m9df", 9, "ON DELETE SET DEFAULT uses column default")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9s(a INTEGER PRIMARY KEY, b INTEGER REFERENCES m9s(a));")
+    db_exec(dbp, "INSERT INTO m9s VALUES (1, 1);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m9s VALUES (2, 99);", "self-ref FK: row referencing missing self rejected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m9s VALUES (3, 2);", "self-ref FK: chain to rejected row also rejected")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m9s", 1, "self-referencing FK: only valid rows survive")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m9d1(a INTEGER, b INTEGER, PRIMARY KEY (a, b));")
+    db_exec(dbp, "CREATE TABLE m9d2(x INTEGER, y INTEGER, z INTEGER, FOREIGN KEY (y, z) REFERENCES m9d1(a, b));")
+    db_exec(dbp, "INSERT INTO m9d2 VALUES (60, NULL, 5);")
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m9d2", 1, "composite FK partial NULL passes")
+    total = total + 1
+    db_exec(dbp, "PRAGMA foreign_keys=OFF;")
+    db_exec(dbp, "INSERT INTO m9fc VALUES (13, 123);")
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m9fc", 3, "foreign_keys=OFF disables checks")
+    total = total + 1
     # sqlite_master introspection
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='m9u'", 1, "autoindex in catalog")
     total = total + 1

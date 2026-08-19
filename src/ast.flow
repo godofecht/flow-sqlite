@@ -344,6 +344,36 @@ export struct SelCol {
     star_tab: NameBuf    # qualifier of a t.* star (empty = expand all tables)
 }
 
+# foreign key action codes (FkDef.on_delete / on_update) — NO ACTION is the
+# default when no ON DELETE / ON UPDATE clause is present
+# (FK_ACT_NONE) matches sqlite's behavior for immediate constraints.
+export const FK_ACT_NONE: i32 = 0
+export const FK_ACT_RESTRICT: i32 = 1
+export const FK_ACT_CASCADE: i32 = 2
+export const FK_ACT_SET_NULL: i32 = 3
+export const FK_ACT_SET_DEFAULT: i32 = 4
+# deferrable codes (FkDef.deferrable)
+export const FK_DEF_IMMEDIATE: i32 = 0   # NOT DEFERRABLE (or DEFERRABLE INITIALLY IMMEDIATE)
+export const FK_DEF_DEFERRED: i32 = 1    # DEFERRABLE INITIALLY DEFERRED
+
+export struct FkDef {
+    ncols: i32,               # number of FK columns (1..16)
+    cnames: array<NameBuf, 16>,   # child column names (source of truth; a reload
+                              # re-parses CREATE TABLE and re-derives these)
+    cidx: array<i32, 16>,     # child column indices (filled at exec_create;
+                              # -1 until — "unknown column" errors surface there)
+    pnames: array<NameBuf, 16>,   # parent column names (resolved at DML: the
+                              # parent table may not exist yet at CREATE, and
+                              # its uniqueness is only checked on first use)
+    pidx: array<i32, 16>,     # parent column indices (filled at DML; -1 until)
+    parent: NameBuf,          # parent table name
+    pcol_given: i32,          # 1 when REFERENCES parent(cols) named its columns;
+                              # 0 = implicit, i.e. the parent's PRIMARY KEY
+    on_delete: i32,           # FK_ACT_*
+    on_update: i32,           # FK_ACT_*
+    deferrable: i32           # FK_DEF_*
+}
+
 export struct CreateStmt {
     table: NameBuf,
     schema: i32,        # SCHEMA_MAIN / SCHEMA_TEMP (0 = unqualified -> main
@@ -390,7 +420,13 @@ export struct CreateStmt {
     # typed — this is what sqlite_master.sql stores and what a reload
     # re-parses to rebuild the table (sqlite keeps the text verbatim)
     sql: ptr<u8>,
-    sql_len: i32
+    sql_len: i32,
+    # foreign keys, in declaration order (column-level REFERENCES clauses
+    # appear where their column is declared; table-level FOREIGN KEY clauses
+    # in constraint order). Exec resolves child column names to indices.
+    fks: ptr<FkDef>,
+    fk_cap: i32,
+    fk_count: i32
 }
 
 # WITH name AS (subquery) list attached to a statement (SELECT or a DML

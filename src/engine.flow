@@ -48,7 +48,9 @@ import sqlite.ast {
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
     EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN, EX_ROWID, SUBQ_VALUE, SUBQ_EXISTS,
     SUBQ_IN, SUBQ_NOTIN, JT_INNER, JT_LEFT,
-    WinSpec,
+    WinSpec, FkDef,
+    FK_ACT_NONE, FK_ACT_RESTRICT, FK_ACT_CASCADE, FK_ACT_SET_NULL,
+    FK_ACT_SET_DEFAULT, FK_DEF_IMMEDIATE, FK_DEF_DEFERRED,
     WF_UNBOUNDED_PRECEDING, WF_OFFSET_PRECEDING, WF_CURRENT_ROW,
     WF_OFFSET_FOLLOWING, WF_UNBOUNDED_FOLLOWING,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_EQ, OP_NE, OP_LT, OP_LE,
@@ -86,7 +88,7 @@ import sqlite.dbtypes {
 }
 import sqlite.dynarr {
     i32arr_alloc, i32arr_grow, i64arr_alloc, i64arr_grow, valarr_alloc,
-    valarr_grow, coldefarr_grow, namearr_grow, mem_free, SZ_RBUF
+    valarr_grow, coldefarr_grow, namearr_grow, fkarr_grow, mem_free, SZ_RBUF
 }
 import sqlite.idxtree {
     IdxCursor, idx_insert, idx_delete, idx_seek, idx_first, idx_next,
@@ -358,6 +360,7 @@ function db_remove_schema(db: ptr<Database>, schema: i32) {
             mem_free(db[0].tables[r].cols as ptr<void>)
             mem_free(db[0].tables[r].checks as ptr<void>)
             mem_free(db[0].tables[r].pk_cols as ptr<void>)
+            mem_free(db[0].tables[r].fks as ptr<void>)
             mem_free(db[0].tables[r].sql as ptr<void>)
         } else {
             if w != r {
@@ -1353,6 +1356,10 @@ function db_free_storage(db: ptr<Database>) {
         mem_free(db[0].tables[i].sql as ptr<void>)
         db[0].tables[i].sql = null
         db[0].tables[i].sql_len = 0
+        mem_free(db[0].tables[i].fks as ptr<void>)
+        db[0].tables[i].fks = null
+        db[0].tables[i].fk_cap = 0
+        db[0].tables[i].fk_count = 0
         i = i + 1
     }
     let mut j: i32 = 0
@@ -1433,6 +1440,10 @@ export function db_close(db: ptr<Database>) {
     db[0].attached = null
     db[0].attach_cap = 0
     db[0].attach_count = 0
+    mem_free(db[0].fk_pending as ptr<void>)
+    db[0].fk_pending = null
+    db[0].fk_pend_cap = 0
+    db[0].fk_pend_count = 0
 }
 
 # simulate a crash: pages flushed to disk but the journal is left behind
@@ -1966,6 +1977,37 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
         db[0].tables[ti].cols[j] = c[0].cols[j]
         j = j + 1
     }
+    # foreign keys: resolve the child column names to indices (SQLite reports
+    # an unknown child column at CREATE) and copy the records onto the table.
+    if c[0].fk_count > 0 {
+        fkarr_grow(&db[0].tables[ti].fks, &db[0].tables[ti].fk_cap, c[0].fk_count)
+        let mut fk: i32 = 0
+        while fk < c[0].fk_count {
+            let mut fdef: FkDef = c[0].fks[fk]
+            let mut ci: i32 = 0
+            while ci < fdef.ncols {
+                let mut found: i32 = 0
+                let mut cc2: i32 = 0
+                while cc2 < c[0].col_count {
+                    if buf_eq_ci(fdef.cnames[ci].b, c[0].cols[cc2].name.b) == 1 {
+                        fdef.cidx[ci] = cc2
+                        found = 1
+                        break
+                    }
+                    cc2 = cc2 + 1
+                }
+                if found == 0 {
+                    let cn: string = fdef.cnames[ci].b
+                    db_set_err(db, "unknown column \"" + cn + "\" in foreign key definition")
+                    return 1
+                }
+                ci = ci + 1
+            }
+            db[0].tables[ti].fks[fk] = fdef
+            fk = fk + 1
+        }
+        db[0].tables[ti].fk_count = c[0].fk_count
+    }
     # keep the CREATE TABLE text for sqlite_master.sql / reparse-on-reload
     if c[0].sql != null and c[0].sql_len > 0 {
         let mut sb: ptr<u8> = malloc((c[0].sql_len + 1) as i64) as ptr<u8>
@@ -2486,6 +2528,9 @@ function ainc_ensure_seq(db: ptr<Database>, schema: i32) -> i32 {
     db[0].tables[ti].check_count = 0
     db[0].tables[ti].checks = null
     db[0].tables[ti].checks_cap = 0
+    db[0].tables[ti].fks = null
+    db[0].tables[ti].fk_cap = 0
+    db[0].tables[ti].fk_count = 0
     if db[0].tables[ti].temp == 0 {
         let mut f: ptr<DbFile> = db_schema_file(db, schema)
         let mut sp: ptr<i64> = db_schema_seq(db, schema)
@@ -4110,6 +4155,10 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
     mem_free(db[0].tables[ti].cols as ptr<void>)
     db[0].tables[ti].cols = null
     db[0].tables[ti].col_cap = 0
+    mem_free(db[0].tables[ti].fks as ptr<void>)
+    db[0].tables[ti].fks = null
+    db[0].tables[ti].fk_cap = 0
+    db[0].tables[ti].fk_count = 0
     mem_free(db[0].tables[ti].checks as ptr<void>)
     db[0].tables[ti].checks = null
     db[0].tables[ti].checks_cap = 0
@@ -4129,7 +4178,7 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         cols: null, col_cap: 0, row_count: 0, rows: null, row_cap: 0,
         next_rowid: 0, ainc: 0, strict: 0, rootpage: 0, schema_rowid: 0,
         check_count: 0, checks: null, checks_cap: 0, wr: 0, pk_count: 0,
-        pk_cols: null, pk_cap: 0
+        pk_cols: null, pk_cap: 0, fks: null, fk_cap: 0, fk_count: 0
     }
     # AUTOINCREMENT tables: DROP removes the sqlite_sequence counter row
     # (the sqlite_sequence table itself stays)
@@ -5320,6 +5369,544 @@ function ret_finish(db: ptr<Database>, p: ptr<Parser>, ti: i32, ret: RetClause, 
     printf("(%lld rows)\n", nr as i64)
 }
 
+# ============================================================================
+# FOREIGN KEY enforcement (milestone 39) — active only under PRAGMA
+# foreign_keys=ON (the corpus's reference CLI keeps it off by default, so
+# every existing script runs unchanged). Implements SQLite's behavior for
+# the common surface: MATCH SIMPLE (any NULL child column skips the check),
+# the parent key must be declared UNIQUE / PRIMARY KEY (else "foreign key
+# mismatch" at first use), NO ACTION / RESTRICT / CASCADE / SET NULL /
+# SET DEFAULT on both ON DELETE and ON UPDATE, and deferred constraints
+# (DEFERRABLE INITIALLY DEFERRED + PRAGMA defer_foreign_keys) checked at
+# the next statement boundary (autocommit) or at COMMIT.
+# ============================================================================
+
+# 1 if the deferred FK is currently deferred (its declaration or the
+# connection-wide PRAGMA defer_foreign_keys flag)
+function fk_is_deferred(db: ptr<Database>, f: FkDef) -> i32 {
+    if f.deferrable == FK_DEF_DEFERRED or db[0].p_defer == 1 {
+        return 1
+    }
+    return 0
+}
+
+# 1 if the parent row `prow` matches the child row `crow` on FK k's key
+# (parent referenced columns vs child FK columns)
+function fk_keys_equal(db: ptr<Database>, ti: i32, k: i32, pti: i32, prow: Row, crow: Row) -> i32 {
+    let f: FkDef = db[0].tables[ti].fks[k]
+    let mut i: i32 = 0
+    while i < f.ncols {
+        let a: Value = prow.cells[f.pidx[i]]
+        let b: Value = crow.cells[f.cidx[i]]
+        if v_compare_coll(a, b, COLL_BINARY) != 0 {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+# resolve the parent table of FK k on child table ti and verify the
+# referenced columns are declared UNIQUE / PRIMARY KEY (SQLite reports
+# "foreign key mismatch" at first use when they are not). Fills f.pidx[];
+# returns the parent table index or -1 with db.err set.
+function fk_resolve_parent(db: ptr<Database>, ti: i32, k: i32) -> i32 {
+    let mut f: FkDef = db[0].tables[ti].fks[k]
+    let mut pti: i32 = find_table_sc(db, f.parent.b, db[0].tables[ti].schema)
+    if pti < 0 and db[0].tables[ti].schema != SCHEMA_MAIN {
+        pti = find_table_sc(db, f.parent.b, SCHEMA_MAIN)
+    }
+    if pti < 0 {
+        let pn: string = f.parent.b
+        db_set_err(db, "no such table: main." + pn)
+        return 0 - 1
+    }
+    # the referenced parent columns: named, or (implicit) the parent's
+    # PRIMARY KEY in declared order
+    if f.pcol_given == 0 {
+        let mut pklist: array<i32, 16> = []
+        let mut npk: i32 = 0
+        if db[0].tables[pti].wr == 1 {
+            npk = db[0].tables[pti].pk_count
+            let mut p: i32 = 0
+            while p < npk and p < 16 {
+                pklist[p] = db[0].tables[pti].pk_cols[p]
+                p = p + 1
+            }
+        } else {
+            # the rowid-alias INTEGER PRIMARY KEY, else column-level pks in
+            # column order, else the table-level PK via its autoindex
+            let mut ridx: i32 = 0 - 1
+            let mut c: i32 = 0
+            while c < db[0].tables[pti].col_count {
+                if db[0].tables[pti].cols[c].pk_rowid == 1 {
+                    ridx = c
+                }
+                c = c + 1
+            }
+            if ridx >= 0 {
+                pklist[0] = ridx
+                npk = 1
+            } else {
+                let mut j: i32 = 0
+                while j < db[0].tables[pti].col_count and npk < 16 {
+                    if db[0].tables[pti].cols[j].pk == 1 and db[0].tables[pti].cols[j].pk_rowid == 0 {
+                        pklist[npk] = j
+                        npk = npk + 1
+                    }
+                    j = j + 1
+                }
+                if npk == 0 {
+                    # table-level PRIMARY KEY (a, b): via its autoindex
+                    let mut ai: i32 = 0
+                    while ai < db[0].index_count and npk == 0 {
+                        let ix: Index = db[0].indexes[ai]
+                        if ix.temp == db[0].tables[pti].temp and buf_eq_ci(ix.table.b, db[0].tables[pti].name.b) == 1 and ix.origin == 2 and ix.col_count <= 16 {
+                            let mut q: i32 = 0
+                            while q < ix.col_count {
+                                pklist[q] = ix.cols[q]
+                                q = q + 1
+                            }
+                            npk = ix.col_count
+                        }
+                        ai = ai + 1
+                    }
+                }
+            }
+        }
+        if npk != f.ncols {
+            let cn: string = db[0].tables[ti].name.b
+            let pn2: string = db[0].tables[pti].name.b
+            db_set_err(db, "foreign key mismatch - \"" + cn + "\" referencing \"" + pn2 + "\"")
+            return 0 - 1
+        }
+        let mut i2: i32 = 0
+        while i2 < npk {
+            f.pidx[i2] = pklist[i2]
+            i2 = i2 + 1
+        }
+    } else {
+        let mut i3: i32 = 0
+        while i3 < f.ncols {
+            let mut found: i32 = 0
+            let mut c3: i32 = 0
+            while c3 < db[0].tables[pti].col_count {
+                if buf_eq_ci(f.pnames[i3].b, db[0].tables[pti].cols[c3].name.b) == 1 {
+                    f.pidx[i3] = c3
+                    found = 1
+                    break
+                }
+                c3 = c3 + 1
+            }
+            if found == 0 {
+                let cn: string = db[0].tables[ti].name.b
+                let pn3: string = db[0].tables[pti].name.b
+                db_set_err(db, "foreign key mismatch - \"" + cn + "\" referencing \"" + pn3 + "\"")
+                return 0 - 1
+            }
+            i3 = i3 + 1
+        }
+    }
+    # the referenced columns must be exactly a UNIQUE / PRIMARY KEY group
+    # (rowid alias, WR cluster, or an implicit autoindex), in order
+    let mut uniq: i32 = 0
+    if f.ncols == 1 and db[0].tables[pti].cols[f.pidx[0]].pk_rowid == 1 {
+        uniq = 1
+    }
+    if uniq == 0 and db[0].tables[pti].wr == 1 and db[0].tables[pti].pk_count == f.ncols {
+        let mut m: i32 = 1
+        let mut u: i32 = 0
+        while u < f.ncols {
+            if db[0].tables[pti].pk_cols[u] != f.pidx[u] {
+                m = 0
+            }
+            u = u + 1
+        }
+        if m == 1 {
+            uniq = 1
+        }
+    }
+    if uniq == 0 {
+        let mut ai2: i32 = 0
+        while ai2 < db[0].index_count and uniq == 0 {
+            let ix2: Index = db[0].indexes[ai2]
+            if ix2.temp == db[0].tables[pti].temp and buf_eq_ci(ix2.table.b, db[0].tables[pti].name.b) == 1 and ix2.unique == 1 and ix2.col_count == f.ncols {
+                let mut m2: i32 = 1
+                let mut u2: i32 = 0
+                while u2 < f.ncols {
+                    if ix2.cols[u2] != f.pidx[u2] {
+                        m2 = 0
+                    }
+                    u2 = u2 + 1
+                }
+                if m2 == 1 {
+                    uniq = 1
+                }
+            }
+            ai2 = ai2 + 1
+        }
+    }
+    if uniq == 0 {
+        let cn2: string = db[0].tables[ti].name.b
+        let pn4: string = db[0].tables[pti].name.b
+        db_set_err(db, "foreign key mismatch - \"" + cn2 + "\" referencing \"" + pn4 + "\"")
+        return 0 - 1
+    }
+    db[0].tables[ti].fks[k] = f
+    return pti
+}
+
+# 1 if child row `row` violates FK k (parent lacks the key). Sets db.err on
+# violation. MATCH SIMPLE: any NULL child FK column passes.
+function fk_row_violates(db: ptr<Database>, ti: i32, k: i32, row: Row) -> i32 {
+    let f: FkDef = db[0].tables[ti].fks[k]
+    let mut i: i32 = 0
+    while i < f.ncols {
+        if row.cells[f.cidx[i]].t == TYPE_NULL {
+            return 0
+        }
+        i = i + 1
+    }
+    let pti: i32 = fk_resolve_parent(db, ti, k)
+    if pti < 0 {
+        return 1
+    }
+    if pti == ti {
+        # self-reference: the row itself is a candidate parent
+        if fk_keys_equal(db, ti, k, ti, row, row) == 1 {
+            return 0
+        }
+    }
+    let mut r: i32 = 0
+    while r < db[0].tables[pti].row_count {
+        if fk_keys_equal(db, ti, k, pti, db[0].tables[pti].rows[r], row) == 1 {
+            return 0
+        }
+        r = r + 1
+    }
+    db_set_err(db, "FOREIGN KEY constraint failed")
+    return 1
+}
+
+# queue child table ti for a deferred re-check (deduplicated)
+function fk_enqueue(db: ptr<Database>, ti: i32) {
+    let mut i: i32 = 0
+    while i < db[0].fk_pend_count {
+        if db[0].fk_pending[i] == ti {
+            return
+        }
+        i = i + 1
+    }
+    i32arr_grow(&db[0].fk_pending, &db[0].fk_pend_cap, db[0].fk_pend_count + 1)
+    db[0].fk_pending[db[0].fk_pend_count] = ti
+    db[0].fk_pend_count = db[0].fk_pend_count + 1
+}
+
+function fk_clear(db: ptr<Database>) {
+    db[0].fk_pend_count = 0
+}
+
+# re-verify every queued child table's FKs. 0 = all pass (queue cleared);
+# 1 = a violation (db.err set, queue cleared).
+function fk_drain(db: ptr<Database>) -> i32 {
+    let mut i: i32 = 0
+    while i < db[0].fk_pend_count {
+        let cti: i32 = db[0].fk_pending[i]
+        if cti < db[0].table_count {
+            let mut k: i32 = 0
+            while k < db[0].tables[cti].fk_count {
+                let mut r: i32 = 0
+                while r < db[0].tables[cti].row_count {
+                    if fk_row_violates(db, cti, k, db[0].tables[cti].rows[r]) != 0 {
+                        fk_clear(db)
+                        return 1
+                    }
+                    r = r + 1
+                }
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    fk_clear(db)
+    return 0
+}
+
+# ============================================================================
+# Parent-side FK enforcement: the ON DELETE / ON UPDATE actions. When a
+# parent row is deleted or its referenced key columns change, every FK in
+# the database whose parent is that table is applied:
+#   NO ACTION / RESTRICT  -> error "FOREIGN KEY constraint failed" unless
+#                            deferred (then queued for the boundary/COMMIT)
+#   CASCADE               -> child rows are deleted (ON DELETE) or their FK
+#                            columns set to the new parent key (ON UPDATE)
+#   SET NULL / SET DEFAULT-> child FK columns are nulled / set to defaults
+# Actions always apply immediately even for DEFERRABLE FKs (SQLite); they
+# never fire triggers and never count toward changes().
+# ============================================================================
+
+# 1 if some parent row in table pti (other than the row with rowid
+# `except_rid`, or any when except_rid < 0) carries the child key of `crow`
+# via FK k on child table cti. Used by ON DELETE/UPDATE SET DEFAULT to
+# validate the action's new key against the surviving parents.
+function fk_key_exists(db: ptr<Database>, cti: i32, k: i32, pti: i32, crow: Row, except_rid: i64) -> i32 {
+    let mut r: i32 = 0
+    while r < db[0].tables[pti].row_count {
+        if except_rid >= 0 and db[0].tables[pti].rows[r].rowid == except_rid {
+            r = r + 1
+            continue
+        }
+        if fk_keys_equal(db, cti, k, pti, db[0].tables[pti].rows[r], crow) == 1 {
+            return 1
+        }
+        r = r + 1
+    }
+    return 0
+}
+
+# 1 if child row crow (table cti) references parent row prow (table pti)
+# via FK k. Requires fk_resolve_parent to have filled pidx.
+function fk_child_matches(db: ptr<Database>, cti: i32, k: i32, pti: i32, prow: Row, crow: Row) -> i32 {
+    let f: FkDef = db[0].tables[cti].fks[k]
+    let mut i: i32 = 0
+    while i < f.ncols {
+        if v_compare_coll(prow.cells[f.pidx[i]], crow.cells[f.cidx[i]], COLL_BINARY) != 0 {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+# persist a modified child row (delete old record, insert new one, maintain
+# indexes). Does NOT fire triggers or touch changes() (cascade semantics).
+function fk_persist_child(db: ptr<Database>, cti: i32, oldrow: Row, newrow: Row) -> i32 {
+    let ncols: i32 = db[0].tables[cti].col_count
+    let mut rl: i32 = 0
+    let rec: ptr<u8> = rec_alloc(newrow.cells, ncols, &rl)
+    if rl < 0 {
+        db_set_err(db, "row too large")
+        return 1
+    }
+    if db_delete_row(db, cti, oldrow) != 0 {
+        mem_free(rec as ptr<void>)
+        db_set_err(db, "update failed")
+        return 1
+    }
+    if db_insert_row(db, cti, newrow, rec, rl) != 0 {
+        mem_free(rec as ptr<void>)
+        return 1
+    }
+    mem_free(rec as ptr<void>)
+    let mut ki: i32 = 0
+    while ki < db[0].index_count {
+        if buf_eq_ci(db[0].indexes[ki].table.b, db[0].tables[cti].name.b) == 1 {
+            idx_maintain_delete(db, ki, oldrow)
+            if idx_maintain_insert(db, cti, ki, newrow) != 0 {
+                return 1
+            }
+        }
+        ki = ki + 1
+    }
+    return 0
+}
+
+# apply ON DELETE/ON UPDATE actions for parent row `prow` (old key) of table
+# pti. For an UPDATE, `newrow` carries the new referenced-key values and
+# CASCADE sets child FK columns to them; for a DELETE, newrow.ncols is 0 and
+# CASCADE deletes the child rows (rowids appended to del_rids for the caller
+# to remove after the parent rows). Returns 0 ok, 1 error (db.err set).
+function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is_update: i32, del_ctis: ptr<ptr<i32> >, del_ctis_cap: ptr<i32>, del_rids: ptr<ptr<i64> >, del_rids_cap: ptr<i32>, ndel: ptr<i32>) -> i32 {
+    let mut cti: i32 = 0
+    while cti < db[0].table_count {
+        let mut k: i32 = 0
+        while k < db[0].tables[cti].fk_count {
+            let mut f: FkDef = db[0].tables[cti].fks[k]
+            if buf_eq_ci(f.parent.b, db[0].tables[pti].name.b) == 1 {
+                let rpti: i32 = fk_resolve_parent(db, cti, k)
+                if rpti < 0 {
+                    # "foreign key mismatch" — the parent key is not UNIQUE /
+                    # PRIMARY KEY; SQLite reports it at DML time
+                    return 1
+                }
+                if rpti != pti {
+                    k = k + 1
+                    continue
+                }
+                f = db[0].tables[cti].fks[k]
+                let mut action: i32 = f.on_delete
+                if is_update == 1 {
+                    action = f.on_update
+                }
+                let defd: i32 = fk_is_deferred(db, f)
+                let mut r: i32 = 0
+                while r < db[0].tables[cti].row_count {
+                    let crow: Row = db[0].tables[cti].rows[r]
+                    # a self-referencing FK must not count the parent row
+                    # itself as its own child
+                    if cti == pti and crow.rowid == prow.rowid {
+                        r = r + 1
+                        continue
+                    }
+                    if fk_child_matches(db, cti, k, pti, prow, crow) == 1 {
+                        if action == FK_ACT_NONE or action == FK_ACT_RESTRICT {
+                            if defd == 1 {
+                                fk_enqueue(db, cti)
+                            } else {
+                                db_set_err(db, "FOREIGN KEY constraint failed")
+                                return 1
+                            }
+                        } elif action == FK_ACT_CASCADE {
+                            if is_update == 1 {
+                                # set the child's FK columns to the new key
+                                let mut upd: Row = row_clone(crow, db[0].tables[cti].col_count)
+                                let mut ci2: i32 = 0
+                                while ci2 < f.ncols {
+                                    upd.cells[f.cidx[ci2]] = newrow.cells[f.pidx[ci2]]
+                                    ci2 = ci2 + 1
+                                }
+                                if fk_persist_child(db, cti, crow, upd) != 0 {
+                                    row_free(&upd)
+                                    return 1
+                                }
+                                db[0].tables[cti].rows[r] = upd
+                                # the child's new values may violate its OWN
+                                # immediate FKs: re-check them now
+                                let mut kk: i32 = 0
+                                while kk < db[0].tables[cti].fk_count {
+                                    if kk != k and fk_is_deferred(db, db[0].tables[cti].fks[kk]) == 0 {
+                                        if fk_row_violates(db, cti, kk, upd) != 0 {
+                                            return 1
+                                        }
+                                    }
+                                    kk = kk + 1
+                                }
+                            } else {
+                                # ON DELETE CASCADE: queue the child row for
+                                # removal; recursion happens in the caller's
+                                # removal pass (via fk_cascade_remove)
+                                i32arr_grow(del_ctis, del_ctis_cap, ndel[0] + 1)
+                                i64arr_grow(del_rids, del_rids_cap, ndel[0] + 1)
+                                del_ctis[0][ndel[0]] = cti
+                                del_rids[0][ndel[0]] = crow.rowid
+                                ndel[0] = ndel[0] + 1
+                            }
+                        } elif action == FK_ACT_SET_NULL {
+                            let mut upd: Row = row_clone(crow, db[0].tables[cti].col_count)
+                            let mut ci2: i32 = 0
+                            while ci2 < f.ncols {
+                                upd.cells[f.cidx[ci2]] = v_null()
+                                ci2 = ci2 + 1
+                            }
+                            if fk_persist_child(db, cti, crow, upd) != 0 {
+                                row_free(&upd)
+                                return 1
+                            }
+                            db[0].tables[cti].rows[r] = upd
+                        } elif action == FK_ACT_SET_DEFAULT {
+                            # the default values must reference an EXISTING
+                            # parent key (other than the row being deleted /
+                            # rewritten) or the statement fails and rolls back
+                            let mut upd: Row = row_clone(crow, db[0].tables[cti].col_count)
+                            let mut ci2: i32 = 0
+                            while ci2 < f.ncols {
+                                let dcol: i32 = f.cidx[ci2]
+                                upd.cells[dcol] = default_value(db, cti, dcol)
+                                ci2 = ci2 + 1
+                            }
+                            if fk_key_exists(db, cti, k, pti, upd, prow.rowid) == 0 {
+                                db_set_err(db, "FOREIGN KEY constraint failed")
+                                row_free(&upd)
+                                return 1
+                            }
+                            if fk_persist_child(db, cti, crow, upd) != 0 {
+                                row_free(&upd)
+                                return 1
+                            }
+                            db[0].tables[cti].rows[r] = upd
+                        }
+                    }
+                    r = r + 1
+                }
+            }
+            k = k + 1
+        }
+        cti = cti + 1
+    }
+    return 0
+}
+
+# remove a queued cascade-delete target (table cti, rowid rid) from memory
+# and disk. Recurses into the child's own parent-side FKs first (grandchild
+# cascades). No triggers, no changes().
+function fk_cascade_remove(db: ptr<Database>, cti: i32, rid: i64) -> i32 {
+    let mut idx: i32 = 0 - 1
+    let mut i: i32 = 0
+    while i < db[0].tables[cti].row_count {
+        if db[0].tables[cti].rows[i].rowid == rid {
+            idx = i
+        }
+        i = i + 1
+    }
+    if idx < 0 {
+        return 0
+    }
+    let row: Row = db[0].tables[cti].rows[idx]
+    # grandchild cascades first
+    let mut dcs: ptr<i32> = null
+    let mut dcs_cap: i32 = 0
+    let mut drs: ptr<i64> = null
+    let mut drs_cap: i32 = 0
+    let mut nd: i32 = 0
+    let zr: Row = Row { cells: null, cap: 0, rowid: 0 }
+    if fk_parent_apply(db, cti, row, zr, 0, &dcs, &dcs_cap, &drs, &drs_cap, &nd) != 0 {
+        if dcs != null {
+            mem_free(dcs as ptr<void>)
+        }
+        if drs != null {
+            mem_free(drs as ptr<void>)
+        }
+        return 1
+    }
+    let mut q: i32 = 0
+    while q < nd {
+        if fk_cascade_remove(db, dcs[q], drs[q]) != 0 {
+            mem_free(dcs as ptr<void>)
+            mem_free(drs as ptr<void>)
+            return 1
+        }
+        q = q + 1
+    }
+    if dcs != null {
+        mem_free(dcs as ptr<void>)
+    }
+    if drs != null {
+        mem_free(drs as ptr<void>)
+    }
+    if db_delete_row(db, cti, row) != 0 {
+        db_set_err(db, "delete failed")
+        return 1
+    }
+    # maintain every index on the table
+    let mut ki: i32 = 0
+    while ki < db[0].index_count {
+        if buf_eq_ci(db[0].indexes[ki].table.b, db[0].tables[cti].name.b) == 1 {
+            idx_maintain_delete(db, ki, row)
+        }
+        ki = ki + 1
+    }
+    # remove from memory (shift down)
+    let mut j2: i32 = idx
+    while j2 < db[0].tables[cti].row_count - 1 {
+        db[0].tables[cti].rows[j2] = db[0].tables[cti].rows[j2 + 1]
+        j2 = j2 + 1
+    }
+    db[0].tables[cti].row_count = db[0].tables[cti].row_count - 1
+    db[0].tables[cti].rows[db[0].tables[cti].row_count] = Row { cells: null, cap: 0, rowid: 0 }
+    row_free(&row)
+    return 0
+}
+
 function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let ti: i32 = find_table_sc(db, ins[0].table.b, ins[0].schema)
     if ti < 0 {
@@ -5847,6 +6434,24 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
             return 1
         }
     }
+    # FOREIGN KEY: every FK on the child table must reference an existing
+    # parent key (immediate: checked now; deferred: queued for the next
+    # boundary / COMMIT). A violation aborts the statement — the caller's
+    # statement savepoint rolls back any earlier rows of this statement.
+    if db[0].foreign_keys == 1 and db[0].tables[ti].fk_count > 0 {
+        let mut fk: i32 = 0
+        while fk < db[0].tables[ti].fk_count {
+            if fk_is_deferred(db, db[0].tables[ti].fks[fk]) == 1 {
+                fk_enqueue(db, ti)
+            } else {
+                if fk_row_violates(db, ti, fk, row) != 0 {
+                    row_free(&row)
+                    return 1
+                }
+            }
+            fk = fk + 1
+        }
+    }
     # persist the row: record-encode the cells and insert into the b-tree
     let mut rl: i32 = 0
     let rec: ptr<u8> = rec_alloc(row.cells, ncols, &rl)
@@ -6066,6 +6671,96 @@ function update_store_row(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>,
     if btrc != 0 {
         row_free(&newrow)
         return btrc
+    }
+    # FOREIGN KEY child-side check: an FK whose child columns were touched
+    # by the SET must still reference an existing parent key (SQLite only
+    # validates FKs whose columns the UPDATE actually modified; deferred FKs
+    # are queued for the boundary / COMMIT).
+    if db[0].foreign_keys == 1 and db[0].tables[ti].fk_count > 0 {
+        let mut cf: i32 = 0
+        while cf < db[0].tables[ti].fk_count {
+            let mut fk_touched: i32 = 0
+            let mut tc: i32 = 0
+            while tc < db[0].tables[ti].fks[cf].ncols and fk_touched == 0 {
+                let mut sc: i32 = 0
+                while sc < u[0].col_count and fk_touched == 0 {
+                    if map[sc] == db[0].tables[ti].fks[cf].cidx[tc] {
+                        fk_touched = 1
+                    }
+                    sc = sc + 1
+                }
+                tc = tc + 1
+            }
+            if fk_touched == 1 {
+                if fk_is_deferred(db, db[0].tables[ti].fks[cf]) == 1 {
+                    fk_enqueue(db, ti)
+                } else {
+                    if fk_row_violates(db, ti, cf, newrow) != 0 {
+                        row_free(&newrow)
+                        return 2
+                    }
+                }
+            }
+            cf = cf + 1
+        }
+    }
+    # FOREIGN KEY: parent-side ON UPDATE actions. Only relevant when a
+    # referenced key column actually changed (SQLite fires the action on the
+    # key change; SET a=a+0 must not cascade). Cross-table children are
+    # updated immediately; the parent row itself is still the old key until
+    # the persist pass below, so child lookups see a consistent state.
+    if db[0].foreign_keys == 1 {
+        let mut key_changed: i32 = 0
+        let mut cti2: i32 = 0
+        while cti2 < db[0].table_count and key_changed == 0 {
+            let mut k2b: i32 = 0
+            while k2b < db[0].tables[cti2].fk_count and key_changed == 0 {
+                let mut f2: FkDef = db[0].tables[cti2].fks[k2b]
+                if buf_eq_ci(f2.parent.b, db[0].tables[ti].name.b) == 1 {
+                    # pidx is -1 after a reload (FKs are re-parsed from the
+                    # catalog with unresolved parent columns) — resolve it
+                    # first; the scan must never index cells[] with -1.
+                    let rp: i32 = fk_resolve_parent(db, cti2, k2b)
+                    if rp < 0 {
+                        k2b = k2b + 1
+                        continue
+                    }
+                    f2 = db[0].tables[cti2].fks[k2b]
+                    let mut cc: i32 = 0
+                    while cc < f2.ncols and key_changed == 0 {
+                        if f2.pidx[cc] >= 0 and v_compare_coll(row.cells[f2.pidx[cc]], newrow.cells[f2.pidx[cc]], COLL_BINARY) != 0 {
+                            key_changed = 1
+                        }
+                        cc = cc + 1
+                    }
+                }
+                k2b = k2b + 1
+            }
+            cti2 = cti2 + 1
+        }
+        if key_changed == 1 {
+            let mut dcs: ptr<i32> = null
+            let mut dcs_cap: i32 = 0
+            let mut drs: ptr<i64> = null
+            let mut drs_cap: i32 = 0
+            let mut nd: i32 = 0
+            if fk_parent_apply(db, ti, row, newrow, 1, &dcs, &dcs_cap, &drs, &drs_cap, &nd) != 0 {
+                if dcs != null {
+                    mem_free(dcs as ptr<void>)
+                }
+                if drs != null {
+                    mem_free(drs as ptr<void>)
+                }
+                row_free(&newrow)
+                return 2
+            }
+            if dcs != null {
+                mem_free(dcs as ptr<void>)
+            }
+            if drs != null {
+                mem_free(drs as ptr<void>)
+            }
+        }
     }
     i32arr_grow(changed, changed_cap, nchanged[0] + 1)
     i64arr_grow(oldrids, oldrids_cap, nchanged[0] + 1)
@@ -6825,6 +7520,71 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
             r = r + 1
         }
         corr_pop(p)
+    }
+    # FOREIGN KEY: parent-side ON DELETE actions for every deleted row (the
+    # rows are still in memory here — the del[] pass below removes them).
+    # Other-table CASCADE targets are removed immediately; same-table
+    # (self-referencing) targets are queued and removed after del[] so the
+    # indices stay valid.
+    if db[0].foreign_keys == 1 and ndel > 0 {
+        let mut dcs: ptr<i32> = null
+        let mut dcs_cap: i32 = 0
+        let mut drs: ptr<i64> = null
+        let mut drs_cap: i32 = 0
+        let mut nd: i32 = 0
+        let zr: Row = Row { cells: null, cap: 0, rowid: 0 }
+        let mut fki: i32 = 0
+        while fki < ndel {
+            let prow: Row = db[0].tables[ti].rows[del[fki]]
+            if fk_parent_apply(db, ti, prow, zr, 0, &dcs, &dcs_cap, &drs, &drs_cap, &nd) != 0 {
+                if dcs != null {
+                    mem_free(dcs as ptr<void>)
+                }
+                if drs != null {
+                    mem_free(drs as ptr<void>)
+                }
+                return 1
+            }
+            fki = fki + 1
+        }
+        # apply cross-table cascade deletes now (same-table ones after del[])
+        let mut qi: i32 = 0
+        while qi < nd {
+            if dcs[qi] != ti {
+                if fk_cascade_remove(db, dcs[qi], drs[qi]) != 0 {
+                    mem_free(dcs as ptr<void>)
+                    mem_free(drs as ptr<void>)
+                    return 1
+                }
+            }
+            qi = qi + 1
+        }
+        # same-table cascade targets: a target already in del[] is removed by
+        # the del[] pass below — skip it (its rowid is gone from the b-tree
+        # already); the rest are removed now by rowid lookup
+        let mut qi2: i32 = 0
+        while qi2 < nd {
+            if dcs[qi2] == ti {
+                let mut already: i32 = 0
+                let mut aj: i32 = 0
+                while aj < ndel {
+                    if db[0].tables[ti].rows[del[aj]].rowid == drs[qi2] {
+                        already = 1
+                    }
+                    aj = aj + 1
+                }
+                if already == 0 {
+                    if fk_cascade_remove(db, ti, drs[qi2]) != 0 {
+                        mem_free(dcs as ptr<void>)
+                        mem_free(drs as ptr<void>)
+                        return 1
+                    }
+                }
+            }
+            qi2 = qi2 + 1
+        }
+        mem_free(dcs as ptr<void>)
+        mem_free(drs as ptr<void>)
     }
     # remove the rows from memory (highest index first keeps indices valid).
     # Each deleted row's cells are freed; the vacated slot is zeroed so the
@@ -15900,6 +16660,15 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
         if tok_kind(p.toks, p.pos) == TK_EOF {
             break
         }
+        # deferred FK checks: in autocommit a pending violation surfaces at
+        # the NEXT statement (sqlite steps it and fails before executing);
+        # inside an explicit transaction the checks wait for COMMIT
+        if db[0].fk_pend_count > 0 and db[0].txn == 0 {
+            if fk_drain(db) != 0 {
+                rc = 1
+                break
+            }
+        }
         s = zero_stmt()
         db[0].last_dml = 0
         let t_ps: i64 = ph_now()
@@ -15931,18 +16700,25 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 db_set_err(db, "cannot commit - no transaction is active")
                 rc = 1
             } else {
-                txn_commit_all(db)
-                db[0].txn = 0
-                db[0].txn_implicit = 0
-                temp_snap_discard(db, &db[0].tx_snap)
-                temp_snap_discard(db, &db[0].stmt_snap)
-                sp_discard_above(db, 0 - 1)
+                # deferred FK checks run at COMMIT; a violation aborts the
+                # commit and leaves the transaction open (sqlite semantics)
+                if fk_drain(db) != 0 {
+                    rc = 1
+                } else {
+                    txn_commit_all(db)
+                    db[0].txn = 0
+                    db[0].txn_implicit = 0
+                    temp_snap_discard(db, &db[0].tx_snap)
+                    temp_snap_discard(db, &db[0].stmt_snap)
+                    sp_discard_above(db, 0 - 1)
+                }
             }
         } elif s.kind == ST_ROLLBACK {
             if db[0].txn == 0 {
                 db_set_err(db, "cannot rollback - no transaction is active")
                 rc = 1
             } else {
+                fk_clear(db)
                 txn_rollback_all(db)
                 db[0].txn = 0
                 db[0].txn_implicit = 0
@@ -16007,6 +16783,7 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 # undo everything since the savepoint, keep the savepoint
                 # itself active, and release the deeper ones (sqlite:
                 # ROLLBACK TO releases savepoints after the target)
+                fk_clear(db)
                 sp_rollback_all(db, &db[0].sp_stack[si])
                 db_reload_all(db)
                 temp_snap_restore(db, &db[0].sp_stack[si].snap)
@@ -16050,7 +16827,12 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 # statement), rc 3 = OR ROLLBACK (abort the whole tx).
                 let sp: i32 = txn_stmt_begin_all(db)
                 temp_snap_take(db, &db[0].stmt_snap)
+                let fk_mark: i32 = db[0].fk_pend_count
                 rc = exec_stmt(db, p, &s, res, nres, mode)
+                if rc != 0 {
+                    # a failed statement drops its own deferred-FK entries
+                    db[0].fk_pend_count = fk_mark
+                }
                 if rc == 3 {
                     txn_rollback_all(db)
                     db[0].txn = 0
@@ -16072,7 +16854,21 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 # autocommit: an implicit transaction around the statement
                 txn_begin_all(db)
                 temp_snap_take(db, &db[0].stmt_snap)
+                let fk_mark2: i32 = db[0].fk_pend_count
                 rc = exec_stmt(db, p, &s, res, nres, mode)
+                if rc != 0 {
+                    db[0].fk_pend_count = fk_mark2
+                }
+                # autocommit deferred-FK boundary: sqlite steps the pending
+                # check at the END of the statement that queued it — the
+                # statement itself fails (and its implicit transaction rolls
+                # back), so the NEXT statement runs clean. Only drain here
+                # when the statement itself succeeded.
+                if rc == 0 and db[0].fk_pend_count > 0 {
+                    if fk_drain(db) != 0 {
+                        rc = 1
+                    }
+                }
                 if rc == 3 {
                     txn_rollback_all(db)
                     db_reload_all(db)
@@ -16095,7 +16891,11 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 # SELECT / ATTACH / DETACH: no journaling needed (attach
                 # opens its own file; detach closes one — neither is undoable
                 # by a transaction, matching sqlite)
+                let fk_mark3: i32 = db[0].fk_pend_count
                 rc = exec_stmt(db, p, &s, res, nres, mode)
+                if rc != 0 {
+                    db[0].fk_pend_count = fk_mark3
+                }
             }
         }
         ph_add(PH_EXEC, ph_now() - t_ex)
@@ -16230,6 +17030,10 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].create.uq_offs as ptr<void>)
     s[0].create.uq_offs = null
     s[0].create.uq_offs_cap = 0
+    mem_free(s[0].create.fks as ptr<void>)
+    s[0].create.fks = null
+    s[0].create.fk_cap = 0
+    s[0].create.fk_count = 0
     mem_free(s[0].create.checks as ptr<void>)
     s[0].create.checks = null
     s[0].create.checks_cap = 0

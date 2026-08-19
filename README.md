@@ -18,7 +18,7 @@ flow-sqlite is well past the proof-of-concept stage. The current tree includes:
 - Date/time functions, common scalar and aggregate functions, VALUES, EXPLAIN, EXPLAIN QUERY PLAN and a broad PRAGMA surface.
 - A VDBE-style bytecode executor for the supported SELECT fast path plus specialized execution paths where SQLite semantics require them.
 
-At milestone 38 the self-check suite is **923/923**, the differential corpus is **108 scripts** (1 documented known divergence: plain `EXPLAIN` opcode names), and the suite plus the AUTOINCREMENT/sqlite_sequence workload are ASan-clean. The differential harness compares output against the system `sqlite3` CLI; focused file-format and stress tests cover persistence, b-tree churn, VACUUM/REINDEX and WAL behavior.
+At milestone 39 the self-check suite is **939/939**, the differential corpus is **109 scripts** (1 documented known divergence: plain `EXPLAIN` opcode names), and the suite plus the FOREIGN KEY workload are ASan-clean. The differential harness compares output against the system `sqlite3` CLI; focused file-format and stress tests cover persistence, b-tree churn, VACUUM/REINDEX and WAL behavior.
 
 This is **not yet a claim of complete SQLite 1:1 parity**. The remaining core gaps are tracked explicitly below rather than hidden behind a percentage.
 
@@ -26,7 +26,7 @@ This is **not yet a claim of complete SQLite 1:1 parity**. The remaining core ga
 
 The parity definition and completion tracker is issue [#2](https://github.com/godofecht/flow-sqlite/issues/2). The current workstreams are:
 
-- [#3](https://github.com/godofecht/flow-sqlite/issues/3) — real FOREIGN KEY enforcement and FK pragmas.
+- ~~#3 — real FOREIGN KEY enforcement and FK pragmas~~ (closed at milestone 39: column- and table-level `REFERENCES` with `PRAGMA foreign_keys=ON`, immediate child checks on INSERT/UPDATE/DELETE, parent-side ON DELETE/UPDATE CASCADE / SET NULL / SET DEFAULT / RESTRICT, `DEFERRABLE INITIALLY DEFERRED` checked at COMMIT / the autocommit boundary, composite FKs, partial-NULL MATCH SIMPLE, and self-references — all diff-verified against sqlite3).
 - ~~#4 — true AUTOINCREMENT and `sqlite_sequence` semantics~~ (closed at milestone 38: the counter table is created at CREATE time, rows appear at first insert, auto rowids follow SQLite's `max(seq+1, maxRowid)` rule, explicit rowids bump `seq`, direct writes take effect, DROP removes the row, and the counter persists across reloads).
 - [#5](https://github.com/godofecht/flow-sqlite/issues/5) — overflow pages and canonical SQLite freelist trunk/leaf format.
 - [#6](https://github.com/godofecht/flow-sqlite/issues/6) — canonical `sqlite_schema.sql` / CREATE SQL fidelity.

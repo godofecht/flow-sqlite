@@ -90,7 +90,11 @@ export struct Table {
                         # tables: the pk autoindex is a real index there)
     sql: ptr<u8>,       # the CREATE TABLE text as typed (what sqlite_master.sql
                         # stores; reloads re-parse it to rebuild the table)
-    sql_len: i32
+    sql_len: i32,
+    # foreign keys declared on this table (child side), in declaration order
+    fks: ptr<FkDef>,
+    fk_cap: i32,
+    fk_count: i32
 }
 
 # A secondary index: a separate b-tree (see idxtree.flow) keyed by the
@@ -230,6 +234,12 @@ export struct Database {
     in_internal: i32,   # > 0 while the engine itself creates a sqlite_* table
                         # (sqlite_sequence): bypasses the reserved-name check
     foreign_keys: i32,  # PRAGMA foreign_keys flag (connection-scoped)
+    # deferred-FK pending queue: child table indices whose deferred
+    # constraints must be re-checked at the next statement boundary
+    # (autocommit) or at COMMIT. Cleared by ROLLBACK.
+    fk_pending: ptr<i32>,
+    fk_pend_cap: i32,
+    fk_pend_count: i32
     cache_size: i32,    # PRAGMA cache_size (connection-scoped; 0 = unset)
     # ---- connection-scoped PRAGMA flags (sqlite defaults; set-forms store
     # the value and the get-form reports it, like sqlite's per-connection
@@ -402,6 +412,9 @@ export function db_init(db: ptr<Database>) {
     db[0].trig_depth = 0
     db[0].in_internal = 0
     db[0].foreign_keys = 0
+    db[0].fk_pending = null
+    db[0].fk_pend_cap = 0
+    db[0].fk_pend_count = 0
     db[0].cache_size = 0
     db[0].p_sync = 2
     db[0].p_temp = 0
@@ -976,7 +989,8 @@ function temp_table_clone(src: Table) -> Table {
         name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, col_count: 0,
         cols: null, col_cap: 0, row_count: 0, rows: null, row_cap: 0,
         next_rowid: 0, ainc: 0, strict: 0, rootpage: 0, schema_rowid: 0,
-        check_count: 0, checks: null, checks_cap: 0
+        check_count: 0, checks: null, checks_cap: 0, fks: null, fk_cap: 0,
+        fk_count: 0
     }
     buf_copy(d.name.b, 127, src.name.b, 128)
     d.temp = src.temp
@@ -986,6 +1000,15 @@ function temp_table_clone(src: Table) -> Table {
     d.next_rowid = src.next_rowid
     d.ainc = src.ainc
     d.strict = src.strict
+    if src.fk_count > 0 {
+        fkarr_grow(&d.fks, &d.fk_cap, src.fk_count)
+        let mut fk0: i32 = 0
+        while fk0 < src.fk_count {
+            d.fks[fk0] = src.fks[fk0]
+            fk0 = fk0 + 1
+        }
+        d.fk_count = src.fk_count
+    }
     d.rootpage = src.rootpage
     d.schema_rowid = src.schema_rowid
     d.check_count = src.check_count
@@ -1539,7 +1562,8 @@ export function tabarr_grow(db: ptr<Database>, need: i32) {
         name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, col_count: 0,
         cols: null, col_cap: 0, row_count: 0, rows: null, row_cap: 0,
         next_rowid: 0, ainc: 0, strict: 0, rootpage: 0, schema_rowid: 0,
-        check_count: 0, checks: null, checks_cap: 0
+        check_count: 0, checks: null, checks_cap: 0, fks: null, fk_cap: 0,
+        fk_count: 0
     }
     i = i + 1
 }

@@ -15,7 +15,8 @@ import sqlite.tokenizer {
 }
 import sqlite.dynarr {
     i32arr_grow, valarr_grow, coldefarr_grow, namearr_grow, selarr_grow,
-    tokarr_grow, exparr_grow, pair_i32_grow, name_i32_grow, mem_free, SZ_SELECT
+    tokarr_grow, exparr_grow, pair_i32_grow, name_i32_grow, fkarr_grow,
+    mem_free, SZ_SELECT
 }
 import sqlite.perf { ph_now, ph_add, PH_PARSE }
 import sqlite.ast {
@@ -35,7 +36,9 @@ import sqlite.ast {
     SET_EXCEPT_ALL, SET_EXCEPT,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
     EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN,
-    WinSpec,
+    WinSpec, FkDef,
+    FK_ACT_NONE, FK_ACT_RESTRICT, FK_ACT_CASCADE, FK_ACT_SET_NULL,
+    FK_ACT_SET_DEFAULT, FK_DEF_IMMEDIATE, FK_DEF_DEFERRED,
     WF_UNBOUNDED_PRECEDING, WF_OFFSET_PRECEDING, WF_CURRENT_ROW,
     WF_OFFSET_FOLLOWING, WF_UNBOUNDED_FOLLOWING,
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
@@ -4242,11 +4245,19 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                     return 0
                 }
             } elif p_kw(p, "REFERENCES") == 1 {
-                # accepted but not enforced (SQLite without PRAGMA
-                # foreign_keys=ON behaves the same)
-                if parse_fk_clause(p) == 0 {
+                # column-level FK: the current column is the child side
+                p_advance(p)
+                # single-element heap array (local array<NameBuf,1> would hit
+                # the transpiler's rvalue-ternary bug — see table-level FK)
+                let mut cc: ptr<NameBuf> = null
+                let mut cccap: i32 = 0
+                namearr_grow(&cc, &cccap, 1)
+                cc[0] = s[0].create.cols[ncols].name
+                if parse_fk_clause(p, s, cc, 1) == 0 {
+                    mem_free(cc as ptr<void>)
                     return 0
                 }
+                mem_free(cc as ptr<void>)
             } elif p_kw(p, "AUTOINCREMENT") == 1 {
                 p_advance(p)
                 if s[0].create.cols[ncols].pk == 0 or col_type_is_integer(tn, tnlen) == 0 {
@@ -4356,11 +4367,25 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
             p_advance(p)
             # FOREIGN KEY (a, b) REFERENCES ...
             if p_accept_op(p, "(") == 1 {
-                let mut scratch2: NameBuf = NameBuf { b: [] }
+                # NOTE: child names are collected in a HEAP array (namearr),
+                # not a local array<NameBuf,16>: the transpiler emits
+                # bounds-checked ternaries for local struct arrays, which are
+                # rvalues in strict C11, so field writes (cnames[n].b) would
+                # land on a discarded temporary.
+                let mut cnames: ptr<NameBuf> = null
+                let mut cn_cap: i32 = 0
+                let mut ncn: i32 = 0
                 while true {
-                    if p_read_name(p, scratch2.b, 127) == 0 {
+                    if ncn >= 16 {
+                        p_set_err(p, "too many columns on foreign key")
                         return 0
                     }
+                    namearr_grow(&cnames, &cn_cap, ncn + 1)
+                    if p_read_name(p, cnames[ncn].b, 127) == 0 {
+                        mem_free(cnames as ptr<void>)
+                        return 0
+                    }
+                    ncn = ncn + 1
                     if p_accept_op(p, ",") == 1 {
                         continue
                     }
@@ -4368,11 +4393,17 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                 }
                 if p_accept_op(p, ")") == 0 {
                     p_set_err(p, "expected )")
+                    mem_free(cnames as ptr<void>)
                     return 0
                 }
-            }
-            if parse_fk_clause(p) == 0 {
-                return 0
+                if p_kw(p, "REFERENCES") == 1 {
+                    p_advance(p)
+                }
+                if parse_fk_clause(p, s, cnames, ncn) == 0 {
+                    mem_free(cnames as ptr<void>)
+                    return 0
+                }
+                mem_free(cnames as ptr<void>)
             }
         } elif p_kw(p, "CONSTRAINT") == 1 {
             p_advance(p)
@@ -4705,18 +4736,36 @@ function parse_table_check(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
 # REFERENCES ... — parse-and-ignore foreign key clause (no enforcement).
 # Column form: REFERENCES table [(cols)] [actions]; called with the
 # REFERENCES token already consumed.
-function parse_fk_clause(p: ptr<Parser>) -> i32 {
-    let mut scratch: NameBuf = NameBuf { b: [] }
-    if p_read_name(p, scratch.b, 127) == 0 {
+function parse_fk_clause(p: ptr<Parser>, s: ptr<Stmt>, child: ptr<NameBuf>, nchild: i32) -> i32 {
+    let n: i32 = s[0].create.fk_count
+    fkarr_grow(&s[0].create.fks, &s[0].create.fk_cap, n + 1)
+    let mut f: FkDef = s[0].create.fks[n]
+    f.ncols = nchild
+    let mut i: i32 = 0
+    while i < nchild {
+        f.cnames[i] = child[i]
+        f.cidx[i] = 0 - 1
+        f.pidx[i] = 0 - 1
+        i = i + 1
+    }
+    f.on_delete = FK_ACT_NONE
+    f.on_update = FK_ACT_NONE
+    f.deferrable = FK_DEF_IMMEDIATE
+    # REFERENCES <parent>
+    if p_read_name(p, f.parent.b, 127) == 0 {
         return 0
     }
+    # [(pcol, ...)] — when named, its length must equal the child list
+    # (SQLite reports this at CREATE, regardless of whether the parent
+    # table exists yet)
     if p_accept_op(p, "(") == 1 {
-        let mut scratch2: NameBuf = NameBuf { b: [] }
-        while true {
-            if p_read_name(p, scratch2.b, 127) == 0 {
+        let mut k: i32 = 0
+        while k < 16 {
+            if p_read_name(p, f.pnames[k].b, 127) == 0 {
                 return 0
             }
             if p_accept_op(p, ",") == 1 {
+                k = k + 1
                 continue
             }
             break
@@ -4725,48 +4774,84 @@ function parse_fk_clause(p: ptr<Parser>) -> i32 {
             p_set_err(p, "expected )")
             return 0
         }
+        if k + 1 != nchild {
+            p_set_err(p, "number of columns in foreign key does not match the number of columns in the referenced table")
+            return 0
+        }
+        f.pcol_given = 1
+    } else {
+        f.pcol_given = 0   # implicit: the parent's PRIMARY KEY
     }
     # ON DELETE/UPDATE <action> | MATCH name | [NOT] DEFERRABLE [INITIALLY x]
     while true {
         if p_kw(p, "ON") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD {
             p_advance(p)
-            p_advance(p)   # DELETE | UPDATE | INSERT
+            let mut is_del: i32 = 0
+            if p_accept_kw(p, "DELETE") == 1 {
+                is_del = 1
+            } elif p_accept_kw(p, "UPDATE") == 0 {
+                p_set_err(p, "expected foreign key action")
+                return 0
+            }
+            let mut act: i32 = FK_ACT_NONE
             if p_kw(p, "SET") == 1 {
                 p_advance(p)
-                if p_accept_kw(p, "NULL") == 0 and p_accept_kw(p, "DEFAULT") == 0 {
+                if p_accept_kw(p, "NULL") == 1 {
+                    act = FK_ACT_SET_NULL
+                } elif p_accept_kw(p, "DEFAULT") == 1 {
+                    act = FK_ACT_SET_DEFAULT
+                } else {
                     p_set_err(p, "expected SET NULL or SET DEFAULT")
                     return 0
                 }
-            } elif p_accept_kw(p, "CASCADE") == 0 and p_accept_kw(p, "RESTRICT") == 0 and p_accept_kw(p, "NO") == 0 {
+            } elif p_accept_kw(p, "CASCADE") == 1 {
+                act = FK_ACT_CASCADE
+            } elif p_accept_kw(p, "RESTRICT") == 1 {
+                act = FK_ACT_RESTRICT
+            } elif p_accept_kw(p, "NO") == 1 {
+                if p_accept_kw(p, "ACTION") == 0 {
+                    p_set_err(p, "expected NO ACTION")
+                    return 0
+                }
+                act = FK_ACT_NONE
+            } else {
                 p_set_err(p, "expected foreign key action")
                 return 0
+            }
+            if is_del == 1 {
+                f.on_delete = act
             } else {
-                if p[0].toks[p[0].pos - 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos - 1, "NO") == 1 {
-                    if p_accept_kw(p, "ACTION") == 0 {
-                        p_set_err(p, "expected NO ACTION")
-                        return 0
-                    }
-                }
+                f.on_update = act
             }
         } elif p_kw(p, "MATCH") == 1 {
             p_advance(p)
+            let mut scratch: NameBuf = NameBuf { b: [] }
             if p_read_name(p, scratch.b, 127) == 0 {
                 return 0
             }
-        } elif p_kw(p, "DEFERRABLE") == 1 or p_kw(p, "NOT") == 1 {
+        } elif p_kw(p, "DEFERRABLE") == 1 {
             p_advance(p)
-            p_accept_kw(p, "DEFERRABLE")
             if p_kw(p, "INITIALLY") == 1 {
                 p_advance(p)
-                if p_accept_kw(p, "DEFERRED") == 0 and p_accept_kw(p, "IMMEDIATE") == 0 {
+                if p_accept_kw(p, "DEFERRED") == 1 {
+                    f.deferrable = FK_DEF_DEFERRED
+                } elif p_accept_kw(p, "IMMEDIATE") == 0 {
                     p_set_err(p, "expected INITIALLY DEFERRED or IMMEDIATE")
                     return 0
                 }
+            }
+        } elif p_kw(p, "NOT") == 1 {
+            p_advance(p)
+            if p_accept_kw(p, "DEFERRABLE") == 0 {
+                p_set_err(p, "expected DEFERRABLE")
+                return 0
             }
         } else {
             break
         }
     }
+    s[0].create.fks[n] = f
+    s[0].create.fk_count = n + 1
     return 1
 }
 
@@ -5124,9 +5209,18 @@ function parse_add_column(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                 return 0
             }
         } elif p_kw(p, "REFERENCES") == 1 {
-            if parse_fk_clause(p) == 0 {
+            # parsed into s.create.fks (discarded for ALTER — the ADD COLUMN
+            # executor has its own path; the clause is accepted so the syntax
+            # round-trips, matching pre-milestone-39 behavior)
+            let mut cc: ptr<NameBuf> = null
+            let mut cccap2: i32 = 0
+            namearr_grow(&cc, &cccap2, 1)
+            cc[0] = cd.name
+            if parse_fk_clause(p, s, cc, 1) == 0 {
+                mem_free(cc as ptr<void>)
                 return 0
             }
+            mem_free(cc as ptr<void>)
         } elif p_kw(p, "COLLATE") == 1 {
             p_advance(p)
             let mut cnm2: NameBuf = NameBuf { b: [] }
