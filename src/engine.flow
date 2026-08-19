@@ -5766,7 +5766,15 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
                         continue
                     }
                     if fk_child_matches(db, cti, k, pti, prow, crow) == 1 {
-                        if action == FK_ACT_NONE or action == FK_ACT_RESTRICT {
+                        if action == FK_ACT_RESTRICT {
+                            # RESTRICT is ALWAYS enforced immediately, even
+                            # on DEFERRABLE INITIALLY DEFERRED constraints
+                            # (sqlite foreignkeys.html: unlike NO ACTION it
+                            # can never be deferred — pinned: the DELETE
+                            # errors at the statement, the txn survives)
+                            db_set_err(db, "FOREIGN KEY constraint failed")
+                            return 1
+                        } elif action == FK_ACT_NONE {
                             if defd == 1 {
                                 fk_enqueue(db, cti)
                             } else {
@@ -5854,73 +5862,116 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
 }
 
 # remove a queued cascade-delete target (table cti, rowid rid) from memory
-# and disk. Recurses into the child's own parent-side FKs first (grandchild
-# cascades). No triggers, no changes().
-function fk_cascade_remove(db: ptr<Database>, cti: i32, rid: i64) -> i32 {
-    let mut idx: i32 = 0 - 1
-    let mut i: i32 = 0
-    while i < db[0].tables[cti].row_count {
-        if db[0].tables[cti].rows[i].rowid == rid {
-            idx = i
+# and disk. Iterative WORKLIST: circular FK graphs (a <-> b ON DELETE
+# CASCADE) must not recurse — the old recursive form grew the stack without
+# bound on a cycle and segfaulted. Each (table, rowid) is processed at most
+# once; grandchild cascades discovered while removing a row are appended to
+# the worklist. `skip_ti`/`skip_rids` name the statement's DIRECT delete
+# rows (table skip_ti, rowids skip_rids[0..nskip)): those are already gone
+# from the b-tree (the caller deleted them) and are cleaned from memory by
+# the caller's own pass, so the worklist must not touch them again. No
+# triggers, no changes().
+function fk_cascade_remove(db: ptr<Database>, cti: i32, rid: i64, skip_ti: i32, skip_rids: ptr<i64>, nskip: i32) -> i32 {
+    let mut wcap: i32 = 16
+    let mut wc: ptr<i32> = i32arr_alloc(wcap)
+    let mut wr: ptr<i64> = i64arr_alloc(wcap)
+    let mut wn: i32 = 0
+    wc[0] = cti
+    wr[0] = rid
+    wn = 1
+    let mut head: i32 = 0
+    while head < wn {
+        let t2: i32 = wc[head]
+        let r2: i64 = wr[head]
+        head = head + 1
+        # the statement's own direct-delete rows are skipped: the caller
+        # already removed them from the b-tree and frees them from memory
+        if skip_ti >= 0 and t2 == skip_ti {
+            let mut sk: i32 = 0
+            let mut is_direct: i32 = 0
+            while sk < nskip {
+                if skip_rids[sk] == r2 {
+                    is_direct = 1
+                }
+                sk = sk + 1
+            }
+            if is_direct == 1 {
+                continue
+            }
         }
-        i = i + 1
-    }
-    if idx < 0 {
-        return 0
-    }
-    let row: Row = db[0].tables[cti].rows[idx]
-    # grandchild cascades first
-    let mut dcs: ptr<i32> = null
-    let mut dcs_cap: i32 = 0
-    let mut drs: ptr<i64> = null
-    let mut drs_cap: i32 = 0
-    let mut nd: i32 = 0
-    let zr: Row = Row { cells: null, cap: 0, rowid: 0 }
-    if fk_parent_apply(db, cti, row, zr, 0, &dcs, &dcs_cap, &drs, &drs_cap, &nd) != 0 {
+        # find the row by rowid; already removed -> nothing to do
+        let mut idx: i32 = 0 - 1
+        let mut i: i32 = 0
+        while i < db[0].tables[t2].row_count {
+            if db[0].tables[t2].rows[i].rowid == r2 {
+                idx = i
+            }
+            i = i + 1
+        }
+        if idx < 0 {
+            continue
+        }
+        let row: Row = db[0].tables[t2].rows[idx]
+        # grandchild cascades append to the worklist; deferred NO ACTION /
+        # RESTRICT children register for the boundary/COMMIT check
+        let mut dcs: ptr<i32> = null
+        let mut dcs_cap: i32 = 0
+        let mut drs: ptr<i64> = null
+        let mut drs_cap: i32 = 0
+        let mut nd: i32 = 0
+        let zr: Row = Row { cells: null, cap: 0, rowid: 0 }
+        if fk_parent_apply(db, t2, row, zr, 0, &dcs, &dcs_cap, &drs, &drs_cap, &nd) != 0 {
+            mem_free(wc as ptr<void>)
+            mem_free(wr as ptr<void>)
+            if dcs != null {
+                mem_free(dcs as ptr<void>)
+            }
+            if drs != null {
+                mem_free(drs as ptr<void>)
+            }
+            return 1
+        }
+        let mut q: i32 = 0
+        while q < nd {
+            i32arr_grow(&wc, &wcap, wn + 1)
+            i64arr_grow(&wr, &wcap, wn + 1)
+            wc[wn] = dcs[q]
+            wr[wn] = drs[q]
+            wn = wn + 1
+            q = q + 1
+        }
         if dcs != null {
             mem_free(dcs as ptr<void>)
         }
         if drs != null {
             mem_free(drs as ptr<void>)
         }
-        return 1
-    }
-    let mut q: i32 = 0
-    while q < nd {
-        if fk_cascade_remove(db, dcs[q], drs[q]) != 0 {
-            mem_free(dcs as ptr<void>)
-            mem_free(drs as ptr<void>)
+        if db_delete_row(db, t2, row) != 0 {
+            db_set_err(db, "delete failed")
+            mem_free(wc as ptr<void>)
+            mem_free(wr as ptr<void>)
             return 1
         }
-        q = q + 1
-    }
-    if dcs != null {
-        mem_free(dcs as ptr<void>)
-    }
-    if drs != null {
-        mem_free(drs as ptr<void>)
-    }
-    if db_delete_row(db, cti, row) != 0 {
-        db_set_err(db, "delete failed")
-        return 1
-    }
-    # maintain every index on the table
-    let mut ki: i32 = 0
-    while ki < db[0].index_count {
-        if buf_eq_ci(db[0].indexes[ki].table.b, db[0].tables[cti].name.b) == 1 {
-            idx_maintain_delete(db, ki, row)
+        # maintain every index on the table
+        let mut ki: i32 = 0
+        while ki < db[0].index_count {
+            if buf_eq_ci(db[0].indexes[ki].table.b, db[0].tables[t2].name.b) == 1 {
+                idx_maintain_delete(db, ki, row)
+            }
+            ki = ki + 1
         }
-        ki = ki + 1
+        # remove from memory (shift down)
+        let mut j2: i32 = idx
+        while j2 < db[0].tables[t2].row_count - 1 {
+            db[0].tables[t2].rows[j2] = db[0].tables[t2].rows[j2 + 1]
+            j2 = j2 + 1
+        }
+        db[0].tables[t2].row_count = db[0].tables[t2].row_count - 1
+        db[0].tables[t2].rows[db[0].tables[t2].row_count] = Row { cells: null, cap: 0, rowid: 0 }
+        row_free(&row)
     }
-    # remove from memory (shift down)
-    let mut j2: i32 = idx
-    while j2 < db[0].tables[cti].row_count - 1 {
-        db[0].tables[cti].rows[j2] = db[0].tables[cti].rows[j2 + 1]
-        j2 = j2 + 1
-    }
-    db[0].tables[cti].row_count = db[0].tables[cti].row_count - 1
-    db[0].tables[cti].rows[db[0].tables[cti].row_count] = Row { cells: null, cap: 0, rowid: 0 }
-    row_free(&row)
+    mem_free(wc as ptr<void>)
+    mem_free(wr as ptr<void>)
     return 0
 }
 
@@ -7382,11 +7433,15 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
     let mut rkeys: ptr<Row> = null
     let mut rkeys_cap: i32 = 0
     let mut nrret: i32 = 0
-    # delete matching rows from the b-tree, collecting their indices; a
-    # single-table scope frame lets subqueries in WHERE reference the
+    # delete matching rows from the b-tree, collecting their indices (and
+    # rowids — the index can go stale when same-table cascades shift the
+    # array, so the final memory pass and the cascade skip set use rowids);
+    # a single-table scope frame lets subqueries in WHERE reference the
     # candidate row (correlated subqueries)
     let mut del: ptr<i32> = null
     let mut del_cap: i32 = 0
+    let mut del_rids: ptr<i64> = null
+    let mut del_rids_cap: i32 = 0
     let mut ndel: i32 = 0
     let mut dtis: array<i32, 1> = []
     dtis[0] = ti
@@ -7469,10 +7524,15 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
                 let atrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_AFTER, 0, row, 1, row, null, 0)
                 if atrc != 0 and atrc != RAISE_IGNORE {
                     mem_free(del as ptr<void>)
+                    if del_rids != null {
+                        mem_free(del_rids as ptr<void>)
+                    }
                     return atrc
                 }
                 i32arr_grow(&del, &del_cap, ndel + 1)
+                i64arr_grow(&del_rids, &del_rids_cap, ndel + 1)
                 del[ndel] = ridx
+                del_rids[ndel] = row.rowid
                 # RETURNING reflects the OLD (pre-delete) row values
                 ret_collect(db, p, ti, d[0].ret, row, &rrows, &rrows_cap, &rkeys, &rkeys_cap, &nrret)
                 ndel = ndel + 1
@@ -7529,10 +7589,15 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
             let atrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_AFTER, 0, row, 1, row, null, 0)
             if atrc != 0 and atrc != RAISE_IGNORE {
                 mem_free(del as ptr<void>)
+                if del_rids != null {
+                    mem_free(del_rids as ptr<void>)
+                }
                 return atrc
             }
             i32arr_grow(&del, &del_cap, ndel + 1)
+            i64arr_grow(&del_rids, &del_rids_cap, ndel + 1)
             del[ndel] = r
+            del_rids[ndel] = row.rowid
             ndel = ndel + 1
             r = r + 1
         }
@@ -7564,11 +7629,14 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
             }
             fki = fki + 1
         }
-        # apply cross-table cascade deletes now (same-table ones after del[])
+        # apply cross-table cascade deletes now (same-table ones after del[]).
+        # Both passes share one worklist per target and skip the statement's
+        # own direct-delete rows (del_rids) — those are already gone from the
+        # b-tree and the del[] memory pass below frees them.
         let mut qi: i32 = 0
         while qi < nd {
             if dcs[qi] != ti {
-                if fk_cascade_remove(db, dcs[qi], drs[qi]) != 0 {
+                if fk_cascade_remove(db, dcs[qi], drs[qi], ti, del_rids, ndel) != 0 {
                     mem_free(dcs as ptr<void>)
                     mem_free(drs as ptr<void>)
                     return 1
@@ -7585,13 +7653,13 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
                 let mut already: i32 = 0
                 let mut aj: i32 = 0
                 while aj < ndel {
-                    if db[0].tables[ti].rows[del[aj]].rowid == drs[qi2] {
+                    if del_rids[aj] == drs[qi2] {
                         already = 1
                     }
                     aj = aj + 1
                 }
                 if already == 0 {
-                    if fk_cascade_remove(db, ti, drs[qi2]) != 0 {
+                    if fk_cascade_remove(db, ti, drs[qi2], ti, del_rids, ndel) != 0 {
                         mem_free(dcs as ptr<void>)
                         mem_free(drs as ptr<void>)
                         return 1
@@ -7603,24 +7671,45 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
         mem_free(dcs as ptr<void>)
         mem_free(drs as ptr<void>)
     }
-    # remove the rows from memory (highest index first keeps indices valid).
-    # Each deleted row's cells are freed; the vacated slot is zeroed so the
+    # remove the direct rows from memory. ROWID tables: match by rowid,
+    # because same-table cascades may have shifted the array and the
+    # scan-time indices in del[] are stale. WITHOUT ROWID tables: rows have
+    # no rowid (all 0), so match by the scan-time index instead — same-table
+    # cascades cannot fire for them (the FK worklist keys on rowids). Each
+    # deleted row's cells are freed; the vacated slot is zeroed so the
     # trailing duplicate struct cannot be double-freed later.
     let mut i: i32 = ndel - 1
     while i >= 0 {
-        let ridx: i32 = del[i]
-        let mut gone: Row = db[0].tables[ti].rows[ridx]
-        let mut j2: i32 = ridx
-        while j2 < db[0].tables[ti].row_count - 1 {
-            db[0].tables[ti].rows[j2] = db[0].tables[ti].rows[j2 + 1]
-            j2 = j2 + 1
+        let mut ridx: i32 = 0 - 1
+        if db[0].tables[ti].wr == 0 {
+            let want_rid: i64 = del_rids[i]
+            let mut j3: i32 = 0
+            while j3 < db[0].tables[ti].row_count {
+                if db[0].tables[ti].rows[j3].rowid == want_rid {
+                    ridx = j3
+                }
+                j3 = j3 + 1
+            }
+        } else {
+            ridx = del[i]
         }
-        db[0].tables[ti].row_count = db[0].tables[ti].row_count - 1
-        db[0].tables[ti].rows[db[0].tables[ti].row_count] = Row { cells: null, cap: 0, rowid: 0 }
-        row_free(&gone)
+        if ridx >= 0 and ridx < db[0].tables[ti].row_count {
+            let mut gone: Row = db[0].tables[ti].rows[ridx]
+            let mut j2: i32 = ridx
+            while j2 < db[0].tables[ti].row_count - 1 {
+                db[0].tables[ti].rows[j2] = db[0].tables[ti].rows[j2 + 1]
+                j2 = j2 + 1
+            }
+            db[0].tables[ti].row_count = db[0].tables[ti].row_count - 1
+            db[0].tables[ti].rows[db[0].tables[ti].row_count] = Row { cells: null, cap: 0, rowid: 0 }
+            row_free(&gone)
+        }
         i = i - 1
     }
     mem_free(del as ptr<void>)
+    if del_rids != null {
+        mem_free(del_rids as ptr<void>)
+    }
     if d[0].ret.has == 1 {
         ret_finish(db, p, ti, d[0].ret, rrows, rkeys, nrret, res, nres, mode)
         if rrows != null {
@@ -16738,6 +16827,9 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                     txn_commit_all(db)
                     db[0].txn = 0
                     db[0].txn_implicit = 0
+                    # sqlite switches PRAGMA defer_foreign_keys back OFF when
+                    # the outermost transaction commits
+                    db[0].p_defer = 0
                     temp_snap_discard(db, &db[0].tx_snap)
                     temp_snap_discard(db, &db[0].stmt_snap)
                     sp_discard_above(db, 0 - 1)
@@ -16752,6 +16844,9 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 txn_rollback_all(db)
                 db[0].txn = 0
                 db[0].txn_implicit = 0
+                # sqlite switches PRAGMA defer_foreign_keys back OFF when
+                # the outermost transaction rolls back
+                db[0].p_defer = 0
                 db_reload_all(db)
                 temp_snap_restore(db, &db[0].tx_snap)
                 temp_snap_discard(db, &db[0].stmt_snap)
@@ -16796,11 +16891,13 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 sp_discard_above(db, si - 1)
                 db[0].sp_count = si
                 # releasing the outermost savepoint of an implicit transaction
-                # commits it and resumes autocommit (sqlite semantics)
+                # commits it and resumes autocommit (sqlite semantics) — and
+                # resets defer_foreign_keys like any other commit
                 if db[0].sp_count == 0 and db[0].txn_implicit == 1 {
                     txn_commit_all(db)
                     db[0].txn = 0
                     db[0].txn_implicit = 0
+                    db[0].p_defer = 0
                 }
             }
         } elif s.kind == ST_ROLLBACK_TO {
@@ -16866,6 +16963,9 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                 if rc == 3 {
                     txn_rollback_all(db)
                     db[0].txn = 0
+                    # OR ROLLBACK ends the whole transaction: defer_foreign_keys
+                    # resets like any other rollback
+                    db[0].p_defer = 0
                     db_reload_all(db)
                     temp_snap_restore(db, &db[0].tx_snap)
                     temp_snap_discard(db, &db[0].stmt_snap)
@@ -16899,6 +16999,9 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                         rc = 1
                     }
                 }
+                # every autocommit write statement ends its implicit
+                # transaction here — sqlite switches PRAGMA
+                # defer_foreign_keys back OFF at that boundary
                 if rc == 3 {
                     txn_rollback_all(db)
                     db_reload_all(db)
@@ -16917,6 +17020,7 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                     txn_commit_all(db)
                     temp_snap_discard(db, &db[0].stmt_snap)
                 }
+                db[0].p_defer = 0
             } else {
                 # SELECT / ATTACH / DETACH: no journaling needed (attach
                 # opens its own file; detach closes one — neither is undoable

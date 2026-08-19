@@ -1368,6 +1368,84 @@ function main() -> i32 {
     db_exec(dbp, "INSERT INTO m9fc VALUES (13, 123);")
     pass = pass + run_check(dbp, "SELECT count(*) FROM m9fc", 3, "foreign_keys=OFF disables checks")
     total = total + 1
+    # ---- deferred FK edge cases (milestone 41) ----
+    db_exec(dbp, "PRAGMA foreign_keys=ON;")
+    # autocommit: defer_foreign_keys=ON defers the check to the end of the
+    # statement, which FAILS the bad INSERT and rolls it back; the pragma
+    # then auto-resets to OFF (sqlite pinned)
+    db_exec(dbp, "PRAGMA defer_foreign_keys=ON;")
+    pass = pass + run_check_err(dbp, "INSERT INTO m9fc VALUES (14, 999);", "autocommit deferred bad insert fails at statement end")
+    total = total + 1
+    pass = pass + run_check(dbp, "PRAGMA defer_foreign_keys", 0, "autocommit: defer_foreign_keys auto-resets after statement")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m9fc", 3, "autocommit deferred failed insert rolled back")
+    total = total + 1
+    # explicit txn: deferred NO ACTION fires at COMMIT (statement fails, txn
+    # stays open, rows survive); ROLLBACK restores
+    db_exec(dbp, "CREATE TABLE m41p(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "CREATE TABLE m41c(x INTEGER, y INTEGER REFERENCES m41p(a) ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED);")
+    db_exec(dbp, "INSERT INTO m41p VALUES (1, 'one');")
+    db_exec(dbp, "INSERT INTO m41c VALUES (10, 1);")
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "DELETE FROM m41p WHERE a = 1;")
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41p", 0, "deferred NO ACTION: delete succeeds inside txn")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "COMMIT;", "deferred NO ACTION: COMMIT fails")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41p", 0, "failed COMMIT leaves txn open")
+    total = total + 1
+    db_exec(dbp, "ROLLBACK;")
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41p", 1, "ROLLBACK restores the parent row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41c", 1, "child row intact after rollback")
+    total = total + 1
+    # deferred RESTRICT fires immediately, never at COMMIT (sqlite pinned)
+    db_exec(dbp, "CREATE TABLE m41p2(a INTEGER PRIMARY KEY, b TEXT);")
+    db_exec(dbp, "CREATE TABLE m41c2(x INTEGER, y INTEGER REFERENCES m41p2(a) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);")
+    db_exec(dbp, "INSERT INTO m41p2 VALUES (1, 'one');")
+    db_exec(dbp, "INSERT INTO m41c2 VALUES (10, 1);")
+    db_exec(dbp, "BEGIN;")
+    pass = pass + run_check_err(dbp, "DELETE FROM m41p2 WHERE a = 1;", "deferred RESTRICT fires immediately")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41p2", 1, "RESTRICT blocked the delete, txn continues")
+    total = total + 1
+    db_exec(dbp, "ROLLBACK;")
+    # circular deferred cascade (the pre-fix stack-overflow crash): the
+    # inserts must run inside a transaction (deferred checks would reject
+    # them one-by-one in autocommit), then one DELETE removes both sides
+    # of the cycle
+    db_exec(dbp, "CREATE TABLE m41a(x INTEGER PRIMARY KEY, b_y INTEGER REFERENCES m41b(y) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);")
+    db_exec(dbp, "CREATE TABLE m41b(y INTEGER PRIMARY KEY, a_x INTEGER REFERENCES m41a(x) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);")
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO m41a VALUES (1, 10);")
+    db_exec(dbp, "INSERT INTO m41b VALUES (10, 1);")
+    db_exec(dbp, "INSERT INTO m41a VALUES (2, 20);")
+    db_exec(dbp, "INSERT INTO m41b VALUES (20, 2);")
+    db_exec(dbp, "COMMIT;")
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "DELETE FROM m41a WHERE x = 1;")
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41a", 1, "circular cascade: a side deleted")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41b", 1, "circular cascade: b side deleted too")
+    total = total + 1
+    db_exec(dbp, "COMMIT;")
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41a", 1, "circular cascade survives commit")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41b", 1, "circular cascade b survives commit")
+    total = total + 1
+    # self-referential deferred cascade removes the whole chain
+    db_exec(dbp, "CREATE TABLE m41e(id INTEGER PRIMARY KEY, mgr INTEGER REFERENCES m41e(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);")
+    db_exec(dbp, "INSERT INTO m41e VALUES (1, NULL);")
+    db_exec(dbp, "INSERT INTO m41e VALUES (2, 1);")
+    db_exec(dbp, "INSERT INTO m41e VALUES (3, 2);")
+    db_exec(dbp, "INSERT INTO m41e VALUES (4, 3);")
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "DELETE FROM m41e WHERE id = 1;")
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41e", 0, "self-ref deferred cascade removes the chain")
+    total = total + 1
+    db_exec(dbp, "COMMIT;")
+    pass = pass + run_check(dbp, "SELECT count(*) FROM m41e", 0, "self-ref cascade committed")
+    total = total + 1
     # sqlite_master introspection
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='m9u'", 1, "autoindex in catalog")
     total = total + 1
