@@ -1732,6 +1732,20 @@ function load_table(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
         db[0].table_count = ti + 1
         return 0
     }
+    # the rowid-alias column (exactly column-level INTEGER PRIMARY KEY): its
+    # cell must read back as the b-tree key. SQLite stores the alias as NULL
+    # in the record and derives the value from the rowid on read, so a
+    # sqlite-written record decodes with NULL here; flow's own records carry
+    # the value, which equals the rowid by construction — either way the cell
+    # is the key.
+    let mut pk_i: i32 = 0 - 1
+    let mut c9: i32 = 0
+    while c9 < ncols {
+        if db[0].tables[ti].cols[c9].pk == 1 and db[0].tables[ti].cols[c9].pk_rowid == 1 {
+            pk_i = c9
+        }
+        c9 = c9 + 1
+    }
     # load rows from the table's b-tree (b-tree scan yields rowid order)
     let mut cur: BtreeCursor = BtreeCursor { stk: [], depth: 0 }
     btree_first(file, db[0].tables[ti].rootpage, &cur)
@@ -1754,6 +1768,9 @@ function load_table(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
             return 1
         }
         row.rowid = k
+        if pk_i >= 0 {
+            row.cells[pk_i] = v_int(k)
+        }
         rowarr_grow(&db[0].tables[ti].rows, &db[0].tables[ti].row_cap, n + 1)
         db[0].tables[ti].rows[n] = row
         n = n + 1
@@ -12886,12 +12903,23 @@ function pragma_integrity(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultB
         }
     }
     # free-list pages are legitimately unreferenced; every other page must
-    # belong to a b-tree
+    # belong to a b-tree. Walk the canonical trunk/leaf freelist: each trunk
+    # page is [next trunk][leaf count][leaf page numbers...].
     let mut fp: i32 = f[0].freelist
     let mut guard: i32 = 0
     while fp >= 2 and fp <= f[0].page_count and guard <= f[0].page_count + 1 {
         seen[fp] = 1
         let fpg: ptr<u8> = pager_get(f, fp)
+        let mut nleaf: i32 = rd32(fpg, 4)
+        let mut li: i32 = 0
+        while li < nleaf and guard <= f[0].page_count + 1 {
+            let leaf: i32 = rd32(fpg, 8 + 4 * li)
+            if leaf >= 2 and leaf <= f[0].page_count {
+                seen[leaf] = 1
+            }
+            li = li + 1
+            guard = guard + 1
+        }
         fp = rd32(fpg, 0)
         guard = guard + 1
     }
@@ -13120,7 +13148,9 @@ function exec_pragma(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, 
         return pragma_wal_checkpoint(db, pg, res, nres)
     }
     if buf_eq_str_ci(pg[0].name.b, "freelist_count") == 1 {
-        return pragma_one_int(pg, res, nres, 0)
+        # total free pages (header offset 36); the pager keeps it in sync with
+        # the trunk/leaf freelist on every free and allocate
+        return pragma_one_int(pg, res, nres, db[0].file.nfree)
     }
     if buf_eq_str_ci(pg[0].name.b, "page_count") == 1 {
         let mut f2: ptr<DbFile> = db_schema_file(db, pg[0].schema)

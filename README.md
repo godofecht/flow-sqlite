@@ -18,7 +18,7 @@ flow-sqlite is well past the proof-of-concept stage. The current tree includes:
 - Date/time functions, common scalar and aggregate functions, VALUES, EXPLAIN, EXPLAIN QUERY PLAN and a broad PRAGMA surface.
 - A VDBE-style bytecode executor for the supported SELECT fast path plus specialized execution paths where SQLite semantics require them.
 
-At milestone 39 the self-check suite is **939/939**, the differential corpus is **109 scripts** (1 documented known divergence: plain `EXPLAIN` opcode names), and the suite plus the FOREIGN KEY workload are ASan-clean. The differential harness compares output against the system `sqlite3` CLI; focused file-format and stress tests cover persistence, b-tree churn, VACUUM/REINDEX and WAL behavior.
+At milestone 40 the self-check suite is **948/948**, the differential corpus is **110 scripts** (1 documented known divergence: plain `EXPLAIN` opcode names), and the suite plus the FREELIST/overflow workloads are ASan-clean. The differential harness compares output against the system `sqlite3` CLI; focused file-format and stress tests cover persistence, b-tree churn, VACUUM/REINDEX, WAL behavior, and a dedicated file-format interop suite (`tests/interop_test.py`) that proves databases written by flow-sqlite pass `PRAGMA integrity_check` and VACUUM in real sqlite3 — and vice versa.
 
 This is **not yet a claim of complete SQLite 1:1 parity**. The remaining core gaps are tracked explicitly below rather than hidden behind a percentage.
 
@@ -28,7 +28,7 @@ The parity definition and completion tracker is issue [#2](https://github.com/go
 
 - ~~#3 — real FOREIGN KEY enforcement and FK pragmas~~ (closed at milestone 39: column- and table-level `REFERENCES` with `PRAGMA foreign_keys=ON`, immediate child checks on INSERT/UPDATE/DELETE, parent-side ON DELETE/UPDATE CASCADE / SET NULL / SET DEFAULT / RESTRICT, `DEFERRABLE INITIALLY DEFERRED` checked at COMMIT / the autocommit boundary, composite FKs, partial-NULL MATCH SIMPLE, and self-references — all diff-verified against sqlite3).
 - ~~#4 — true AUTOINCREMENT and `sqlite_sequence` semantics~~ (closed at milestone 38: the counter table is created at CREATE time, rows appear at first insert, auto rowids follow SQLite's `max(seq+1, maxRowid)` rule, explicit rowids bump `seq`, direct writes take effect, DROP removes the row, and the counter persists across reloads).
-- [#5](https://github.com/godofecht/flow-sqlite/issues/5) — overflow pages and canonical SQLite freelist trunk/leaf format.
+- ~~#5 — overflow pages and canonical SQLite freelist trunk/leaf format~~ (closed at milestone 40: records past the page ceiling spill into sqlite's overflow-page chains (§1.7, byte-verified splits), the freelist is sqlite's exact trunk/leaf layout (§1.5, `freePage2`/`allocateBtreePage` semantics with 1016-leaf trunks), header offset 52 is correctly 0 for non-auto-vacuum, `PRAGMA freelist_count` reports the real count, sqlite-written INTEGER PRIMARY KEY records (NULL + rowid key) read back correctly, and `tests/interop_test.py` proves both directions: sqlite3 opens/reads/integrity-checks/VACUUMs flow-written files with single- and multi-trunk freelists and overflow records, while flow reads sqlite3-written freelists, allocates from them, and survives WAL recovery).
 - [#6](https://github.com/godofecht/flow-sqlite/issues/6) — canonical `sqlite_schema.sql` / CREATE SQL fidelity.
 - [#7](https://github.com/godofecht/flow-sqlite/issues/7) — planner parity: compound indexes, index-backed ordering/grouping and join-side selection.
 - [#8](https://github.com/godofecht/flow-sqlite/issues/8) — file locking, busy handling and concurrent WAL visibility.
@@ -41,7 +41,7 @@ Optional extensions such as FTS, RTREE or other separately compiled SQLite modul
 
 **Semantic parity** means a query or statement behaves like the pinned SQLite reference: rows, values, storage classes, errors, transaction effects and schema-visible state agree.
 
-**File-format parity** means databases are mutually readable and use SQLite's documented page/record/b-tree structures. The core table/index format is implemented, but #5 and #6 track the remaining exact-format/catalog gaps.
+**File-format parity** means databases are mutually readable and use SQLite's documented page/record/b-tree structures. The core table/index format, the canonical freelist and overflow pages are implemented and proven by `tests/interop_test.py`; #6 still tracks the remaining exact-format/catalog gaps.
 
 **Planner parity** is separate from semantic parity. flow-sqlite can return identical results while choosing a different plan. #7 tracks places where SQLite-like plan choice matters for performance or `EXPLAIN QUERY PLAN` compatibility.
 

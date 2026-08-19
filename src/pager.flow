@@ -3,8 +3,14 @@ import sqlite.perf { ph_now, ph_add, PH_PAGEIO }
 # pager.flow — on-disk page manager (SQLite file format, milestone 2)
 # A fixed-size page cache over the FILE* APIs: 4096-byte pages, dirty
 # writeback on eviction/flush/close, the 100-byte database header on page 1,
-# and a simple singly-linked free-page list (a simplification of SQLite's
-# trunk-page freelist; trunk format is a later milestone).
+# and SQLite's canonical trunk/leaf freelist (fileformat2.html §1.5): the
+# header at offset 32 points at the first freelist TRUNK page and offset 36
+# counts all free pages. Each trunk page is [next-trunk u32][leaf-count u32]
+# followed by that many leaf page numbers; free pages are returned as leaves
+# of the first trunk (or a new first trunk whose only leaf is the old one),
+# and allocation pops the last leaf of the first trunk (or the trunk itself
+# when it has no leaves). Real sqlite3 can walk, allocate from, and VACUUM
+# this freelist byte-for-byte.
 #
 # Pages are numbered from 1. Page 1 is special: its first 100 bytes are the
 # database header and the sqlite_schema b-tree lives there too (like SQLite).
@@ -115,7 +121,7 @@ export struct DbFile {
     ncache: i32,
     next_slot: i32,
     page_count: i32,   # size of the database in pages (header offset 28)
-    freelist: i32,     # head of the free-page chain (header offset 32)
+    freelist: i32,     # first freelist trunk page (header offset 32)
     nfree: i32,        # free page count (header offset 36)
     cookie: i32,       # schema cookie (header offset 40)
     largest: i32,      # largest root b-tree page (header offset 52)
@@ -150,6 +156,12 @@ export struct DbFile {
 }
 
 const JREC: i32 = 4104   # journal record size: 4 pageno + 4 pad + 4096 content
+
+# freelist trunk page: [next trunk u32][leaf count u32][leaf page numbers]
+# sqlite allows (usable-8)/4 = 1022 leaf slots on a 4096-byte trunk but
+# deliberately avoids the last six so old readers don't flag them (see
+# fileformat2.html §1.5), so the effective cap is 1016.
+const MAX_TRUNK_LEAVES: i32 = 1016
 
 # ============================================================================
 # Big-endian accessors
@@ -482,7 +494,11 @@ export function hdr_write(db: ptr<DbFile>) {
     wr32(pg1, 40, db[0].cookie)
     wr32(pg1, 44, 4)          # schema format number
     wr32(pg1, 48, 0)          # suggested cache size
-    wr32(pg1, 52, db[0].largest)
+    # offset 52 (largest root page) must be 0 unless the database uses
+    # auto-vacuum/incremental-vacuum with ptrmap pages (fileformat2.html
+    # §1.3.12) — this engine never does. Writing the max page number here
+    # makes sqlite3 expect ptrmap pages and report the file as corrupt.
+    wr32(pg1, 52, 0)
     wr32(pg1, 56, 1)          # text encoding: UTF-8
     wr32(pg1, 60, db[0].user_version)  # user version
     wr32(pg1, 64, 0)          # incremental vacuum
@@ -565,24 +581,33 @@ export function pager_dirty(db: ptr<DbFile>, pageno: i32) {
     }
 }
 
-# Allocate a page: pop from the free list or extend the file. Never page 1.
-# Every page handed out is initialized as an EMPTY LEAF (type 13, 0 cells,
-# content at end of page) and marked dirty, so a root page that never grows
-# is still a valid b-tree page on disk — never an all-zero page that
-# PRAGMA integrity_check would flag as "never used".
+# Allocate a page: pop from the freelist (sqlite allocateBtreePage: take the
+# LAST leaf of the first trunk, or the trunk itself when it has no leaves) or
+# extend the file. Never page 1. Every page handed out is initialized as an
+# EMPTY LEAF (type 13, 0 cells, content at end of page) and marked dirty, so
+# a root page that never grows is still a valid b-tree page on disk — never
+# an all-zero page that PRAGMA integrity_check would flag as "never used".
 export function pager_alloc(db: ptr<DbFile>) -> i32 {
     let mut pgno: i32 = 0
     if db[0].nfree > 0 and db[0].freelist > 0 {
-        let head: i32 = db[0].freelist
-        let mut pg: ptr<u8> = pager_get(db, head)
-        db[0].freelist = rd32(pg, 0)
+        let trunk: i32 = db[0].freelist
+        let mut tpg: ptr<u8> = pager_get(db, trunk)
+        let mut nleaf: i32 = rd32(tpg, 4)
+        # sqlite treats a leaf count above usableSize/4-2 (1022) as corruption;
+        # fall back to extending the file rather than reading garbage pointers
+        if nleaf <= 1022 and nleaf > 0 {
+            # pop the last leaf page off the first trunk
+            pgno = rd32(tpg, 8 + 4 * (nleaf - 1))
+            wr32(tpg, 4, nleaf - 1)
+            pager_dirty(db, trunk)
+        } else {
+            # trunk has no leaves: the trunk page itself is the free page
+            pgno = trunk
+            db[0].freelist = rd32(tpg, 0)
+            pager_dirty(db, trunk)
+        }
         db[0].nfree = db[0].nfree - 1
-        # zero the recycled page so stale bytes can never be misread (e.g. a
-        # chain link whose low byte is 5/13 colliding with a type marker)
-        memset(pg, 0, PAGE_SIZE)
-        pager_dirty(db, head)
         hdr_write(db)
-        pgno = head
     } else {
         db[0].page_count = db[0].page_count + 1
         if db[0].page_count > db[0].largest {
@@ -599,13 +624,39 @@ export function pager_alloc(db: ptr<DbFile>) -> i32 {
     return pgno
 }
 
-# Return a page to the free list (its first 4 bytes become the chain link).
+# Return a page to the free list using sqlite's canonical trunk/leaf layout
+# (btree.c freePage2, byte-for-byte): if the first trunk has room
+# (nLeaf < usableSize/4 - 8 = 1016) the page joins it as a new leaf and is
+# never written; otherwise — freelist empty or first trunk full — the page
+# becomes the NEW first trunk with zero leaves and its next pointer set to the
+# old first trunk (which keeps its own leaves). The header's first-trunk
+# pointer (offset 32) and free count (offset 36) are kept in sync. No page is
+# ever both a trunk and a leaf, so sqlite's integrity_check walk stays clean.
 export function pager_free(db: ptr<DbFile>, pageno: i32) {
     if pageno <= 1 {
         return
     }
     let mut pg: ptr<u8> = pager_get(db, pageno)
+    if db[0].nfree > 0 {
+        let trunk: i32 = db[0].freelist
+        let mut tpg: ptr<u8> = pager_get(db, trunk)
+        let mut nleaf: i32 = rd32(tpg, 4)
+        if nleaf < MAX_TRUNK_LEAVES {
+            # room on the first trunk: add the page as its next leaf; the
+            # freed page itself is never written (freelist leaves carry no
+            # content — matches sqlite's PagerDontWrite)
+            wr32(tpg, 8 + 4 * nleaf, pageno)
+            wr32(tpg, 4, nleaf + 1)
+            pager_dirty(db, trunk)
+            db[0].nfree = db[0].nfree + 1
+            hdr_write(db)
+            return
+        }
+    }
+    # freelist empty or the first trunk is full: this page becomes the new
+    # first trunk page with zero leaves, pointing at the old first trunk
     wr32(pg, 0, db[0].freelist)
+    wr32(pg, 4, 0)
     pager_dirty(db, pageno)
     db[0].freelist = pageno
     db[0].nfree = db[0].nfree + 1
