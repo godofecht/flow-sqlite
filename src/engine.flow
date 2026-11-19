@@ -866,7 +866,7 @@ function vacuum_write_table(db: ptr<Database>, nf: ptr<DbFile>, ti: i32, seqp: p
     # a root split during the row burst returns the NEW root page
     # (the old page keeps only its lower half); re-point rp so every
     # subsequent insert goes into the real root and the catalog
-    # record below records the final root — otherwise the split
+    # record below records the final root, because otherwise the split
     # pages leak as "never used" and the catalog tree points at a
     # truncated table
     let mut rp: i32 = pager_alloc(nf)
