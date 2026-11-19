@@ -57,6 +57,11 @@ def sqlite(sql, cwd, db="repl.db"):
     return (p.stdout or b"").decode(errors="replace") + (p.stderr or b"").decode(errors="replace")
 
 
+def sqlite3_count(sql, cwd):
+    p = subprocess.run([SQLITE3, "-noheader", ":memory:", sql], capture_output=True, cwd=cwd)
+    return (p.stdout or b"").decode().strip()
+
+
 def rd32(data, off):
     return struct.unpack(">I", data[off:off + 4])[0]
 
@@ -206,6 +211,51 @@ con.commit(); con.close()
     out = flow(flow_sql, work)
     ic = sqlite("PRAGMA integrity_check; SELECT * FROM keep; PRAGMA freelist_count; PRAGMA journal_mode;", work).strip()
     check("F1 sqlite3 recovers flow WAL with freelist", "ok" in ic and "42" in ic and "wal" in ic, ic[:160])
+
+    # ------------------------------------------------------------------
+    # H. a whole-number REAL written by sqlite3 is stored as an integer
+    # serial type; flow must apply REAL affinity when it reads it (issue 19)
+    # ------------------------------------------------------------------
+    fresh(work)
+    sqlite("CREATE TABLE r(id INTEGER PRIMARY KEY, a REAL, b, c REAL NOT NULL DEFAULT 0); "
+           "INSERT INTO r VALUES(1,-48.0,7.0,2.0),(2,3.5,3.5,0.5),(3,0.0,0.0,1e3),(4,NULL,NULL,5.0);", work)
+    q = "SELECT id, a, typeof(a), typeof(b), typeof(c) FROM r ORDER BY id;"
+    want = sqlite(q, work).strip().splitlines()
+    out = flow(q + "\n.exit\n", work)
+    got = [l for l in out.splitlines() if "|" in l]
+    check("H1 REAL values from sqlite3 file keep their type", [g.split("sqlite> ")[-1] for g in got][-4:] == want[-4:], f"{got[-5:]} vs {want}")
+    # ------------------------------------------------------------------
+    # G. DELETE that empties table leaves: sqlite3 rejects an empty
+    # non-root page, so flow must unlink and free it (issue 18)
+    # ------------------------------------------------------------------
+    ins = lambda n: "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);\nBEGIN;\n" + \
+        "\n".join(f"INSERT INTO t VALUES({i}, 'row number {i} padding padding');" for i in range(1, n + 1)) + "\nCOMMIT;\n"
+    cases = [
+        ("G1 low range", 2600, "id < 500", 2101),
+        ("G2 high range", 2600, "id > 2000", 2000),
+        ("G3 middle range", 2600, "id BETWEEN 800 AND 1700", 1699),
+        ("G4 every other leaf-sized stripe", 2600, "(id / 60) % 2 = 0", None),
+        ("G5 everything", 2600, "1", 0),
+        ("G6 three levels, most rows", 60000, "id % 100 != 0", 600),
+        ("G7 three levels, low half", 60000, "id <= 30000", 30000),
+    ]
+    for name, n, cond, want in cases:
+        fresh(work)
+        flow(ins(n) + f"DELETE FROM t WHERE {cond};\n.exit\n", work)
+        ic = sqlite("PRAGMA integrity_check;", work).strip()
+        cnt = sqlite("SELECT count(*) FROM t;", work).strip()
+        if want is None:
+            want = int(sqlite3_count(f"SELECT count(*) FROM (WITH RECURSIVE s(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM s WHERE id<{n}) SELECT id FROM s) WHERE NOT ({cond})", work))
+        check(f"{name}: sqlite3 integrity_check", ic == "ok", ic[:120])
+        check(f"{name}: sqlite3 row count", cnt == str(want), f"got {cnt} want {want}")
+        out = flow("SELECT count(*), sum(id) FROM t;\n.exit\n", work)
+        want_sum = sqlite("SELECT sum(id) FROM t;", work).strip()
+        check(f"{name}: flow reads same rows back", f"{want}|{want_sum}" in out or (want == 0 and "0|" in out), out[-120:])
+    # reinsert after unlinking, then confirm again
+    fresh(work)
+    flow(ins(2600) + "DELETE FROM t WHERE id < 1500;\nINSERT INTO t VALUES(5, 'again');\nINSERT INTO t VALUES(3000, 'tail');\n.exit\n", work)
+    ic = sqlite("PRAGMA integrity_check; SELECT count(*) FROM t;", work).strip()
+    check("G8 insert after leaf unlink", ic == "ok\n1103", ic[:120])
 
     # ------------------------------------------------------------------
     print()

@@ -2009,6 +2009,7 @@ function load_table(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
             fc = fc + 1
         }
         row.rowid = k
+        real_cols_from_file(db, ti, row.cells, ncols)
         if pk_i >= 0 {
             row.cells[pk_i] = v_int(k)
         }
@@ -2024,6 +2025,19 @@ function load_table(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
     db[0].tables[ti].next_rowid = maxrid + 1
     db[0].table_count = ti + 1
     return 0
+}
+
+# sqlite stores a whole-number REAL in a REAL-affinity column with an integer
+# serial type and converts it back when it reads the column. A record decoded
+# from a file gets the same conversion.
+function real_cols_from_file(db: ptr<Database>, ti: i32, cells: ptr<Value>, ncols: i32) {
+    let mut c: i32 = 0
+    while c < ncols {
+        if db[0].tables[ti].cols[c].aff == AFF_REAL and cells[c].t == TYPE_INTEGER {
+            cells[c] = v_real(cells[c].i as f64)
+        }
+        c = c + 1
+    }
 }
 
 # rebuild one in-memory view from its sqlite_master row: re-parse the stored
