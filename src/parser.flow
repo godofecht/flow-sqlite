@@ -3242,6 +3242,24 @@ function blob_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
 function parse_update(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     p_advance(p)   # UPDATE
     s[0].kind = ST_UPDATE
+    # UPDATE OR <REPLACE|IGNORE|ABORT|FAIL|ROLLBACK> table SET ...
+    if p_accept_kw(p, "OR") == 1 {
+        if p_kw(p, "REPLACE") == 1 {
+            s[0].update.or_clause = OR_REPLACE
+        } elif p_kw(p, "IGNORE") == 1 {
+            s[0].update.or_clause = OR_IGNORE
+        } elif p_kw(p, "ABORT") == 1 {
+            s[0].update.or_clause = OR_ABORT
+        } elif p_kw(p, "FAIL") == 1 {
+            s[0].update.or_clause = OR_FAIL
+        } elif p_kw(p, "ROLLBACK") == 1 {
+            s[0].update.or_clause = OR_ROLLBACK
+        } else {
+            p_set_err(p, "expected REPLACE, IGNORE, ABORT, FAIL, or ROLLBACK")
+            return 0
+        }
+        p_advance(p)
+    }
     let mut usch: i32 = SCHEMA_ANY
     if p_read_tblname(p, s[0].update.table.b, 127, &usch, s[0].sname.b) == 0 {
         return 0
