@@ -42,7 +42,7 @@ export const SZ_WINSPEC: i64 = 216
 export const SZ_VIEW: i64 = 176     # +body (8) +body_len (4) + 4 pad
                                     # (was 160: 16 short)
 export const SZ_TRIGGER: i64 = 296   # 288 + temp flag (8 with alignment)
-export const SZ_ATTACH: i64 = 132488 # NameBuf (128) + 8 pad + DbFile (132352, +wal fields m31)
+export const SZ_ATTACH: i64 = 132496 # NameBuf (128) + 8 pad + DbFile (132360, +wal fields m31, +reserve)
 export const SZ_RBUF: i64 = 16
 export const SZ_STATROW: i64 = 384  # three NameBufs (tbl, idx, stat)
 
