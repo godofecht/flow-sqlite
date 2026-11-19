@@ -1428,6 +1428,40 @@ function main() -> i32 {
     db_exec(dbp, "DROP TABLE m44e;")
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%m44%'", 0, "m44 objects dropped")
     total = total + 1
+    # ---- foreign key pragmas, prepare-time checks, DROP TABLE (issue #3) ----
+    # (expected values and outcomes taken from sqlite3 3.51.0)
+    db_exec(dbp, "PRAGMA foreign_keys = ON;")
+    db_exec(dbp, "CREATE TABLE m45p(id INTEGER PRIMARY KEY, code TEXT UNIQUE, a INT, b INT, note, UNIQUE(a, b), CHECK(a < 100));")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE tbl_name='m45p' AND type='index'", 2, "several table constraints parse")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m45c(id INTEGER PRIMARY KEY, x INT, y INT, pc TEXT REFERENCES m45p(code) ON UPDATE SET NULL, FOREIGN KEY(x, y) REFERENCES m45p(a, b) ON DELETE CASCADE, FOREIGN KEY(id) REFERENCES m45p);")
+    db_exec(dbp, "INSERT INTO m45p VALUES (1, 'one', 10, 20, 'n');")
+    db_exec(dbp, "INSERT INTO m45c VALUES (1, 10, 20, 'one');")
+    pass = pass + run_check_ok(dbp, "UPDATE m45p SET note = 'changed' WHERE id = 1;", "parent UPDATE of a non-key column passes")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "UPDATE m45p SET code = 'uno' WHERE id = 1;", "parent UPDATE touches only the constraint on that column")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m45c WHERE pc IS NULL", 1, "ON UPDATE SET NULL applied")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "UPDATE m45p SET a = 11 WHERE id = 1;", "parent UPDATE of a referenced column still checked")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m45o(x REFERENCES m45nosuch(y), z);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m45o VALUES (NULL, 1);", "missing parent table fails an INSERT of NULL")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "DELETE FROM m45o;", "missing parent table fails a DELETE")
+    total = total + 1
+    db_exec(dbp, "DROP TABLE m45o;")
+    db_exec(dbp, "CREATE TABLE m45l(m);")
+    db_exec(dbp, "CREATE TRIGGER m45t BEFORE DELETE ON m45p BEGIN INSERT INTO m45l VALUES (1); END;")
+    pass = pass + run_check_ok(dbp, "DROP TABLE m45p;", "DROP TABLE of a parent runs its implicit DELETE")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m45c", 0, "implicit DELETE cascaded to the child")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m45l", 0, "implicit DELETE fired no trigger")
+    total = total + 1
+    db_exec(dbp, "DROP TABLE m45c;")
+    db_exec(dbp, "DROP TABLE m45l;")
+    db_exec(dbp, "PRAGMA foreign_keys = OFF;")
     pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m9d'", "CREATE TABLE m9d(a INTEGER DEFAULT 5, b TEXT DEFAULT 'x')", "table sql text in sqlite_master")
     total = total + 1
     # ---- FOREIGN KEY enforcement (milestone 39) ----

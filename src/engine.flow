@@ -4825,6 +4825,43 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         }
         return 1
     }
+    # With foreign keys on, DROP TABLE first deletes every row (sqlite's
+    # implicit DELETE): foreign key actions on child tables run, an
+    # immediate violation fails the DROP and keeps the table, a deferred one
+    # is reported at COMMIT. No trigger fires.
+    if db[0].foreign_keys == 1 and db[0].tables[ti].row_count > 0 and db[0].trig_off == 0 {
+        let mut refd: i32 = 0
+        let mut ct: i32 = 0
+        while ct < db[0].temp_start {
+            let mut fk9: i32 = 0
+            while fk9 < db[0].tables[ct].fk_count {
+                if ct != ti and buf_eq_ci(db[0].tables[ct].fks[fk9].parent.b, db[0].tables[ti].name.b) == 1 {
+                    refd = 1
+                }
+                fk9 = fk9 + 1
+            }
+            ct = ct + 1
+        }
+        if refd == 1 {
+            let mut dp: Parser = new_parser()
+            dp.db = db as ptr<void>
+            let mut ds: Stmt = zero_stmt()
+            ds.delete.table = db[0].tables[ti].name
+            ds.delete.schema = db[0].tables[ti].schema
+            let mut drb: ResultBuf = rbuf_new()
+            let mut dnr: i32 = 0
+            db[0].trig_off = 1
+            db[0].trig_depth = db[0].trig_depth + 1
+            let drc: i32 = exec_delete(db, &dp, &ds.delete, &drb, &dnr, 1)
+            db[0].trig_depth = db[0].trig_depth - 1
+            db[0].trig_off = 0
+            rbuf_free(&drb)
+            parser_free(&dp)
+            if drc != 0 {
+                return 1
+            }
+        }
+    }
     let was_temp: i32 = db[0].tables[ti].temp
     let was_ainc: i32 = db[0].tables[ti].ainc
     let was_schema: i32 = db[0].tables[ti].schema
@@ -4860,6 +4897,23 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         i = i + 1
     }
     db[0].table_count = db[0].table_count - 1
+    # the deferred foreign key queue names child tables by index: drop the
+    # entries for this table and shift the ones above it down
+    let mut fq: i32 = 0
+    let mut fw: i32 = 0
+    while fq < db[0].fk_pend_count {
+        let pv: i32 = db[0].fk_pending[fq]
+        if pv != ti {
+            if pv > ti {
+                db[0].fk_pending[fw] = pv - 1
+            } else {
+                db[0].fk_pending[fw] = pv
+            }
+            fw = fw + 1
+        }
+        fq = fq + 1
+    }
+    db[0].fk_pend_count = fw
     # the trailing duplicate slot must be zeroed: a later CREATE TABLE would
     # otherwise reuse its stale rows/cols pointers (and col_cap) as-is
     db[0].tables[db[0].table_count] = Table {
@@ -6321,6 +6375,9 @@ function fk_drain(db: ptr<Database>) -> i32 {
                 let mut r: i32 = 0
                 while r < db[0].tables[cti].row_count {
                     if fk_row_violates(db, cti, k, db[0].tables[cti].rows[r]) != 0 {
+                        # a deferred check reports the constraint, also when
+                        # the parent table itself was dropped meanwhile
+                        db_set_err(db, "FOREIGN KEY constraint failed")
                         fk_clear(db)
                         return 1
                     }
@@ -6419,6 +6476,53 @@ function fk_persist_child(db: ptr<Database>, cti: i32, oldrow: Row, newrow: Row)
 # CASCADE sets child FK columns to them; for a DELETE, newrow.ncols is 0 and
 # CASCADE deletes the child rows (rowids appended to del_rids for the caller
 # to remove after the parent rows). Returns 0 ok, 1 error (db.err set).
+# hold an immediate NO ACTION check on child row `rid` of table cti,
+# constraint k, until the outermost statement ends
+function fk_stmt_note(db: ptr<Database>, cti: i32, k: i32, rid: i64) {
+    let n: i32 = db[0].fk_st_n
+    i32arr_grow(&db[0].fk_st_ti, &db[0].fk_st_tcap, n + 1)
+    i32arr_grow(&db[0].fk_st_k, &db[0].fk_st_kcap, n + 1)
+    i64arr_grow(&db[0].fk_st_rid, &db[0].fk_st_rcap, n + 1)
+    db[0].fk_st_ti[n] = cti
+    db[0].fk_st_k[n] = k
+    db[0].fk_st_rid[n] = rid
+    db[0].fk_st_n = n + 1
+}
+
+# the statement is complete: a held check fails only if its child row still
+# exists and still has no parent. A row that a CASCADE removed, a SET NULL
+# cleared, or whose parent key is present again passes.
+function fk_stmt_check(db: ptr<Database>) -> i32 {
+    let mut i: i32 = 0
+    while i < db[0].fk_st_n {
+        let cti: i32 = db[0].fk_st_ti[i]
+        let k: i32 = db[0].fk_st_k[i]
+        let rid: i64 = db[0].fk_st_rid[i]
+        if cti < db[0].table_count and k < db[0].tables[cti].fk_count {
+            let mut lo: i32 = 0
+            let mut hi: i32 = db[0].tables[cti].row_count
+            while lo < hi {
+                let mid: i32 = (lo + hi) / 2
+                if db[0].tables[cti].rows[mid].rowid < rid {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < db[0].tables[cti].row_count and db[0].tables[cti].rows[lo].rowid == rid {
+                if fk_row_violates(db, cti, k, db[0].tables[cti].rows[lo]) != 0 {
+                    db_set_err(db, "FOREIGN KEY constraint failed")
+                    db[0].fk_st_n = 0
+                    return 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    db[0].fk_st_n = 0
+    return 0
+}
+
 function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is_update: i32, del_ctis: ptr<ptr<i32> >, del_ctis_cap: ptr<i32>, del_rids: ptr<ptr<i64> >, del_rids_cap: ptr<i32>, ndel: ptr<i32>) -> i32 {
     let mut cti: i32 = 0
     while cti < db[0].table_count {
@@ -6440,6 +6544,27 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
                 let mut action: i32 = f.on_delete
                 if is_update == 1 {
                     action = f.on_update
+                    # an UPDATE that leaves this constraint's parent columns
+                    # as they were does nothing to it (sqlite's
+                    # fkParentIsModified): no action runs and no check fires
+                    let mut same: i32 = 1
+                    let mut pc: i32 = 0
+                    while pc < f.ncols {
+                        let ov: Value = prow.cells[f.pidx[pc]]
+                        let nv: Value = newrow.cells[f.pidx[pc]]
+                        if ov.t == TYPE_NULL or nv.t == TYPE_NULL {
+                            if ov.t != nv.t {
+                                same = 0
+                            }
+                        } elif v_compare_coll(ov, nv, COLL_BINARY) != 0 {
+                            same = 0
+                        }
+                        pc = pc + 1
+                    }
+                    if same == 1 {
+                        k = k + 1
+                        continue
+                    }
                 }
                 let defd: i32 = fk_is_deferred(db, f)
                 let mut r: i32 = 0
@@ -6463,9 +6588,15 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
                         } elif action == FK_ACT_NONE {
                             if defd == 1 {
                                 fk_enqueue(db, cti)
-                            } else {
+                            } elif db[0].tables[cti].wr == 1 {
+                                # no rowid to find the row again by: fail now
                                 db_set_err(db, "FOREIGN KEY constraint failed")
                                 return 1
+                            } else {
+                                # checked when the statement ends: another
+                                # constraint's CASCADE or SET NULL on the
+                                # same row may resolve it first
+                                fk_stmt_note(db, cti, k, crow.rowid)
                             }
                         } elif action == FK_ACT_CASCADE {
                             if is_update == 1 {
@@ -6690,6 +6821,14 @@ function ainc_leave(db: ptr<Database>, own: i32, rc: i32) -> i32 {
         }
     }
     db[0].ainc_n = 0
+    # the outermost statement is also where held immediate foreign key
+    # checks are settled
+    if r2 == 0 {
+        if fk_stmt_check(db) != 0 {
+            r2 = 1
+        }
+    }
+    db[0].fk_st_n = 0
     return r2
 }
 
@@ -6792,6 +6931,44 @@ function ainc_prime_triggers(db: ptr<Database>, ti: i32, event: i32, upd_cols: p
     }
 }
 
+# With foreign keys on, sqlite resolves every foreign key of the table a
+# statement writes while it prepares the statement (sqlite3FkCheck): a
+# missing parent table is "no such table: main.X" and a parent key that is
+# not a PRIMARY KEY or UNIQUE group is "foreign key mismatch", whatever the
+# rows hold. An UPDATE only looks at constraints whose child columns it sets
+# (and at self-references). The implicit DELETE of DROP TABLE skips this.
+function fk_child_prepare(db: ptr<Database>, ti: i32, is_update: i32, upd_cols: ptr<NameBuf>, upd_n: i32) -> i32 {
+    if db[0].foreign_keys == 0 or db[0].trig_off == 1 {
+        return 0
+    }
+    let mut k: i32 = 0
+    while k < db[0].tables[ti].fk_count {
+        let f: FkDef = db[0].tables[ti].fks[k]
+        let mut need: i32 = 1
+        if is_update == 1 and buf_eq_ci(f.parent.b, db[0].tables[ti].name.b) == 0 {
+            need = 0
+            let mut c: i32 = 0
+            while c < f.ncols {
+                let mut u: i32 = 0
+                while u < upd_n {
+                    if buf_eq_ci(f.cnames[c].b, upd_cols[u].b) == 1 {
+                        need = 1
+                    }
+                    u = u + 1
+                }
+                c = c + 1
+            }
+        }
+        if need == 1 {
+            if fk_resolve_parent(db, ti, k) < 0 {
+                return 1
+            }
+        }
+        k = k + 1
+    }
+    return 0
+}
+
 function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let own: i32 = ainc_enter(db)
     if own == 1 {
@@ -6803,6 +6980,12 @@ function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, re
                 ainc_reg(db, ti)
             }
             ainc_prime_triggers(db, ti, TRG_EV_INSERT, null, 0, 0, 0)
+        }
+    }
+    let fti: i32 = find_table_sc(db, ins[0].table.b, ins[0].schema)
+    if fti >= 0 and db[0].tables[fti].fk_count > 0 {
+        if fk_child_prepare(db, fti, 0, null, 0) != 0 {
+            return ainc_leave(db, own, 1)
         }
     }
     let rc: i32 = exec_insert_inner(db, p, ins, res, nres, mode)
@@ -6817,6 +7000,12 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
             ainc_prime_triggers(db, ti, TRG_EV_UPDATE, u[0].colnames, u[0].col_count, 0, 0)
         }
     }
+    let fti: i32 = find_table_sc(db, u[0].table.b, u[0].schema)
+    if fti >= 0 and db[0].tables[fti].fk_count > 0 {
+        if fk_child_prepare(db, fti, 1, u[0].colnames, u[0].col_count) != 0 {
+            return ainc_leave(db, own, 1)
+        }
+    }
     let rc: i32 = exec_update_inner(db, p, u, res, nres, mode)
     return ainc_leave(db, own, rc)
 }
@@ -6827,6 +7016,12 @@ function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res:
         let ti: i32 = find_table_sc(db, d[0].table.b, d[0].schema)
         if ti >= 0 {
             ainc_prime_triggers(db, ti, TRG_EV_DELETE, null, 0, 0, 0)
+        }
+    }
+    let fti: i32 = find_table_sc(db, d[0].table.b, d[0].schema)
+    if fti >= 0 and db[0].tables[fti].fk_count > 0 {
+        if fk_child_prepare(db, fti, 0, null, 0) != 0 {
+            return ainc_leave(db, own, 1)
         }
     }
     let rc: i32 = exec_delete_inner(db, p, d, res, nres, mode)
@@ -13381,6 +13576,186 @@ function pragma_table_list(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<Result
 # PRAGMA [schema.]index_list(name): seq|name|unique|origin|partial. Indexes
 # are listed newest-first (SQLite keeps per-table indexes as a reverse-ordered
 # list); origin is c / u / pk.
+# the action word PRAGMA foreign_key_list prints for an FK_ACT_* code
+function fk_act_text(act: i32) -> Value {
+    let mut b: array<u8, 16> = []
+    if act == FK_ACT_RESTRICT {
+        buf_set_str(b, 15, "RESTRICT")
+    } elif act == FK_ACT_CASCADE {
+        buf_set_str(b, 15, "CASCADE")
+    } elif act == FK_ACT_SET_NULL {
+        buf_set_str(b, 15, "SET NULL")
+    } elif act == FK_ACT_SET_DEFAULT {
+        buf_set_str(b, 15, "SET DEFAULT")
+    } else {
+        buf_set_str(b, 15, "NO ACTION")
+    }
+    return v_text(b, 0, buf_len(b))
+}
+
+# PRAGMA foreign_key_list(table): one row per column of each foreign key,
+# (id, seq, table, from, to, on_update, on_delete, match). sqlite numbers
+# the constraints from the last declared (id 0) back to the first, prints
+# the parent name as written, leaves `to` NULL when REFERENCES named no
+# columns, and always reports match as NONE. An unknown table gives no rows.
+function pragma_fk_list(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    if pg[0].has_arg == 0 {
+        return 0
+    }
+    let ti: i32 = find_table_sc(db, pg[0].arg.b, pg[0].schema)
+    if ti < 0 {
+        return 0
+    }
+    let nfk: i32 = db[0].tables[ti].fk_count
+    let mut n: i32 = 0
+    let mut id: i32 = 0
+    while id < nfk {
+        let f: FkDef = db[0].tables[ti].fks[nfk - 1 - id]
+        let mut sq: i32 = 0
+        while sq < f.ncols {
+            let mut vals: ptr<Value> = valarr_alloc(8)
+            vals[0] = v_int(id as i64)
+            vals[1] = v_int(sq as i64)
+            vals[2] = v_text(f.parent.b, 0, buf_len(f.parent.b))
+            if f.cidx[sq] >= 0 and f.cidx[sq] < db[0].tables[ti].col_count {
+                vals[3] = v_text(db[0].tables[ti].cols[f.cidx[sq]].name.b, 0, buf_len(db[0].tables[ti].cols[f.cidx[sq]].name.b))
+            } else {
+                vals[3] = v_text(f.cnames[sq].b, 0, buf_len(f.cnames[sq].b))
+            }
+            if f.pcol_given == 1 {
+                vals[4] = v_text(f.pnames[sq].b, 0, buf_len(f.pnames[sq].b))
+            } else {
+                vals[4] = v_null()
+            }
+            vals[5] = fk_act_text(f.on_update)
+            vals[6] = fk_act_text(f.on_delete)
+            let mut mb: array<u8, 8> = []
+            buf_set_str(mb, 7, "NONE")
+            vals[7] = v_text(mb, 0, 4)
+            pragma_put_row(res, n, vals, 8)
+            mem_free(vals as ptr<void>)
+            n = n + 1
+            sq = sq + 1
+        }
+        id = id + 1
+    }
+    nres[0] = n
+    return 0
+}
+
+# append the foreign_key_check rows of one table: for each row in rowid
+# order and each constraint in id order, a row (table, rowid, parent, fkid)
+# when the child columns are all non-NULL and no parent row matches. A
+# missing parent table makes every such row a violation; a parent whose
+# referenced columns are not a PRIMARY KEY or UNIQUE group is an error
+# ("foreign key mismatch"). rowid is NULL for a WITHOUT ROWID table.
+function fk_check_table(db: ptr<Database>, ti: i32, res: ptr<ResultBuf>, n: ptr<i32>) -> i32 {
+    let nfk: i32 = db[0].tables[ti].fk_count
+    if nfk == 0 {
+        return 0
+    }
+    # resolve every constraint once: -1 = parent table missing
+    let mut ptis: ptr<i32> = i32arr_alloc(nfk)
+    let mut id: i32 = 0
+    while id < nfk {
+        let k: i32 = nfk - 1 - id
+        let f: FkDef = db[0].tables[ti].fks[k]
+        let mut pt: i32 = find_table_sc(db, f.parent.b, db[0].tables[ti].schema)
+        if pt < 0 and db[0].tables[ti].schema != SCHEMA_MAIN {
+            pt = find_table_sc(db, f.parent.b, SCHEMA_MAIN)
+        }
+        if pt >= 0 {
+            pt = fk_resolve_parent(db, ti, k)
+            if pt < 0 {
+                mem_free(ptis as ptr<void>)
+                return 1
+            }
+        }
+        ptis[id] = pt
+        id = id + 1
+    }
+    let mut r: i32 = 0
+    while r < db[0].tables[ti].row_count {
+        let row: Row = db[0].tables[ti].rows[r]
+        id = 0
+        while id < nfk {
+            let k2: i32 = nfk - 1 - id
+            let f2: FkDef = db[0].tables[ti].fks[k2]
+            let mut hasnull: i32 = 0
+            let mut c: i32 = 0
+            while c < f2.ncols {
+                if row.cells[f2.cidx[c]].t == TYPE_NULL {
+                    hasnull = 1
+                }
+                c = c + 1
+            }
+            let mut ok: i32 = hasnull
+            if ok == 0 and ptis[id] >= 0 {
+                let pti: i32 = ptis[id]
+                let mut pr: i32 = 0
+                while pr < db[0].tables[pti].row_count {
+                    if fk_keys_equal(db, ti, k2, pti, db[0].tables[pti].rows[pr], row) == 1 {
+                        ok = 1
+                        break
+                    }
+                    pr = pr + 1
+                }
+            }
+            if ok == 0 {
+                let mut vals: ptr<Value> = valarr_alloc(4)
+                vals[0] = v_text(db[0].tables[ti].name.b, 0, buf_len(db[0].tables[ti].name.b))
+                if db[0].tables[ti].wr == 1 {
+                    vals[1] = v_null()
+                } else {
+                    vals[1] = v_int(row.rowid)
+                }
+                vals[2] = v_text(f2.parent.b, 0, buf_len(f2.parent.b))
+                vals[3] = v_int(id as i64)
+                pragma_put_row(res, n[0], vals, 4)
+                mem_free(vals as ptr<void>)
+                n[0] = n[0] + 1
+            }
+            id = id + 1
+        }
+        r = r + 1
+    }
+    mem_free(ptis as ptr<void>)
+    return 0
+}
+
+# PRAGMA foreign_key_check [(table)]: list the rows that violate a foreign
+# key, whether or not enforcement is on. With a table argument only that
+# table is checked ("no such table: X" when it does not exist); without one
+# every table of the schema is.
+function pragma_fk_check(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    let mut n: i32 = 0
+    if pg[0].has_arg == 1 {
+        let ti: i32 = find_table_sc(db, pg[0].arg.b, pg[0].schema)
+        if ti < 0 {
+            let tn: string = pg[0].arg.b
+            db_set_err(db, "no such table: " + tn)
+            return 1
+        }
+        if fk_check_table(db, ti, res, &n) != 0 {
+            return 1
+        }
+        nres[0] = n
+        return 0
+    }
+    let mut t: i32 = 0
+    while t < db[0].temp_start {
+        let sc: i32 = db[0].tables[t].schema
+        if pg[0].schema == SCHEMA_ANY or pg[0].schema == sc {
+            if fk_check_table(db, t, res, &n) != 0 {
+                return 1
+            }
+        }
+        t = t + 1
+    }
+    nres[0] = n
+    return 0
+}
+
 function pragma_index_list(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     if pg[0].has_arg == 0 {
         return 0
@@ -14290,6 +14665,12 @@ function exec_pragma(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, 
     if buf_eq_str_ci(pg[0].name.b, "database_list") == 1 {
         return pragma_database_list(db, pg, res, nres)
     }
+    if buf_eq_str_ci(pg[0].name.b, "foreign_key_list") == 1 {
+        return pragma_fk_list(db, pg, res, nres)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "foreign_key_check") == 1 {
+        return pragma_fk_check(db, pg, res, nres)
+    }
     if buf_eq_str_ci(pg[0].name.b, "foreign_keys") == 1 {
         return pragma_foreign_keys(db, pg, res, nres)
     }
@@ -14607,6 +14988,10 @@ function print_pragma_res(pname: ptr<u8>, res: ptr<ResultBuf>, nres: i32) {
         buf_set_str(hb, 95, "schema|name|type|ncol|wr|strict")
     } elif buf_eq_str_ci(pname, "index_list") == 1 {
         buf_set_str(hb, 95, "seq|name|unique|origin|partial")
+    } elif buf_eq_str_ci(pname, "foreign_key_list") == 1 {
+        buf_set_str(hb, 95, "id|seq|table|from|to|on_update|on_delete|match")
+    } elif buf_eq_str_ci(pname, "foreign_key_check") == 1 {
+        buf_set_str(hb, 95, "table|rowid|parent|fkid")
     } elif buf_eq_str_ci(pname, "journal_mode") == 1 {
         buf_set_str(hb, 95, "journal_mode")
     } elif buf_eq_str_ci(pname, "database_list") == 1 {
@@ -16774,7 +17159,7 @@ function validate_trigger_stmt(p: ptr<Parser>, db: ptr<Database>, s: ptr<Stmt>) 
 # (ok), RAISE_IGNORE (a BEFORE trigger asked to skip the row), or an error rc
 # (1 = abort, 2 = FAIL, 3 = ROLLBACK).
 function fire_triggers(db: ptr<Database>, ti: i32, event: i32, timing: i32, has_new: i32, newrow: Row, has_old: i32, oldrow: Row, upd_cols: ptr<NameBuf>, upd_n: i32) -> i32 {
-    if db[0].trigger_count == 0 {
+    if db[0].trigger_count == 0 or db[0].trig_off == 1 {
         return 0
     }
     let mut g: i32 = db[0].trigger_count - 1

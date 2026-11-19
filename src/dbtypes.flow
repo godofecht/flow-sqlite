@@ -246,6 +246,19 @@ export struct Database {
     # row, written back once when the statement completes). ainc_ti is the
     # table index, ainc_mem the running counter, ainc_orig the value read at
     # the start, ainc_has 1 when a sqlite_sequence row existed.
+    # immediate NO ACTION checks raised by a parent DELETE / UPDATE, held
+    # until the outermost statement ends (sqlite counts the violation and
+    # looks at the counter when the statement completes, after cascades):
+    # child table index, constraint index and child rowid per entry
+    fk_st_n: i32,
+    fk_st_tcap: i32,
+    fk_st_kcap: i32,
+    fk_st_rcap: i32,
+    fk_st_ti: ptr<i32>,
+    fk_st_k: ptr<i32>,
+    fk_st_rid: ptr<i64>,
+    trig_off: i32,      # 1 while DROP TABLE runs its implicit DELETE: foreign
+                        # key actions apply, triggers do not fire
     load_implicit: i32, # 1 while a schema load registers a table's constraint
                         # indexes (their catalog rows supply the root pages)
     ainc_n: i32,
@@ -431,6 +444,14 @@ export function db_init(db: ptr<Database>) {
     db[0].fk_pend_count = 0
     db[0].ainc_n = 0
     db[0].load_implicit = 0
+    db[0].trig_off = 0
+    db[0].fk_st_n = 0
+    db[0].fk_st_tcap = 0
+    db[0].fk_st_kcap = 0
+    db[0].fk_st_rcap = 0
+    db[0].fk_st_ti = null
+    db[0].fk_st_k = null
+    db[0].fk_st_rid = null
     db[0].ainc_depth = 0
     db[0].cache_size = 0
     db[0].p_sync = 2

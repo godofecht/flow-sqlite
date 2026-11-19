@@ -4343,6 +4343,16 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     # table-level constraints: PRIMARY KEY (c, ...) / UNIQUE (c, ...) /
     # CHECK (expr) / FOREIGN KEY (c, ...) REFERENCES ... / CONSTRAINT name
     while true {
+        # constraints are separated by commas: take one when another
+        # table constraint follows it (the comma before the first was
+        # consumed by the column list)
+        if p_op(p, ",") == 1 and p[0].pos + 1 < p[0].ntok {
+            let nx: i32 = p[0].pos + 1
+            if tok_is_kw(p[0].toks, nx, "PRIMARY") == 1 or tok_is_kw(p[0].toks, nx, "UNIQUE") == 1 or tok_is_kw(p[0].toks, nx, "CHECK") == 1 or tok_is_kw(p[0].toks, nx, "FOREIGN") == 1 or tok_is_kw(p[0].toks, nx, "CONSTRAINT") == 1 {
+                p_advance(p)
+                continue
+            }
+        }
         if p_kw(p, "PRIMARY") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "KEY") == 1 {
             p_advance(p)
             p_advance(p)
