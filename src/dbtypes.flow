@@ -9,7 +9,7 @@
 import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_eq_ci, buf_eq_str_ci, buf_set_str,
     buf_copy, buf_len, span_is_int, span_is_num_text, parse_i64_span,
-    parse_f64_span,
+    parse_f64_span, text_num_prefix,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, AFF_NONE, AFF_INTEGER
 }
 import sqlite.pager { DbFile, pager_init }
@@ -1825,11 +1825,58 @@ export function to_number(v: Value) -> Value {
         if span_is_num_text(pv, 0, v.tlen) == 1 {
             return v_real(parse_f64_span(pv, 0, v.tlen))
         }
-        # SQLite arithmetic coerces non-numeric text to 0 (INTEGER when the
-        # other operand is integer, real otherwise — sqlite3VdbeMemNumerify)
-        return v_int(0)
+        # text that only starts with a number uses that prefix, and text with
+        # no number at all is 0 (sqlite3VdbeMemNumerify)
+        return text_num_prefix(pv, v.tlen, 0)
     }
     return v_null()
+}
+
+# Integer + - * that leave the int64 range continue in floating point, as
+# sqlite does, instead of wrapping.
+export function v_int_add(a: i64, b: i64) -> Value {
+    if (b > 0 and a > 9223372036854775807 - b) or (b < 0 and a < (0 - 9223372036854775807 - 1) - b) {
+        return v_real((a as f64) + (b as f64))
+    }
+    return v_int(a + b)
+}
+
+export function v_int_sub(a: i64, b: i64) -> Value {
+    if (b < 0 and a > 9223372036854775807 + b) or (b > 0 and a < (0 - 9223372036854775807 - 1) + b) {
+        return v_real((a as f64) - (b as f64))
+    }
+    return v_int(a - b)
+}
+
+export function v_int_mul(a: i64, b: i64) -> Value {
+    let mn: i64 = 0 - 9223372036854775807 - 1
+    let mx: i64 = 9223372036854775807
+    let mut over: i32 = 0
+    if a > 0 {
+        if b > 0 {
+            if a > mx / b {
+                over = 1
+            }
+        } elif b < 0 {
+            if b < mn / a {
+                over = 1
+            }
+        }
+    } elif a < 0 {
+        if b > 0 {
+            if a < mn / b {
+                over = 1
+            }
+        } elif b < 0 {
+            if b < mx / a {
+                over = 1
+            }
+        }
+    }
+    if over == 1 {
+        return v_real((a as f64) * (b as f64))
+    }
+    return v_int(a * b)
 }
 
 # SUM/AVG accumulator coercion (SQLite's sumStep): text parses to int -> int
@@ -1847,6 +1894,7 @@ export function to_sum_number(v: Value) -> Value {
         if span_is_num_text(pv, 0, v.tlen) == 1 {
             return v_real(parse_f64_span(pv, 0, v.tlen))
         }
+        return text_num_prefix(pv, v.tlen, 1)
     }
     return v_real(0.0)
 }

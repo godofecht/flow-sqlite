@@ -1077,6 +1077,16 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
                     op = OP_ISNOT
                 }
             }
+            # postfix ISNULL / NOTNULL are `IS NULL` / `IS NOT NULL`
+            let mut postfix_null: i32 = 0
+            if op == 0 and p_kw(p, "ISNULL") == 1 {
+                op = OP_IS
+                postfix_null = 1
+            }
+            if op == 0 and p_kw(p, "NOTNULL") == 1 {
+                op = OP_ISNOT
+                postfix_null = 1
+            }
             if op == 0 {
                 break
             }
@@ -1085,7 +1095,7 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
                 break
             }
             p_advance(p)
-            if op == OP_ISNOT {
+            if op == OP_ISNOT and postfix_null == 0 {
                 p_advance(p)
             }
             # IS [NOT] DISTINCT FROM: sqlite treats `a IS DISTINCT FROM b` as
@@ -1093,7 +1103,7 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
             # `a IS NOT DISTINCT FROM b` as `a IS b` — so just flip the op.
             # After the advance above, pos is at DISTINCT (or at the operand
             # if this is a plain IS/IS NOT).
-            if p[0].toks[p[0].pos].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos, "DISTINCT") == 1 and
+            if postfix_null == 0 and p[0].toks[p[0].pos].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos, "DISTINCT") == 1 and
                p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "FROM") == 1 {
                 if op == OP_IS {
                     op = OP_ISNOT
@@ -1103,7 +1113,14 @@ function p_parse_expr(p: ptr<Parser>, min_prec: i32) -> i32 {
                 p_advance(p)
                 p_advance(p)
             }
-            let right: i32 = p_parse_expr(p, prec + 1)
+            let mut right: i32 = 0
+            if postfix_null == 1 {
+                right = p_new_expr(p)
+                p[0].arena[right].kind = EX_LITERAL
+                p[0].arena[right].lit = v_null()
+            } else {
+                right = p_parse_expr(p, prec + 1)
+            }
             if p[0].ok == 0 {
                 return 0
             }

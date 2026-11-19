@@ -1,7 +1,7 @@
 {
  "schema_version": 1,
  "generated_by": "python3 tests/audit/audit.py",
- "flow_sqlite_commit": "cc014aed6c200ea6e3dedde4d557b9e8ed4c0b8c",
+ "flow_sqlite_commit": "19ea3fd90fba150dc3d6ceef1f831b1f7c6a3a8f",
  "reference": {
   "engine": "sqlite3 CLI",
   "version": "3.51.0 2025-06-12 13:14:41 f0ca7bba1c5e232e5d279fad6338121ab55af0c8c68c84cdfb18ba5114dcaapl (64-bit)",
@@ -88,18 +88,18 @@
   },
   "function": {
    "unprobed": 78,
-   "divergent": 14,
+   "supported": 50,
    "unsupported": 91,
-   "supported": 46
+   "divergent": 10
   },
   "keyword": {
-   "supported": 126,
-   "unsupported": 13,
+   "supported": 128,
+   "unsupported": 11,
    "divergent": 8
   },
   "error_order": {
-   "supported": 36,
-   "divergent": 4
+   "supported": 38,
+   "divergent": 2
   }
  },
  "rows": [
@@ -124,7 +124,8 @@
     "0"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -246,7 +247,8 @@
    "flow": [
     "0"
    ],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -259,7 +261,8 @@
     "1|BINARY"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -311,12 +314,13 @@
    "status": "divergent",
    "probe": "PRAGMA database_list",
    "sqlite3": [
-    "0|main|/private/var/folders/6n/6ssrqqs517z9ct_hvszxp0sr0000gn/T/audit.74q9bvrt/s/oracle.db"
+    "0|main|/private/var/folders/6n/6ssrqqs517z9ct_hvszxp0sr0000gn/T/audit.nvjse1r1/s/oracle.db"
    ],
    "flow": [
     "0|main|repl.db"
    ],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -328,7 +332,8 @@
     "2000"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -354,7 +359,8 @@
     "0"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -414,7 +420,8 @@
     "0"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -455,7 +462,8 @@
     "group_concat|1|w|utf8|1|2097152"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -468,7 +476,8 @@
    ],
    "flow": [],
    "probes_run": 4,
-   "reason": "depends on SQLITE_ENABLE_MEMORY_MANAGEMENT"
+   "reason": "depends on SQLITE_ENABLE_MEMORY_MANAGEMENT",
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -502,7 +511,8 @@
     "0"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -634,7 +644,8 @@
     "normal"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -648,7 +659,8 @@
    "flow": [
     "0"
    ],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -675,7 +687,8 @@
     "fsdir"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -697,7 +710,8 @@
     "3"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -724,7 +738,8 @@
     "analysis_limit"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -914,7 +929,8 @@
     "main|sqlite_schema|table|5|0|0",
     "main|t|table|3|0|0"
    ],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -1042,7 +1058,8 @@
     "0|-1|-1"
    ],
    "flow": [],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 27
   },
   {
    "area": "pragma",
@@ -1082,13 +1099,13 @@
    "narg": 1,
    "kind": "scalar",
    "category": "core",
-   "status": "divergent",
-   "probe": "SELECT abs('2024-03-05 06:07:08')",
+   "status": "supported",
+   "probe": "SELECT abs(1)",
    "sqlite3": [
-    "2024.0"
+    "1"
    ],
    "flow": [
-    "0.0"
+    "1"
    ],
    "probes_run": 16
   },
@@ -1106,7 +1123,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1122,7 +1140,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1138,7 +1157,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1154,7 +1174,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1170,7 +1191,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1186,7 +1208,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1202,7 +1225,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1210,13 +1234,13 @@
    "narg": 1,
    "kind": "window",
    "category": "core",
-   "status": "divergent",
-   "probe": "SELECT avg('2024-03-05 06:07:08')",
+   "status": "supported",
+   "probe": "SELECT avg(1)",
    "sqlite3": [
-    "2024.0"
+    "1.0"
    ],
    "flow": [
-    "0.0"
+    "1.0"
    ],
    "probes_run": 24
   },
@@ -1264,7 +1288,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1280,7 +1305,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1304,12 +1330,14 @@
    "narg": -1,
    "kind": "scalar",
    "category": "core",
-   "status": "divergent",
-   "probe": "SELECT char('2024-03-05 06:07:08')",
+   "status": "supported",
+   "probe": "SELECT char(1)",
    "sqlite3": [
-    "\u07e8"
+    "\u0001"
    ],
-   "flow": [],
+   "flow": [
+    "\u0001"
+   ],
    "probes_run": 38
   },
   {
@@ -1342,7 +1370,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 38
+   "probes_run": 38,
+   "issue": 25
   },
   {
    "area": "function",
@@ -1358,7 +1387,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 22
+   "probes_run": 22,
+   "issue": 25
   },
   {
    "area": "function",
@@ -1374,7 +1404,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1390,7 +1421,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1406,7 +1438,8 @@
    "flow": [
     "0"
    ],
-   "probes_run": 3
+   "probes_run": 3,
+   "issue": 26
   },
   {
    "area": "function",
@@ -1595,7 +1628,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1669,7 +1703,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1703,7 +1738,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -1717,7 +1753,8 @@
     "1"
    ],
    "flow": [],
-   "probes_run": 38
+   "probes_run": 38,
+   "issue": 26
   },
   {
    "area": "function",
@@ -1803,7 +1840,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 25
   },
   {
    "area": "function",
@@ -1821,7 +1859,8 @@
     "0.0",
     "0.0"
    ],
-   "probes_run": 24
+   "probes_run": 24,
+   "issue": 26
   },
   {
    "area": "function",
@@ -1839,7 +1878,8 @@
     "0.0",
     "0.0"
    ],
-   "probes_run": 21
+   "probes_run": 21,
+   "issue": 26
   },
   {
    "area": "function",
@@ -1951,7 +1991,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 22
+   "probes_run": 22,
+   "issue": 25
   },
   {
    "area": "function",
@@ -1983,7 +2024,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 22
+   "probes_run": 22,
+   "issue": 25
   },
   {
    "area": "function",
@@ -2015,7 +2057,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 13
+   "probes_run": 13,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2031,7 +2074,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 36
+   "probes_run": 36,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2047,7 +2091,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 13
+   "probes_run": 13,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2063,7 +2108,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 1
+   "probes_run": 1,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2079,7 +2125,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2093,7 +2140,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 17
+   "probes_run": 17,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2109,7 +2157,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 23
+   "probes_run": 23,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2125,7 +2174,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 21
+   "probes_run": 21,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2141,7 +2191,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2157,7 +2208,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2173,7 +2225,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 2
+   "probes_run": 2,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2189,7 +2242,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 13
+   "probes_run": 13,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2205,7 +2259,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 10
+   "probes_run": 10,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2221,7 +2276,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 15
+   "probes_run": 15,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2237,7 +2293,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2253,7 +2310,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2269,7 +2327,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2285,7 +2344,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 13
+   "probes_run": 13,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2301,7 +2361,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 1
+   "probes_run": 1,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2317,7 +2378,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2333,7 +2395,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2349,7 +2412,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 13
+   "probes_run": 13,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2365,7 +2429,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 36
+   "probes_run": 36,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2379,7 +2444,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 17
+   "probes_run": 17,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2395,7 +2461,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 23
+   "probes_run": 23,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2411,7 +2478,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 21
+   "probes_run": 21,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2427,7 +2495,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2443,7 +2512,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2459,7 +2529,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 2
+   "probes_run": 2,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2475,7 +2546,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2491,7 +2563,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2507,7 +2580,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 24
   },
   {
    "area": "function",
@@ -2558,7 +2632,8 @@
    "flow": [
     "ERR parse error"
    ],
-   "probes_run": 7
+   "probes_run": 7,
+   "issue": 25
   },
   {
    "area": "function",
@@ -2575,7 +2650,8 @@
    "flow": [
     "ERR parse error"
    ],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 25
   },
   {
    "area": "function",
@@ -2644,7 +2720,8 @@
    "flow": [
     "ERR parse error"
    ],
-   "probes_run": 7
+   "probes_run": 7,
+   "issue": 25
   },
   {
    "area": "function",
@@ -2661,7 +2738,8 @@
    "flow": [
     "ERR parse error"
    ],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 25
   },
   {
    "area": "function",
@@ -2693,7 +2771,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 25
   },
   {
    "area": "function",
@@ -2709,7 +2788,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 4
+   "probes_run": 4,
+   "issue": 25
   },
   {
    "area": "function",
@@ -2734,7 +2814,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 25
   },
   {
    "area": "function",
@@ -2750,7 +2831,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -2766,7 +2848,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -2780,7 +2863,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 23
   },
   {
    "area": "function",
@@ -2796,7 +2880,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -2812,7 +2897,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -2960,7 +3046,8 @@
     "1",
     "-2.5"
    ],
-   "probes_run": 46
+   "probes_run": 46,
+   "issue": 26
   },
   {
    "area": "function",
@@ -2992,7 +3079,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3019,7 +3107,8 @@
     "1",
     "1"
    ],
-   "probes_run": 8
+   "probes_run": 8,
+   "issue": 26
   },
   {
    "area": "function",
@@ -3051,7 +3140,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 25
   },
   {
    "area": "function",
@@ -3135,7 +3225,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 2
+   "probes_run": 2,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3151,7 +3242,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3167,7 +3259,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3181,7 +3274,8 @@
     "1"
    ],
    "flow": [],
-   "probes_run": 38
+   "probes_run": 38,
+   "issue": 26
   },
   {
    "area": "function",
@@ -3213,7 +3307,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3224,10 +3319,10 @@
    "status": "supported",
    "probe": "SELECT random()",
    "sqlite3": [
-    "-7116866864250595764"
+    "8409493688059920041"
    ],
    "flow": [
-    "1139805226911644679"
+    "8531019466491043908"
    ],
    "probes_run": 2,
    "reason": "random output"
@@ -3241,7 +3336,7 @@
    "status": "unsupported",
    "probe": "SELECT randomblob(1)",
    "sqlite3": [
-    "\ufffd"
+    "g"
    ],
    "flow": [
     "ERR unsupported function"
@@ -3559,7 +3654,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3575,7 +3671,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3591,7 +3688,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3637,7 +3735,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 25
   },
   {
    "area": "function",
@@ -3653,7 +3752,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 25
   },
   {
    "area": "function",
@@ -3667,7 +3767,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 25
   },
   {
    "area": "function",
@@ -3717,7 +3818,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3751,7 +3853,8 @@
     "1"
    ],
    "flow": [],
-   "probes_run": 38
+   "probes_run": 38,
+   "issue": 26
   },
   {
    "area": "function",
@@ -3767,7 +3870,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 21
+   "probes_run": 21,
+   "issue": 25
   },
   {
    "area": "function",
@@ -3803,7 +3907,8 @@
     "3"
    ],
    "flow": [],
-   "probes_run": 8
+   "probes_run": 8,
+   "issue": 26
   },
   {
    "area": "function",
@@ -3817,7 +3922,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 25
   },
   {
    "area": "function",
@@ -3831,7 +3937,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 8
+   "probes_run": 8,
+   "issue": 25
   },
   {
    "area": "function",
@@ -3847,7 +3954,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 25
   },
   {
    "area": "function",
@@ -3855,13 +3963,13 @@
    "narg": 1,
    "kind": "window",
    "category": "core",
-   "status": "divergent",
-   "probe": "SELECT sum('2024-03-05 06:07:08')",
+   "status": "supported",
+   "probe": "SELECT sum(1)",
    "sqlite3": [
-    "2024.0"
+    "1"
    ],
    "flow": [
-    "0.0"
+    "1"
    ],
    "probes_run": 24
   },
@@ -3879,7 +3987,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3895,7 +4004,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -3943,7 +4053,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 24
+   "probes_run": 24,
+   "issue": 25
   },
   {
    "area": "function",
@@ -4007,7 +4118,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 23
   },
   {
    "area": "function",
@@ -4049,7 +4161,8 @@
    "flow": [
     "\ufffd"
    ],
-   "probes_run": 14
+   "probes_run": 14,
+   "issue": 26
   },
   {
    "area": "function",
@@ -4081,7 +4194,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 25
   },
   {
    "area": "function",
@@ -4097,7 +4211,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 25
   },
   {
    "area": "function",
@@ -4127,7 +4242,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 38
+   "probes_run": 38,
+   "issue": 25
   },
   {
    "area": "function",
@@ -4143,7 +4259,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 25
   },
   {
    "area": "function",
@@ -4223,7 +4340,8 @@
    "flow": [
     "ERR unsupported function"
    ],
-   "probes_run": 16
+   "probes_run": 16,
+   "issue": 25
   },
   {
    "area": "function",
@@ -4297,7 +4415,8 @@
    "sqlite3": [],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4465,7 +4584,8 @@
    ],
    "flow": [
     "ERR no such column"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4479,7 +4599,8 @@
    ],
    "flow": [
     "ERR no such column"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4493,7 +4614,8 @@
    ],
    "flow": [
     "ERR no such column"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4598,7 +4720,8 @@
    ],
    "flow": [
     "0"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4618,7 +4741,8 @@
     "2",
     "4"
    ],
-   "flow": []
+   "flow": [],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4668,7 +4792,8 @@
    ],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4715,7 +4840,8 @@
    "sqlite3": [],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4742,7 +4868,8 @@
     "1",
     "3"
    ],
-   "flow": []
+   "flow": [],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4846,15 +4973,8 @@
    "area": "keyword",
    "name": "ISNULL",
    "category": "core",
-   "status": "unsupported",
-   "probe": "SELECT a FROM t WHERE c ISNULL",
-   "failing": "SELECT a FROM t WHERE c ISNULL",
-   "sqlite3": [
-    "3"
-   ],
-   "flow": [
-    "ERR parse error"
-   ]
+   "status": "supported",
+   "probe": "SELECT a FROM t WHERE c ISNULL"
   },
   {
    "area": "keyword",
@@ -4883,7 +5003,8 @@
    ],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4926,7 +5047,8 @@
    ],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4938,7 +5060,8 @@
    "sqlite3": [],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4953,7 +5076,8 @@
    ],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -4973,16 +5097,8 @@
    "area": "keyword",
    "name": "NOTNULL",
    "category": "core",
-   "status": "unsupported",
-   "probe": "SELECT a FROM t WHERE c NOTNULL",
-   "failing": "SELECT a FROM t WHERE c NOTNULL",
-   "sqlite3": [
-    "1",
-    "2"
-   ],
-   "flow": [
-    "ERR parse error"
-   ]
+   "status": "supported",
+   "probe": "SELECT a FROM t WHERE c NOTNULL"
   },
   {
    "area": "keyword",
@@ -5004,7 +5120,8 @@
    ],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -5052,7 +5169,8 @@
     "3",
     "6"
    ],
-   "flow": []
+   "flow": [],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -5150,7 +5268,8 @@
    ],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -5282,7 +5401,8 @@
     "3",
     "6"
    ],
-   "flow": []
+   "flow": [],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -5343,7 +5463,8 @@
    "sqlite3": [],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -5376,7 +5497,8 @@
    "sqlite3": [],
    "flow": [
     "ERR parse error"
-   ]
+   ],
+   "issue": 28
   },
   {
    "area": "keyword",
@@ -5466,13 +5588,8 @@
    "area": "error_order",
    "name": "duplicate column in CREATE",
    "category": "core",
-   "status": "divergent",
-   "probe": "CREATE TABLE d(a, a)",
-   "failing": "CREATE TABLE d(a, a)",
-   "sqlite3": [
-    "ERR parse error"
-   ],
-   "flow": []
+   "status": "supported",
+   "probe": "CREATE TABLE d(a, a)"
   },
   {
    "area": "error_order",
@@ -5526,7 +5643,8 @@
    "sqlite3": [
     "ERR unsupported function"
    ],
-   "flow": []
+   "flow": [],
+   "issue": 29
   },
   {
    "area": "error_order",
@@ -5679,15 +5797,8 @@
    "area": "error_order",
    "name": "integer overflow in arithmetic",
    "category": "core",
-   "status": "divergent",
-   "probe": "SELECT 9223372036854775807 + 1",
-   "failing": "SELECT 9223372036854775807 + 1",
-   "sqlite3": [
-    "9.22337203685478e+18"
-   ],
-   "flow": [
-    "-9223372036854775808"
-   ]
+   "status": "supported",
+   "probe": "SELECT 9223372036854775807 + 1"
   },
   {
    "area": "error_order",
@@ -5708,7 +5819,8 @@
    ],
    "flow": [
     "-9223372036854775808"
-   ]
+   ],
+   "issue": 29
   },
   {
    "area": "error_order",

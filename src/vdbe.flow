@@ -26,6 +26,7 @@ import sqlite.value {
 }
 import sqlite.dbtypes {
     Database, Row, ResultBuf, to_number, to_sum_number, num_val, resolve_select,
+    v_int_add, v_int_sub, v_int_mul,
     ord_target, order_is_aliased, db_set_err, find_table, db_temp_make,
     sel_mentions_name,
     row_alloc, row_ensure_cells, rowarr_grow, rowarr_free,
@@ -1388,13 +1389,13 @@ function vm_binary(op: i32, l: Value, r: Value, coll: i32) -> Value {
     }
     if ln.t == TYPE_INTEGER and rn.t == TYPE_INTEGER {
         if op == OP_ADD {
-            return v_int(ln.i + rn.i)
+            return v_int_add(ln.i, rn.i)
         }
         if op == OP_SUB {
-            return v_int(ln.i - rn.i)
+            return v_int_sub(ln.i, rn.i)
         }
         if op == OP_MUL {
-            return v_int(ln.i * rn.i)
+            return v_int_mul(ln.i, rn.i)
         }
         if op == OP_DIV {
             if rn.i == 0 {

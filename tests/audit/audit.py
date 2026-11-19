@@ -334,6 +334,28 @@ def audit_error_case(case):
 
 
 # ---------------------------------------------------------------------------
+# Issue links. Every unsupported or divergent core row points at the focused
+# issue that tracks it.
+# ---------------------------------------------------------------------------
+MATH = set("acos acosh asin asinh atan atan2 atanh ceil ceiling cos cosh degrees exp floor ln log log10 log2 mod pi pow power "
+           "radians sign sin sinh sqrt tan tanh trunc".split())
+ISSUE_MATH, ISSUE_JSON, ISSUE_FUNCS, ISSUE_FUNC_DIFF = 23, 24, 25, 26
+ISSUE_PRAGMA, ISSUE_GRAMMAR, ISSUE_ERRORS = 27, 28, 29
+
+
+def issue_for(r):
+    if r["status"] not in ("unsupported", "divergent") or r["category"] not in ("core", "compile-option"):
+        return None
+    if r["area"] == "function":
+        if r["name"] in MATH:
+            return ISSUE_MATH
+        if r["name"].startswith("json"):
+            return ISSUE_JSON
+        return ISSUE_FUNCS if r["status"] == "unsupported" else ISSUE_FUNC_DIFF
+    return {"pragma": ISSUE_PRAGMA, "keyword": ISSUE_GRAMMAR, "error_order": ISSUE_ERRORS}[r["area"]]
+
+
+# ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
 def summarize(rows):
@@ -366,14 +388,14 @@ def write_md(d):
             L.append("")
         rest = [r for r in rows if r["status"] != "supported"]
         if rest:
-            L.append("| Name | Status | Category | Probe | sqlite3 | flow-sqlite |")
-            L.append("|---|---|---|---|---|---|")
+            L.append("| Name | Status | Category | Issue | Probe | sqlite3 | flow-sqlite |")
+            L.append("|---|---|---|---|---|---|---|")
             for r in rest:
                 probe = (r.get("failing") or r.get("probe") or "").replace("|", "\\|").replace("`", "'")
                 s3 = " / ".join(r.get("sqlite3", [])).replace("|", "\\|").replace("`", "'")
                 fl = " / ".join(r.get("flow", [])).replace("|", "\\|").replace("`", "'")
                 nm = r["name"] + ("/%d" % r["narg"] if area == "function" else "")
-                L.append("| %s | %s | %s | `%s` | `%s` | `%s` |" % (nm, r["status"], r["category"], probe[:90], s3[:60], fl[:60]))
+                L.append("| %s | %s | %s | %s | `%s` | `%s` | `%s` |" % (nm, r["status"], r["category"], ("#%d" % r["issue"]) if r.get("issue") else "", probe[:90], s3[:60], fl[:60]))
             L.append("")
     return "\n".join(L) + "\n"
 
@@ -384,7 +406,12 @@ def collect():
         kws = list(ex.map(audit_one_keyword, keywords.KEYWORDS))
         errs = list(ex.map(audit_error_case, errorcases.CASES))
     funcs = audit_functions()
-    return prag + funcs + kws + errs
+    rows = prag + funcs + kws + errs
+    for r in rows:
+        n = issue_for(r)
+        if n:
+            r["issue"] = n
+    return rows
 
 
 def key_of(r):

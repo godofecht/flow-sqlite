@@ -60,6 +60,8 @@ python3 tests/difftest.py
 python3 tests/bench_cli.py
 python3 tests/parity/parity.py          # regenerate compat/parity_dashboard.{md,json}
 python3 tests/parity/parity.py --check  # fail if a record that matched before no longer matches
+python3 tests/audit/audit.py          # regenerate compat/audit.{md,json}: pragmas, functions, keywords, error order
+python3 tests/audit/audit.py --check  # fail when the inventory or a status differs from the committed audit
 ```
 
 `tests/parity/parity.py` fetches a pinned slice of the upstream sqllogictest corpus into `.upstream/`, runs it through flow-sqlite and sqlite3, and writes the parity dashboard in `compat/`. The pass rate there is generated from the run.

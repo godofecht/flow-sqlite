@@ -75,7 +75,7 @@ import sqlite.dbtypes {
     find_view, find_view_sc, find_trigger, find_trigger_sc,
     db_schema_file, db_schema_seq, db_find_attach, attacharr_grow,
     temp_snap_take, temp_snap_discard, temp_snap_restore,
-    to_number, to_sum_number, num_val, expr_has_col, expr_has_func,
+    to_number, to_sum_number, num_val, v_int_add, v_int_sub, v_int_mul, expr_has_col, expr_has_func,
     expr_has_window, sel_has_window_deep, win_fnc_name,
     resolve_expr_cols, resolve_select, resolve_select_full, ord_target, order_is_aliased,
     star_range, limit_apply,
@@ -2154,6 +2154,25 @@ function load_stat1(db: ptr<Database>, vals: ptr<Value>, nv: i32) -> i32 {
 # ============================================================================
 # DDL / DML
 # ============================================================================
+
+# CREATE TABLE with the same column name twice is an error. CREATE TABLE AS
+# renames duplicates instead, so only the plain form is checked.
+function create_dup_column(db: ptr<Database>, c: ptr<CreateStmt>) -> i32 {
+    let mut d1: i32 = 0
+    while d1 < c[0].col_count {
+        let mut d2: i32 = d1 + 1
+        while d2 < c[0].col_count {
+            if buf_eq_ci(c[0].cols[d1].name.b, c[0].cols[d2].name.b) == 1 {
+                let dn: string = c[0].cols[d2].name.b
+                db_set_err(db, "duplicate column name: " + dn)
+                return 1
+            }
+            d2 = d2 + 1
+        }
+        d1 = d1 + 1
+    }
+    return 0
+}
 
 function exec_create(db: ptr<Database>, c: ptr<CreateStmt>) -> i32 {
     return exec_create_inner(db, c, 0, 0, 0, 0)
@@ -9677,13 +9696,13 @@ function eval_binary(p: ptr<Parser>, row: Row, e: Expr) -> Value {
     }
     if ln.t == TYPE_INTEGER and rn.t == TYPE_INTEGER {
         if op == OP_ADD {
-            return v_int(ln.i + rn.i)
+            return v_int_add(ln.i, rn.i)
         }
         if op == OP_SUB {
-            return v_int(ln.i - rn.i)
+            return v_int_sub(ln.i, rn.i)
         }
         if op == OP_MUL {
-            return v_int(ln.i * rn.i)
+            return v_int_mul(ln.i, rn.i)
         }
         if op == OP_DIV {
             if rn.i == 0 {
@@ -10286,13 +10305,13 @@ function eval_binary_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>
     }
     if ln.t == TYPE_INTEGER and rn.t == TYPE_INTEGER {
         if op == OP_ADD {
-            return v_int(ln.i + rn.i)
+            return v_int_add(ln.i, rn.i)
         }
         if op == OP_SUB {
-            return v_int(ln.i - rn.i)
+            return v_int_sub(ln.i, rn.i)
         }
         if op == OP_MUL {
-            return v_int(ln.i * rn.i)
+            return v_int_mul(ln.i, rn.i)
         }
         if op == OP_DIV {
             if rn.i == 0 {
@@ -15850,6 +15869,8 @@ function exec_stmt(db: ptr<Database>, p: ptr<Parser>, s: ptr<Stmt>, res: ptr<Res
         if s[0].create.src_sub >= 0 {
             # CREATE TABLE ... AS SELECT (CTAS)
             r1 = exec_create_as(db, p, &s[0].create)
+        } elif create_dup_column(db, &s[0].create) == 1 {
+            r1 = 1
         } else {
             r1 = exec_create(db, &s[0].create)
         }
