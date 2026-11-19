@@ -213,6 +213,18 @@ con.commit(); con.close()
     check("F1 sqlite3 recovers flow WAL with freelist", "ok" in ic and "42" in ic and "wal" in ic, ic[:160])
 
     # ------------------------------------------------------------------
+    # H. a whole-number REAL written by sqlite3 is stored as an integer
+    # serial type; flow must apply REAL affinity when it reads it (issue 19)
+    # ------------------------------------------------------------------
+    fresh(work)
+    sqlite("CREATE TABLE r(id INTEGER PRIMARY KEY, a REAL, b, c REAL NOT NULL DEFAULT 0); "
+           "INSERT INTO r VALUES(1,-48.0,7.0,2.0),(2,3.5,3.5,0.5),(3,0.0,0.0,1e3),(4,NULL,NULL,5.0);", work)
+    q = "SELECT id, a, typeof(a), typeof(b), typeof(c) FROM r ORDER BY id;"
+    want = sqlite(q, work).strip().splitlines()
+    out = flow(q + "\n.exit\n", work)
+    got = [l for l in out.splitlines() if "|" in l]
+    check("H1 REAL values from sqlite3 file keep their type", [g.split("sqlite> ")[-1] for g in got][-4:] == want[-4:], f"{got[-5:]} vs {want}")
+    # ------------------------------------------------------------------
     # G. DELETE that empties table leaves: sqlite3 rejects an empty
     # non-root page, so flow must unlink and free it (issue 18)
     # ------------------------------------------------------------------
