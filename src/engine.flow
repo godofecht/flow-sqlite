@@ -4980,7 +4980,8 @@ function check_row(db: ptr<Database>, ti: i32, row: Row) -> i32 {
         }
         let v: Value = eval_expr(&vp, row, eidx)
         parser_free(&vp)
-        if v_truth(v) == 0 {
+        # a CHECK fails only on a false result: NULL passes, like sqlite
+        if v.t != TYPE_NULL and v_truth(v) == 0 {
             let msg: string = "CHECK constraint failed: " + ct
             db_set_err(db, msg)
             return 1
@@ -6862,26 +6863,9 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
         row_free(&row)
         return 1
     }
-    # NOT NULL constraints
-    let mut k2: i32 = 0
-    while k2 < ncols {
-        if db[0].tables[ti].cols[k2].notnull == 1 and row.cells[k2].t == TYPE_NULL {
-            let cnm: string = db[0].tables[ti].cols[k2].name.b
-            let tnm: string = db[0].tables[ti].name.b
-            db_set_err(db, "NOT NULL constraint failed: " + tnm + "." + cnm)
-            row_free(&row)
-            return 1
-        }
-        k2 = k2 + 1
-    }
-    # CHECK constraints (evaluated against the candidate row)
-    if check_row(db, ti, row) != 0 {
-        row_free(&row)
-        return 1
-    }
-    # BEFORE INSERT triggers (constraints already passed; the rowid is
-    # assigned). RAISE(IGNORE) skips this row — the write never happens and
-    # AFTER triggers do not fire.
+    # BEFORE INSERT triggers run first, ahead of the rowid allocation and of
+    # every constraint check (sqlite's order). RAISE(IGNORE) skips this row:
+    # the write never happens and AFTER triggers do not fire.
     let mut zrow: Row = Row { cells: null, cap: 0, rowid: 0 }
     let btrc: i32 = fire_triggers(db, ti, TRG_EV_INSERT, TRG_BEFORE, 1, row, 0, zrow, null, 0)
     if btrc == RAISE_IGNORE {
@@ -6914,6 +6898,51 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
         } else {
             ainc_note_rowid(db, ti, row.rowid)
         }
+    }
+    # NOT NULL constraints, resolved by the statement's conflict clause:
+    # OR IGNORE skips the row, OR REPLACE stores the column's DEFAULT when it
+    # has a non-NULL one, and everything else fails the statement (OR FAIL
+    # keeps the earlier rows, OR ROLLBACK ends the transaction).
+    let mut k2: i32 = 0
+    while k2 < ncols {
+        if db[0].tables[ti].cols[k2].notnull == 1 and row.cells[k2].t == TYPE_NULL {
+            if ins[0].or_clause == OR_REPLACE and db[0].tables[ti].cols[k2].has_default == 1 {
+                row.cells[k2] = apply_affinity(default_value(db, ti, k2), db[0].tables[ti].cols[k2].aff)
+            }
+        }
+        if db[0].tables[ti].cols[k2].notnull == 1 and row.cells[k2].t == TYPE_NULL {
+            if ins[0].or_clause == OR_IGNORE {
+                row_free(&row)
+                return 0
+            }
+            let cnm: string = db[0].tables[ti].cols[k2].name.b
+            let tnm: string = db[0].tables[ti].name.b
+            db_set_err(db, "NOT NULL constraint failed: " + tnm + "." + cnm)
+            row_free(&row)
+            if ins[0].or_clause == OR_FAIL {
+                return 2
+            }
+            if ins[0].or_clause == OR_ROLLBACK {
+                return 3
+            }
+            return 1
+        }
+        k2 = k2 + 1
+    }
+    # CHECK constraints (evaluated against the candidate row). OR IGNORE
+    # skips the row; OR REPLACE has no way to satisfy a CHECK and fails.
+    if check_row(db, ti, row) != 0 {
+        row_free(&row)
+        if ins[0].or_clause == OR_IGNORE {
+            return 0
+        }
+        if ins[0].or_clause == OR_FAIL {
+            return 2
+        }
+        if ins[0].or_clause == OR_ROLLBACK {
+            return 3
+        }
+        return 1
     }
     # conflict resolution: rowid collision or unique-index key match. The ON
     # CONFLICT clause takes precedence over INSERT OR (SQLite: OR REPLACE /
