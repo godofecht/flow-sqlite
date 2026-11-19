@@ -235,6 +235,65 @@ export function tokenize(sql: string, toks: ptr<Token>, max_toks: i32) -> i32 {
             toks[n] = t
             n = n + 1
             i = i + len
+        } elif c == 34 or c == 96 or c == 91 {
+            # quoted identifier: "name", `name` or [name]. The token spans the
+            # quotes (stored CREATE text keeps them) while raw holds the bare
+            # name, with a doubled quote collapsed. up starts with the quote
+            # character, so a quoted name never matches a keyword.
+            let mut close: i32 = c
+            if c == 91 {
+                close = 93
+            }
+            let mut len: i32 = 1
+            let mut unterminated: i32 = 0
+            let mut t: Token = empty_token()
+            let mut rn: i32 = 0
+            while true {
+                let c2: i32 = p[i + len] as i32
+                if c2 == 0 {
+                    unterminated = 1
+                    break
+                }
+                if c2 == close {
+                    if c != 91 and (p[i + len + 1] as i32) == close {
+                        if rn < 63 {
+                            t.raw[rn] = c2 as u8
+                            rn = rn + 1
+                        }
+                        len = len + 2
+                        continue
+                    }
+                    len = len + 1
+                    break
+                }
+                if rn < 63 {
+                    t.raw[rn] = c2 as u8
+                    rn = rn + 1
+                }
+                len = len + 1
+            }
+            t.raw[rn] = 0
+            t.up[0] = 34
+            let mut un: i32 = 0
+            while un < rn and un < 62 {
+                let mut uc: i32 = t.raw[un] as i32
+                if uc >= 97 and uc <= 122 {
+                    uc = uc - 32
+                }
+                t.up[un + 1] = uc as u8
+                un = un + 1
+            }
+            t.up[un + 1] = 0
+            if unterminated == 1 {
+                t.kind = TK_BAD
+            } else {
+                t.kind = TK_WORD
+            }
+            t.start = i
+            t.len = len
+            toks[n] = t
+            n = n + 1
+            i = i + len
         } elif c == 39 {
             # 'string literal' with '' escape
             let mut len: i32 = 1

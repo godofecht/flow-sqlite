@@ -192,6 +192,13 @@ export function db_load_catalog(db: ptr<Database>, file: ptr<DbFile>, schema: i3
         # column, exactly like sqlite re-parses sqlite_master on open
         if nv >= 5 and vals[0].t == TYPE_TEXT and vals[0].tlen >= 4 {
             let mut lr: i32 = 1
+            # every table loaded so far is a catalog table, never a
+            # statement temp: keep temp_start at the end of the array so the
+            # schema-scoped lookups below see exactly the loaded tables of
+            # their own schema (with a stale temp_start a same-named table
+            # of another schema matched by name alone and the reload of an
+            # attached catalog failed with "table already exists")
+            db[0].temp_start = db[0].table_count
             if vals[0].txt[0] == 116 and vals[0].tlen == 5 {   # "table"
                 lr = load_table(db, file, vals, rid, schema, nv)
             } elif vals[0].txt[0] == 116 and vals[0].tlen == 7 {   # "trigger"
@@ -371,6 +378,22 @@ function db_remove_schema(db: ptr<Database>, schema: i32) {
         r = r + 1
     }
     let nremoved: i32 = db[0].table_count - w
+    # the vacated slots still hold the old structs: either freed pointers or
+    # copies of pointers that now belong to the slots moved down. Clear them,
+    # or the next table created there writes through a stale cols pointer.
+    let mut z: i32 = w
+    while z < db[0].table_count {
+        db[0].tables[z] = Table {
+            name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, col_count: 0,
+            cols: null, col_cap: 0, row_count: 0, rows: null, row_cap: 0,
+            next_rowid: 0, ainc: 0, strict: 0, rootpage: 0, schema_rowid: 0,
+            check_count: 0, checks: null, checks_cap: 0, wr: 0, pk_count: 0,
+            pk_cols: null, pk_cap: 0, fks: null, fk_cap: 0, fk_count: 0
+        }
+        db[0].tables[z].sql = null
+        db[0].tables[z].sql_len = 0
+        z = z + 1
+    }
     db[0].table_count = w
     db[0].temp_start = db[0].temp_start - nremoved
     let mut w2: i32 = 0
@@ -387,6 +410,15 @@ function db_remove_schema(db: ptr<Database>, schema: i32) {
         }
         r2 = r2 + 1
     }
+    let mut z2: i32 = w2
+    while z2 < db[0].index_count {
+        db[0].indexes[z2].cols = null
+        db[0].indexes[z2].col_cap = 0
+        db[0].indexes[z2].col_count = 0
+        db[0].indexes[z2].sql = null
+        db[0].indexes[z2].sql_len = 0
+        z2 = z2 + 1
+    }
     db[0].index_count = w2
     let mut w3: i32 = 0
     let mut r3: i32 = 0
@@ -402,6 +434,14 @@ function db_remove_schema(db: ptr<Database>, schema: i32) {
         }
         r3 = r3 + 1
     }
+    let mut z3: i32 = w3
+    while z3 < db[0].view_count {
+        db[0].views[z3].sql = null
+        db[0].views[z3].sql_len = 0
+        db[0].views[z3].body = null
+        db[0].views[z3].body_len = 0
+        z3 = z3 + 1
+    }
     db[0].view_count = w3
     let mut w4: i32 = 0
     let mut r4: i32 = 0
@@ -415,6 +455,12 @@ function db_remove_schema(db: ptr<Database>, schema: i32) {
             w4 = w4 + 1
         }
         r4 = r4 + 1
+    }
+    let mut z4: i32 = w4
+    while z4 < db[0].trigger_count {
+        db[0].triggers[z4].sql = null
+        db[0].triggers[z4].sql_len = 0
+        z4 = z4 + 1
     }
     db[0].trigger_count = w4
 }
@@ -678,6 +724,104 @@ export function exec_vacuum(db: ptr<Database>, m: ptr<MaintStmt>) -> i32 {
 # table's rows and each index's entries, allocated compactly in catalog
 # order. The in-memory rootpage fields are temporarily replaced (schema_record
 # reads them) and restored, so VACUUM INTO leaves the live database untouched.
+# VACUUM: write one index (fresh root page, an entry per table row, then its
+# catalog row at *seqp)
+function vacuum_write_index(db: ptr<Database>, nf: ptr<DbFile>, ii: i32, seqp: ptr<i64>) -> i32 {
+    # same root-split re-pointing as the table loop: idx_insert
+    # returns the new root when the index tree splits
+    let mut rp2: i32 = pager_alloc(nf)
+    let tti: i32 = find_table_sc(db, db[0].indexes[ii].table.b, SCHEMA_MAIN)
+    if tti >= 0 {
+        let mut r2: i32 = 0
+        while r2 < db[0].tables[tti].row_count {
+            # key buffer sized for the worst-case index entry (an
+            # entry must fit one page; the order-preserving text
+            # encoding can double a value's length)
+            let mut key: array<u8, 4096> = []
+            let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r2], key, 4096)
+            let ir2: i32 = idx_insert(nf, rp2, key, klen)
+            if ir2 < 0 {
+                return 1
+            }
+            rp2 = ir2
+            r2 = r2 + 1
+        }
+    }
+    let saved2: i32 = db[0].indexes[ii].rootpage
+    db[0].indexes[ii].rootpage = rp2
+    let mut sl2: i32 = 0
+    let srec2: ptr<u8> = index_schema_record_alloc(db, ii, &sl2)
+    db[0].indexes[ii].rootpage = saved2
+    if sl2 < 0 {
+        mem_free(srec2 as ptr<void>)
+        return 1
+    }
+    let sr2: i32 = btree_insert(nf, 1, seqp[0], srec2, sl2)
+    mem_free(srec2 as ptr<void>)
+    if sr2 < 0 {
+        return 1
+    }
+    seqp[0] = seqp[0] + 1
+    return 0
+}
+
+# VACUUM: write one view's catalog row at *seqp
+function vacuum_write_view(db: ptr<Database>, nf: ptr<DbFile>, vi: i32, seqp: ptr<i64>) -> i32 {
+    let mut sv: ptr<Value> = valarr_alloc(5)
+    let mut vb: array<u8, 8> = []
+    buf_set_str(vb, 7, "view")
+    sv[0] = v_text(vb, 0, 4)
+    let nlen: i32 = buf_len(db[0].views[vi].name.b)
+    sv[1] = v_text(db[0].views[vi].name.b, 0, nlen)
+    sv[2] = v_text(db[0].views[vi].name.b, 0, nlen)
+    sv[3] = v_int(0)
+    let slen: i32 = db[0].views[vi].sql_len
+    sv[4] = v_text(db[0].views[vi].sql, 0, slen)
+    let mut sl3: i32 = 0
+    let srec3: ptr<u8> = rec_alloc(sv, 5, &sl3)
+    mem_free(sv as ptr<void>)
+    if sl3 < 0 {
+        mem_free(srec3 as ptr<void>)
+        return 1
+    }
+    if btree_insert(nf, 1, seqp[0], srec3, sl3) < 0 {
+        mem_free(srec3 as ptr<void>)
+        return 1
+    }
+    mem_free(srec3 as ptr<void>)
+    seqp[0] = seqp[0] + 1
+    return 0
+}
+
+# VACUUM: write one trigger's catalog row at *seqp
+function vacuum_write_trigger(db: ptr<Database>, nf: ptr<DbFile>, gi: i32, seqp: ptr<i64>) -> i32 {
+    let mut sv2: ptr<Value> = valarr_alloc(5)
+    let mut tg: array<u8, 8> = []
+    buf_set_str(tg, 7, "trigger")
+    sv2[0] = v_text(tg, 0, 7)
+    let nlen2: i32 = buf_len(db[0].triggers[gi].name.b)
+    sv2[1] = v_text(db[0].triggers[gi].name.b, 0, nlen2)
+    let tlen2: i32 = buf_len(db[0].triggers[gi].tbl_name.b)
+    sv2[2] = v_text(db[0].triggers[gi].tbl_name.b, 0, tlen2)
+    sv2[3] = v_int(0)
+    let slen2: i32 = db[0].triggers[gi].sql_len
+    sv2[4] = v_text(db[0].triggers[gi].sql, 0, slen2)
+    let mut sl4: i32 = 0
+    let srec4: ptr<u8> = rec_alloc(sv2, 5, &sl4)
+    mem_free(sv2 as ptr<void>)
+    if sl4 < 0 {
+        mem_free(srec4 as ptr<void>)
+        return 1
+    }
+    if btree_insert(nf, 1, seqp[0], srec4, sl4) < 0 {
+        mem_free(srec4 as ptr<void>)
+        return 1
+    }
+    mem_free(srec4 as ptr<void>)
+    seqp[0] = seqp[0] + 1
+    return 0
+}
+
 function vacuum_write_all(db: ptr<Database>, nf: ptr<DbFile>) -> i32 {
     let mut seq: i64 = 1
     # tables: fresh root page, rows, then the catalog row
@@ -725,111 +869,68 @@ function vacuum_write_all(db: ptr<Database>, nf: ptr<DbFile>) -> i32 {
                 return 1
             }
             seq = seq + 1
+            # the indexes its UNIQUE / PRIMARY KEY constraints made follow
+            # the table directly, as when sqlite re-runs the CREATE TABLE
+            let mut ci: i32 = 0
+            while ci < db[0].index_count {
+                if db[0].indexes[ci].schema == SCHEMA_MAIN and db[0].indexes[ci].temp == 0 and db[0].indexes[ci].origin != 0 and buf_eq_ci(db[0].indexes[ci].table.b, db[0].tables[ti].name.b) == 1 {
+                    if vacuum_write_index(db, nf, ci, &seq) != 0 {
+                        return 1
+                    }
+                }
+                ci = ci + 1
+            }
         }
         ti = ti + 1
     }
-    # indexes: fresh root page, entries for every row of the table
+    # explicit indexes (CREATE INDEX), in catalog order
     let mut ii: i32 = 0
     while ii < db[0].index_count {
-        if db[0].indexes[ii].schema == SCHEMA_MAIN and db[0].indexes[ii].temp == 0 {
-            # same root-split re-pointing as the table loop: idx_insert
-            # returns the new root when the index tree splits
-            let mut rp2: i32 = pager_alloc(nf)
-            let tti: i32 = find_table(db, db[0].indexes[ii].table.b)
-            if tti >= 0 {
-                let mut r2: i32 = 0
-                while r2 < db[0].tables[tti].row_count {
-                    # key buffer sized for the worst-case index entry (an
-                    # entry must fit one page; the order-preserving text
-                    # encoding can double a value's length)
-                    let mut key: array<u8, 4096> = []
-                    let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r2], key, 4096)
-                    let ir2: i32 = idx_insert(nf, rp2, key, klen)
-                    if ir2 < 0 {
-                        return 1
-                    }
-                    rp2 = ir2
-                    r2 = r2 + 1
-                }
-            }
-            let saved2: i32 = db[0].indexes[ii].rootpage
-            db[0].indexes[ii].rootpage = rp2
-            let mut sl2: i32 = 0
-            let srec2: ptr<u8> = index_schema_record_alloc(db, ii, &sl2)
-            db[0].indexes[ii].rootpage = saved2
-            if sl2 < 0 {
-                mem_free(srec2 as ptr<void>)
+        if db[0].indexes[ii].schema == SCHEMA_MAIN and db[0].indexes[ii].temp == 0 and db[0].indexes[ii].origin == 0 {
+            if vacuum_write_index(db, nf, ii, &seq) != 0 {
                 return 1
             }
-            let sr2: i32 = btree_insert(nf, 1, seq, srec2, sl2)
-            mem_free(srec2 as ptr<void>)
-            if sr2 < 0 {
-                return 1
-            }
-            seq = seq + 1
         }
         ii = ii + 1
     }
-    # views: ["view", name, name, 0, sql]
-    let mut vi: i32 = 0
-    while vi < db[0].view_count {
-        if db[0].views[vi].schema == SCHEMA_MAIN and db[0].views[vi].temp == 0 {
-            let mut sv: ptr<Value> = valarr_alloc(5)
-            let mut vb: array<u8, 8> = []
-            buf_set_str(vb, 7, "view")
-            sv[0] = v_text(vb, 0, 4)
-            let nlen: i32 = buf_len(db[0].views[vi].name.b)
-            sv[1] = v_text(db[0].views[vi].name.b, 0, nlen)
-            sv[2] = v_text(db[0].views[vi].name.b, 0, nlen)
-            sv[3] = v_int(0)
-            let slen: i32 = db[0].views[vi].sql_len
-            sv[4] = v_text(db[0].views[vi].sql, 0, slen)
-            let mut sl3: i32 = 0
-            let srec3: ptr<u8> = rec_alloc(sv, 5, &sl3)
-            mem_free(sv as ptr<void>)
-            if sl3 < 0 {
-                mem_free(srec3 as ptr<void>)
-                return 1
+    # views and triggers keep their relative catalog order (sqlite copies
+    # those rows in rowid order after the tables and indexes)
+    let mut last: i64 = 0
+    while true {
+        let mut best: i64 = 0
+        let mut bk: i32 = 0
+        let mut bi: i32 = 0 - 1
+        let mut vi: i32 = 0
+        while vi < db[0].view_count {
+            if db[0].views[vi].schema == SCHEMA_MAIN and db[0].views[vi].temp == 0 and db[0].views[vi].schema_rowid > last and (bi < 0 or db[0].views[vi].schema_rowid < best) {
+                best = db[0].views[vi].schema_rowid
+                bk = 0
+                bi = vi
             }
-            if btree_insert(nf, 1, seq, srec3, sl3) < 0 {
-                mem_free(srec3 as ptr<void>)
-                return 1
-            }
-            mem_free(srec3 as ptr<void>)
-            seq = seq + 1
+            vi = vi + 1
         }
-        vi = vi + 1
-    }
-    # triggers: ["trigger", name, tbl_name, 0, sql]
-    let mut gi: i32 = 0
-    while gi < db[0].trigger_count {
-        if db[0].triggers[gi].schema == SCHEMA_MAIN and db[0].triggers[gi].temp == 0 {
-            let mut sv2: ptr<Value> = valarr_alloc(5)
-            let mut tg: array<u8, 8> = []
-            buf_set_str(tg, 7, "trigger")
-            sv2[0] = v_text(tg, 0, 7)
-            let nlen2: i32 = buf_len(db[0].triggers[gi].name.b)
-            sv2[1] = v_text(db[0].triggers[gi].name.b, 0, nlen2)
-            let tlen2: i32 = buf_len(db[0].triggers[gi].tbl_name.b)
-            sv2[2] = v_text(db[0].triggers[gi].tbl_name.b, 0, tlen2)
-            sv2[3] = v_int(0)
-            let slen2: i32 = db[0].triggers[gi].sql_len
-            sv2[4] = v_text(db[0].triggers[gi].sql, 0, slen2)
-            let mut sl4: i32 = 0
-            let srec4: ptr<u8> = rec_alloc(sv2, 5, &sl4)
-            mem_free(sv2 as ptr<void>)
-            if sl4 < 0 {
-                mem_free(srec4 as ptr<void>)
-                return 1
+        let mut gi: i32 = 0
+        while gi < db[0].trigger_count {
+            if db[0].triggers[gi].schema == SCHEMA_MAIN and db[0].triggers[gi].temp == 0 and db[0].triggers[gi].schema_rowid > last and (bi < 0 or db[0].triggers[gi].schema_rowid < best) {
+                best = db[0].triggers[gi].schema_rowid
+                bk = 1
+                bi = gi
             }
-            if btree_insert(nf, 1, seq, srec4, sl4) < 0 {
-                mem_free(srec4 as ptr<void>)
-                return 1
-            }
-            mem_free(srec4 as ptr<void>)
-            seq = seq + 1
+            gi = gi + 1
         }
-        gi = gi + 1
+        if bi < 0 {
+            break
+        }
+        if bk == 0 {
+            if vacuum_write_view(db, nf, bi, &seq) != 0 {
+                return 1
+            }
+        } else {
+            if vacuum_write_trigger(db, nf, bi, &seq) != 0 {
+                return 1
+            }
+        }
+        last = best
     }
     # the ANALYZE record, if any
     if stat1_write_record(db, nf, seq) != 0 {
@@ -1517,6 +1618,33 @@ function update_schema_rootpage(db: ptr<Database>, ti: i32) -> i32 {
 # register the index with the row's root page. origin is derived from the
 # name + column match, exactly like sqlite does when it re-parses the schema.
 function load_index(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid: i64, schema: i32, nv: i32) -> i32 {
+    # index b-trees use flow's own entry encoding. A file last written by
+    # sqlite3 (library version at header offset 96 is nonzero) holds indexes
+    # in sqlite's record format, which this engine cannot read or maintain:
+    # refuse the file instead of answering lookups from pages it misreads.
+    let hpg: ptr<u8> = pager_get(file, 1)
+    if hpg[96] != 0 or hpg[97] != 0 or hpg[98] != 0 or hpg[99] != 0 {
+        db_set_err(db, "unsupported file format: index written by sqlite3")
+        return 1
+    }
+    # sqlite_autoindex_* row: the table's CREATE text already declared this
+    # index (load mode registers it without a root page). Adopt the row's
+    # root page and catalog rowid. The sql column is NULL in files written
+    # now and CREATE UNIQUE INDEX text in files written by earlier builds.
+    if nv >= 5 and vals[1].t == TYPE_TEXT {
+        let mut inm: NameBuf = NameBuf { b: [] }
+        buf_copy(inm.b, 127, vals[1].txt, vals[1].tlen)
+        inm.b[vals[1].tlen] = 0
+        if vals[1].tlen > 127 {
+            inm.b[127] = 0
+        }
+        let pi: i32 = find_index_sc(db, inm.b, schema)
+        if pi >= 0 and db[0].indexes[pi].origin != 0 and db[0].indexes[pi].rootpage == 0 and db[0].indexes[pi].temp == 0 {
+            db[0].indexes[pi].rootpage = vals[3].i as i32
+            db[0].indexes[pi].schema_rowid = rid
+            return 0
+        }
+    }
     if nv < 5 or vals[4].t != TYPE_TEXT or vals[4].tlen < 1 {
         db_set_err(db, "malformed database schema")
         return 1
@@ -1584,10 +1712,8 @@ function index_matches_pk(db: ptr<Database>, ti: i32, colmap: ptr<i32>, ncols: i
 # indices, adopt the catalog row's root page / rowid, derive origin, and
 # register in memory — nothing is persisted (the row already exists).
 function exec_create_index_load(db: ptr<Database>, p: ptr<Parser>, c: ptr<CreateIndexStmt>, rootpage: i32, rid: i64, schema: i32) -> i32 {
-    let mut ti: i32 = find_table_sc(db, c[0].table.b, c[0].schema)
-    if ti < 0 and c[0].schema == SCHEMA_MAIN {
-        ti = find_table_sc(db, c[0].table.b, SCHEMA_TEMP)
-    }
+    # the stored text names no schema: the catalog being loaded decides it
+    let mut ti: i32 = find_table_sc(db, c[0].table.b, schema)
     if ti < 0 {
         db_set_err(db, "malformed database schema")
         return 1
@@ -1769,9 +1895,17 @@ function load_table(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
         let mut row: Row = row_alloc(ncols)
         let nv: i32 = record_decode(rec, rl, row.cells, ncols)
         mem_free(rec as ptr<void>)
-        if nv != ncols {
+        if nv < 0 or nv > ncols {
             row_free(&row)
             return 1
+        }
+        # a record shorter than the column list was written before an
+        # ALTER TABLE ADD COLUMN (sqlite does not rewrite the rows): the
+        # missing trailing columns read as their DEFAULT
+        let mut fc: i32 = nv
+        while fc < ncols {
+            row.cells[fc] = apply_affinity(default_value(db, ti, fc), db[0].tables[ti].cols[fc].aff)
+            fc = fc + 1
         }
         row.rowid = k
         if pk_i >= 0 {
@@ -1935,7 +2069,8 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
     let mut stm: NameBuf = NameBuf { b: [] }
     buf_set_str(stm.b, 127, "sqlite_temp_master")
     if buf_eq_ci(c[0].table.b, smc.b) == 1 or buf_eq_ci(c[0].table.b, stm.b) == 1 {
-        db_set_err(db, "table sqlite_master may not be created")
+        let rsvn: string = c[0].table.b
+        db_set_err(db, "object name reserved for internal use: " + rsvn)
         return 1
     }
     # every other sqlite_* name is reserved for internal use (sqlite_stat1,
@@ -2168,6 +2303,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
     # PRIMARY KEY, 0 = UNIQUE group). PRAGMA index_list emits these names,
     # so the numbering must match sqlite3.
     let mut ai: i32 = 1
+    db[0].load_implicit = load_mode
     # 1. column-level constraints, in column order (pk before unique)
     let mut u: i32 = 0
     while u < c[0].col_count {
@@ -2177,7 +2313,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
                 # so no separate index exists — but SQLite still numbers it
                 # (index_list shows sqlite_autoindex_<t>_<n> with origin pk)
                 db[0].tables[ti].pk_ainum = ai
-            } elif load_mode == 0 {
+            } else {
                 let mut cm2: ptr<i32> = i32arr_alloc(1)
                 cm2[0] = u
                 if create_implicit_index(db, ti, cm2, 1, 1, ai, 2) != 0 {
@@ -2188,7 +2324,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
             }
             ai = ai + 1
         }
-        if load_mode == 0 and c[0].cols[u].unique == 1 and not (c[0].cols[u].pk == 1 and c[0].cols[u].pk_rowid == 0) {
+        if c[0].cols[u].unique == 1 and not (c[0].cols[u].pk == 1 and c[0].cols[u].pk_rowid == 0) {
             # a column that is both PRIMARY KEY and UNIQUE gets one index
             # (the pk one) in SQLite; skip the redundant UNIQUE
             let mut cm1: ptr<i32> = i32arr_alloc(1)
@@ -2210,7 +2346,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
             if c[0].wr == 1 {
                 # WITHOUT ROWID: the cluster gets the number, no index row
                 db[0].tables[ti].pk_ainum = ai
-            } elif load_mode == 0 {
+            } else {
                 let mut cm3: ptr<i32> = i32arr_alloc(c[0].tbl_pk_count)
                 let mut t3: i32 = 0
                 while t3 < c[0].tbl_pk_count {
@@ -2238,7 +2374,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
                 mem_free(cm3 as ptr<void>)
             }
             ai = ai + 1
-        } elif load_mode == 0 {
+        } else {
             # table-level UNIQUE group: the next uq group (offset counter)
             let mut g: i32 = 0
             while g < c[0].uq_count {
@@ -2284,11 +2420,10 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
                 g = g + 1
             }
             ai = ai + 1
-        } else {
-            ai = ai + 1
         }
         tk = tk + 1
     }
+    db[0].load_implicit = 0
     # first AUTOINCREMENT table in a schema materializes the sqlite_sequence
     # counter table there (SQLite creates it empty at CREATE time; the row
     # appears at the first insert). Load mode skips this: the catalog already
@@ -2326,6 +2461,9 @@ function expr_ctas_aff(p: ptr<Parser>, e: i32) -> i32 {
 # writes to sqlite_sequence take effect immediately.
 # ============================================================================
 
+# the largest rowid (sqlite's MAX_ROWID)
+const ROWID_MAX: i64 = 9223372036854775807
+
 # index of the sqlite_sequence table in `schema` (-1 if it does not exist)
 function ainc_seq_table(db: ptr<Database>, schema: i32) -> i32 {
     let mut snm: NameBuf = NameBuf { b: [] }
@@ -2333,12 +2471,33 @@ function ainc_seq_table(db: ptr<Database>, schema: i32) -> i32 {
     return find_table_sc(db, snm.b, schema)
 }
 
-# row index in the sqlite_sequence table whose name cell matches `name`, or -1
+# does a sqlite_sequence name cell hold exactly `name`? sqlite compares the
+# stored text with the table's name byte for byte (BINARY), so a row renamed
+# to another case no longer belongs to the table; non-text cells never match.
+function ainc_name_eq(v: Value, name: ptr<u8>) -> i32 {
+    if v.t != TYPE_TEXT {
+        return 0
+    }
+    let nl: i32 = buf_len(name)
+    if v.tlen != nl {
+        return 0
+    }
+    let mut k: i32 = 0
+    while k < nl {
+        if v.txt[k] != name[k] {
+            return 0
+        }
+        k = k + 1
+    }
+    return 1
+}
+
+# row index of the first sqlite_sequence row (rowid order) whose name cell
+# matches `name`, or -1. Later duplicates are ignored, like sqlite's scan.
 function ainc_seq_row(db: ptr<Database>, seqti: i32, name: ptr<u8>) -> i32 {
     let mut r: i32 = 0
     while r < db[0].tables[seqti].row_count {
-        let v: Value = db[0].tables[seqti].rows[r].cells[0]
-        if v.t == TYPE_TEXT and buf_eq_ci(v.txt, name) == 1 {
+        if ainc_name_eq(db[0].tables[seqti].rows[r].cells[0], name) == 1 {
             return r
         }
         r = r + 1
@@ -2346,31 +2505,46 @@ function ainc_seq_row(db: ptr<Database>, seqti: i32, name: ptr<u8>) -> i32 {
     return 0 - 1
 }
 
-# current seq for `name` (0 when there is no row; SQLite treats a missing row
-# as seq 0, so the first auto rowid is 1)
-function ainc_read_seq(db: ptr<Database>, seqti: i32, name: ptr<u8>) -> i64 {
-    let mut r: i32 = ainc_seq_row(db, seqti, name)
-    if r < 0 {
-        return 0
-    }
-    let v: Value = db[0].tables[seqti].rows[r].cells[1]
+# the integer sqlite reads out of a seq cell (OP_AddImm 0 integerifies it):
+# NULL is 0, a REAL truncates, text and blobs parse their leading integer
+# ('99' is 99, '200xyz' is 200, 'abc' is 0).
+function ainc_int_value(v: Value) -> i64 {
     if v.t == TYPE_INTEGER {
         return v.i
     }
     if v.t == TYPE_REAL {
+        if v.r >= 9223372036854775807.0 {
+            return ROWID_MAX
+        }
+        if v.r <= 0.0 - 9223372036854775807.0 {
+            return 0 - ROWID_MAX - 1
+        }
         return v.r as i64
     }
-    # text: parse the leading integer like sqlite3Atoi64 ('99' -> 99)
-    if v.t == TYPE_TEXT {
+    if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
         let mut s: i64 = 0
-        let mut neg: i64 = 0
+        let mut neg: i32 = 0
         let mut k: i32 = 0
-        if v.txt[0] == 45 {
-            neg = 1
-            k = 1
+        let n: i32 = v.tlen
+        while k < n and (v.txt[k] == 32 or (v.txt[k] >= 9 and v.txt[k] <= 13)) {
+            k = k + 1
         }
-        while v.txt[k] >= 48 and v.txt[k] <= 57 {
-            s = s * 10 + (v.txt[k] - 48) as i64
+        if k < n and v.txt[k] == 45 {
+            neg = 1
+            k = k + 1
+        } elif k < n and v.txt[k] == 43 {
+            k = k + 1
+        }
+        while k < n and v.txt[k] >= 48 and v.txt[k] <= 57 {
+            let d: i64 = (v.txt[k] - 48) as i64
+            if s > (ROWID_MAX - d) / 10 {
+                # past the i64 range: sqlite clamps
+                if neg == 1 {
+                    return 0 - ROWID_MAX - 1
+                }
+                return ROWID_MAX
+            }
+            s = s * 10 + d
             k = k + 1
         }
         if neg == 1 {
@@ -2381,41 +2555,52 @@ function ainc_read_seq(db: ptr<Database>, seqti: i32, name: ptr<u8>) -> i64 {
     return 0
 }
 
-# set the seq for `name` to `s`, creating the row if needed. Mirrors the
-# INSERT/UPDATE persistence paths (b-tree delete+insert keeps the record in
-# sync with the in-memory row; the in-memory rows stay sorted by rowid, and
-# seq-table rowids only ever grow, so an appended row is already in order).
+# replace cell `ci` of sqlite_sequence row `r` with `nv`, keeping the b-tree
+# record in sync (delete + insert under the same rowid). Takes ownership of
+# nv; frees the old cell's heap text.
+function ainc_set_cell(db: ptr<Database>, seqti: i32, r: i32, ci: i32, nv: Value) -> i32 {
+    let mut row: Row = db[0].tables[seqti].rows[r]
+    let oldv: Value = row.cells[ci]
+    row.cells[ci] = nv
+    let mut rl: i32 = 0
+    let rec: ptr<u8> = rec_alloc(row.cells, 2, &rl)
+    if rl < 0 {
+        row.cells[ci] = oldv
+        return 1
+    }
+    if db_delete_row(db, seqti, row) != 0 {
+        mem_free(rec as ptr<void>)
+        row.cells[ci] = oldv
+        return 1
+    }
+    if db_insert_row(db, seqti, row, rec, rl) != 0 {
+        mem_free(rec as ptr<void>)
+        return 1
+    }
+    mem_free(rec as ptr<void>)
+    if oldv.t == TYPE_TEXT or oldv.t == TYPE_BLOB {
+        mem_free(oldv.txt as ptr<void>)
+    }
+    return 0
+}
+
+# set the seq for `name` to `s`, creating the row if needed. A new row takes
+# the next sqlite_sequence rowid (the in-memory rows stay sorted by rowid, and
+# an appended row is already in order).
 function ainc_write_seq(db: ptr<Database>, seqti: i32, name: ptr<u8>, s: i64) -> i32 {
     let mut r: i32 = ainc_seq_row(db, seqti, name)
     if r >= 0 {
-        let mut row: Row = db[0].tables[seqti].rows[r]
-        let oldv: Value = row.cells[1]
-        if oldv.t == TYPE_TEXT {
-            mem_free(oldv.txt as ptr<void>)
-        }
-        row.cells[1] = v_int(s)
-        let mut rl: i32 = 0
-        let rec: ptr<u8> = rec_alloc(row.cells, 2, &rl)
-        if rl < 0 {
-            row.cells[1] = oldv
-            return 1
-        }
-        if db_delete_row(db, seqti, row) != 0 {
-            mem_free(rec as ptr<void>)
-            return 1
-        }
-        if db_insert_row(db, seqti, row, rec, rl) != 0 {
-            mem_free(rec as ptr<void>)
-            return 1
-        }
-        mem_free(rec as ptr<void>)
-        return 0
+        return ainc_set_cell(db, seqti, r, 1, v_int(s))
     }
     let nl: i32 = buf_len(name)
     let mut row: Row = row_alloc(2)
     row.cells[0] = v_text(name, 0, nl)
     row.cells[1] = v_int(s)
-    row.rowid = db[0].tables[seqti].next_rowid
+    let n2: i32 = db[0].tables[seqti].row_count
+    row.rowid = 1
+    if n2 > 0 {
+        row.rowid = db[0].tables[seqti].rows[n2 - 1].rowid + 1
+    }
     let mut rl: i32 = 0
     let rec: ptr<u8> = rec_alloc(row.cells, 2, &rl)
     if rl < 0 {
@@ -2429,37 +2614,23 @@ function ainc_write_seq(db: ptr<Database>, seqti: i32, name: ptr<u8>, s: i64) ->
         return 1
     }
     mem_free(rec as ptr<void>)
-    let n2: i32 = db[0].tables[seqti].row_count
     rowarr_grow(&db[0].tables[seqti].rows, &db[0].tables[seqti].row_cap, n2 + 1)
     db[0].tables[seqti].rows[n2] = row
     db[0].tables[seqti].row_count = n2 + 1
-    db[0].tables[seqti].next_rowid = row.rowid + 1
+    if row.rowid >= db[0].tables[seqti].next_rowid {
+        db[0].tables[seqti].next_rowid = row.rowid + 1
+    }
     return 0
 }
 
-# auto rowid for an AUTOINCREMENT insert. SQLite's OP_Autoincrement does
-# seq = seq + 1; if (maxRowid > seq) seq = maxRowid — the largest rowid in
-# the table is a floor, so the counter never falls below it (this is why
-# deleting the sqlite_sequence row does not reset the sequence to 1 when the
-# table still holds high rowids). next_rowid already tracks maxRowid+1.
-function ainc_auto_rowid(db: ptr<Database>, ti: i32) -> i64 {
-    let seqti: i32 = ainc_seq_table(db, db[0].tables[ti].schema)
-    if seqti < 0 {
-        return db[0].tables[ti].next_rowid
-    }
-    let s: i64 = ainc_read_seq(db, seqti, db[0].tables[ti].name.b) + 1
-    if db[0].tables[ti].next_rowid > s {
-        return db[0].tables[ti].next_rowid
-    }
-    return s
-}
-
-# after an insert's rowid is final: bump seq to max(seq, rowid). Rowids <= 0
-# never touch the counter (SQLite: explicit 0 / negative rowids don't bump it).
-function ainc_bump_seq(db: ptr<Database>, ti: i32, rowid: i64) -> i32 {
-    if rowid <= 0 {
+# write register k back to sqlite_sequence. sqlite skips the write when a row
+# existed and the counter did not grow (OP_Le against the value read at the
+# start); a missing row is always created, even with seq 0.
+function ainc_flush_reg(db: ptr<Database>, k: i32) -> i32 {
+    if db[0].ainc_has[k] == 1 and db[0].ainc_mem[k] <= db[0].ainc_orig[k] {
         return 0
     }
+    let ti: i32 = db[0].ainc_ti[k]
     let mut seqti: i32 = ainc_seq_table(db, db[0].tables[ti].schema)
     if seqti < 0 {
         if ainc_ensure_seq(db, db[0].tables[ti].schema) != 0 {
@@ -2467,36 +2638,196 @@ function ainc_bump_seq(db: ptr<Database>, ti: i32, rowid: i64) -> i32 {
         }
         seqti = ainc_seq_table(db, db[0].tables[ti].schema)
     }
-    let cur: i64 = ainc_read_seq(db, seqti, db[0].tables[ti].name.b)
-    if rowid > cur {
-        return ainc_write_seq(db, seqti, db[0].tables[ti].name.b, rowid)
+    return ainc_write_seq(db, seqti, db[0].tables[ti].name.b, db[0].ainc_mem[k])
+}
+
+# statement completed: write every register back
+function ainc_flush(db: ptr<Database>) -> i32 {
+    let mut k: i32 = 0
+    let mut rc: i32 = 0
+    while k < db[0].ainc_n {
+        if ainc_flush_reg(db, k) != 0 {
+            rc = 1
+        }
+        k = k + 1
+    }
+    db[0].ainc_n = 0
+    return rc
+}
+
+# the register for AUTOINCREMENT table ti, loaded from sqlite_sequence on
+# first use in this statement
+function ainc_reg(db: ptr<Database>, ti: i32) -> i32 {
+    let mut k: i32 = 0
+    while k < db[0].ainc_n {
+        if db[0].ainc_ti[k] == ti {
+            return k
+        }
+        k = k + 1
+    }
+    if db[0].ainc_n >= 16 {
+        # more distinct AUTOINCREMENT tables in one statement than registers:
+        # write the earlier ones out now and reuse the slots
+        ainc_flush(db)
+    }
+    k = db[0].ainc_n
+    db[0].ainc_ti[k] = ti
+    db[0].ainc_has[k] = 0
+    db[0].ainc_mem[k] = 0
+    db[0].ainc_orig[k] = 0
+    let seqti: i32 = ainc_seq_table(db, db[0].tables[ti].schema)
+    if seqti >= 0 {
+        let r: i32 = ainc_seq_row(db, seqti, db[0].tables[ti].name.b)
+        if r >= 0 {
+            let s: i64 = ainc_int_value(db[0].tables[seqti].rows[r].cells[1])
+            db[0].ainc_has[k] = 1
+            db[0].ainc_mem[k] = s
+            db[0].ainc_orig[k] = s
+        }
+    }
+    db[0].ainc_n = k + 1
+    return k
+}
+
+# the rowid sqlite's OP_NewRowid gives an ordinary rowid table: the largest
+# rowid present plus one, or 1 for an empty table (rowids freed by DELETE at
+# the top end are reused; that is what AUTOINCREMENT turns off). The rows are
+# kept sorted by rowid, so the last one is the largest. When the largest is
+# already MAX_ROWID sqlite probes random rowids; so does this.
+function tbl_auto_rowid(db: ptr<Database>, ti: i32) -> i64 {
+    let n: i32 = db[0].tables[ti].row_count
+    if n == 0 {
+        return 1
+    }
+    let mx: i64 = db[0].tables[ti].rows[n - 1].rowid
+    if mx < ROWID_MAX {
+        return mx + 1
+    }
+    let mut tries: i32 = 0
+    while tries < 100 {
+        let rv: Value = v_rand_next(&db[0].rng)
+        let mut c: i64 = rv.i & 4611686018427387903
+        if c == 0 {
+            c = 1
+        }
+        let mut hit: i32 = 0
+        let mut lo: i32 = 0
+        let mut hi: i32 = n
+        while lo < hi {
+            let mid: i32 = (lo + hi) / 2
+            if db[0].tables[ti].rows[mid].rowid < c {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo < n and db[0].tables[ti].rows[lo].rowid == c {
+            hit = 1
+        }
+        if hit == 0 {
+            return c
+        }
+        tries = tries + 1
+    }
+    return mx
+}
+
+# the rowid an auto insert would get, without consuming it. SQLite's
+# OP_NewRowid takes max(largest rowid in the table, register) + 1. The
+# largest rowid is a floor, so the counter never falls below it (this is why
+# deleting the sqlite_sequence row does not reset the sequence to 1 while the
+# table still holds high rowids).
+function ainc_peek_rowid(db: ptr<Database>, ti: i32) -> i64 {
+    let k: i32 = ainc_reg(db, ti)
+    let m: i64 = db[0].ainc_mem[k]
+    let mut nr: i64 = 1
+    let n: i32 = db[0].tables[ti].row_count
+    if n > 0 {
+        nr = db[0].tables[ti].rows[n - 1].rowid
+        if nr < ROWID_MAX {
+            nr = nr + 1
+        }
+    }
+    if m == ROWID_MAX {
+        return m
+    }
+    if nr > m + 1 {
+        return nr
+    }
+    return m + 1
+}
+
+# allocate the auto rowid for an AUTOINCREMENT insert and advance the
+# register. Sets *full when the counter (or the table's largest rowid) is
+# already the largest possible rowid: sqlite refuses with SQLITE_FULL then,
+# an AUTOINCREMENT table never falls back to random rowids.
+function ainc_alloc_rowid(db: ptr<Database>, ti: i32, full: ptr<i32>) -> i64 {
+    full[0] = 0
+    let k: i32 = ainc_reg(db, ti)
+    let n: i32 = db[0].tables[ti].row_count
+    if db[0].ainc_mem[k] == ROWID_MAX or (n > 0 and db[0].tables[ti].rows[n - 1].rowid == ROWID_MAX) {
+        full[0] = 1
+        return 0
+    }
+    let v: i64 = ainc_peek_rowid(db, ti)
+    db[0].ainc_mem[k] = v
+    return v
+}
+
+# an explicit rowid was supplied: register = max(register, rowid)
+# (sqlite's OP_MemMax, before any constraint check runs)
+function ainc_note_rowid(db: ptr<Database>, ti: i32, rowid: i64) {
+    let k: i32 = ainc_reg(db, ti)
+    if rowid > db[0].ainc_mem[k] {
+        db[0].ainc_mem[k] = rowid
+    }
+}
+
+# rename the counter rows of a renamed table (sqlite runs
+# UPDATE sqlite_sequence SET name = <new> WHERE name = <old>)
+function ainc_rename_seq_rows(db: ptr<Database>, schema: i32, oldn: ptr<u8>, newn: ptr<u8>) -> i32 {
+    let seqti: i32 = ainc_seq_table(db, schema)
+    if seqti < 0 {
+        return 0
+    }
+    let nl: i32 = buf_len(newn)
+    let mut r: i32 = 0
+    while r < db[0].tables[seqti].row_count {
+        if ainc_name_eq(db[0].tables[seqti].rows[r].cells[0], oldn) == 1 {
+            if ainc_set_cell(db, seqti, r, 0, v_text(newn, 0, nl)) != 0 {
+                return 1
+            }
+        }
+        r = r + 1
     }
     return 0
 }
 
-# delete the sqlite_sequence row for a table being dropped (the table itself
-# stays; SQLite only removes the counter row)
+# delete the sqlite_sequence rows for a table being dropped (the counter
+# table itself stays; sqlite runs DELETE FROM sqlite_sequence WHERE name=...)
 function ainc_drop_seq_row(db: ptr<Database>, schema: i32, name: ptr<u8>) {
     let seqti: i32 = ainc_seq_table(db, schema)
     if seqti < 0 {
         return
     }
-    let mut r: i32 = ainc_seq_row(db, seqti, name)
-    if r < 0 {
-        return
+    while true {
+        let mut r: i32 = ainc_seq_row(db, seqti, name)
+        if r < 0 {
+            return
+        }
+        let mut row: Row = db[0].tables[seqti].rows[r]
+        if db_delete_row(db, seqti, row) != 0 {
+            return
+        }
+        let mut j2: i32 = r
+        while j2 < db[0].tables[seqti].row_count - 1 {
+            db[0].tables[seqti].rows[j2] = db[0].tables[seqti].rows[j2 + 1]
+            j2 = j2 + 1
+        }
+        db[0].tables[seqti].row_count = db[0].tables[seqti].row_count - 1
+        db[0].tables[seqti].rows[db[0].tables[seqti].row_count] = Row { cells: null, cap: 0, rowid: 0 }
+        row_free(&row)
     }
-    let mut row: Row = db[0].tables[seqti].rows[r]
-    if db_delete_row(db, seqti, row) != 0 {
-        return
-    }
-    let mut j2: i32 = r
-    while j2 < db[0].tables[seqti].row_count - 1 {
-        db[0].tables[seqti].rows[j2] = db[0].tables[seqti].rows[j2 + 1]
-        j2 = j2 + 1
-    }
-    db[0].tables[seqti].row_count = db[0].tables[seqti].row_count - 1
-    db[0].tables[seqti].rows[db[0].tables[seqti].row_count] = Row { cells: null, cap: 0, rowid: 0 }
-    row_free(&row)
 }
 
 # create the sqlite_sequence table in `schema` (first AUTOINCREMENT table in
@@ -2603,7 +2934,8 @@ function exec_create_as_inner(db: ptr<Database>, p: ptr<Parser>, c: ptr<CreateSt
     let mut stm: NameBuf = NameBuf { b: [] }
     buf_set_str(stm.b, 127, "sqlite_temp_master")
     if buf_eq_ci(c[0].table.b, smc.b) == 1 or buf_eq_ci(c[0].table.b, stm.b) == 1 {
-        db_set_err(db, "table sqlite_master may not be created")
+        let rsvn: string = c[0].table.b
+        db_set_err(db, "object name reserved for internal use: " + rsvn)
         return 1
     }
     let tsch: i32 = load_schema
@@ -2705,6 +3037,17 @@ function exec_create_as_inner(db: ptr<Database>, p: ptr<Parser>, c: ptr<CreateSt
     }
     # create the table with the inferred columns (persists the catalog row +
     # b-tree root page for main-schema tables), reusing exec_create
+    # the stored text: a fresh CREATE gets sqlite's synthesized column list;
+    # a reload keeps whatever the catalog row holds
+    let mut syn: ptr<u8> = null
+    let mut syn_len: i32 = 0
+    let mut use_sql: ptr<u8> = c[0].sql
+    let mut use_len: i32 = c[0].sql_len
+    if load_mode == 0 {
+        syn = ctas_sql_render(c[0].table.b, cols, ncols, &syn_len)
+        use_sql = syn
+        use_len = syn_len
+    }
     let mut newc: CreateStmt = CreateStmt {
         table: c[0].table, schema: tsch, if_not_exists: 0,
         col_count: ncols, cols: cols, col_cap: ncols,
@@ -2713,7 +3056,7 @@ function exec_create_as_inner(db: ptr<Database>, p: ptr<Parser>, c: ptr<CreateSt
         uq_offs: null, uq_offs_cap: 0,
         check_count: 0, checks: null, checks_cap: 0,
         src_sub: 0 - 1, strict: 0,
-        sql: c[0].sql, sql_len: c[0].sql_len
+        sql: use_sql, sql_len: use_len
     }
     let mut rc: i32 = 0
     if load_mode == 1 {
@@ -2721,6 +3064,7 @@ function exec_create_as_inner(db: ptr<Database>, p: ptr<Parser>, c: ptr<CreateSt
     } else {
         rc = exec_create(db, &newc)
     }
+    mem_free(syn as ptr<void>)
     if rc != 0 {
         mem_free(cols as ptr<void>)
         rbuf_free(&sb)
@@ -2813,6 +3157,17 @@ function autoindex_name(tname: ptr<u8>, n: i32, dst: ptr<u8>) {
 function create_implicit_index(db: ptr<Database>, ti: i32, colmap: ptr<i32>, ncols: i32, unique: i32, seq: i32, origin: i32) -> i32 {
     let mut nm: NameBuf = NameBuf { b: [] }
     autoindex_name(db[0].tables[ti].name.b, seq, nm.b)
+    if db[0].load_implicit == 1 {
+        # schema load: the table's CREATE text declares the index, and its
+        # own catalog row (sql NULL) supplies the root page afterwards.
+        # Register it in memory only, with no root page yet.
+        let ii: i32 = db[0].index_count
+        if index_create_resolved(db, nm, db[0].tables[ti].name, colmap, ncols, unique, ti, 1, origin, null, 0) != 0 {
+            return 1
+        }
+        db[0].indexes[ii].temp = db[0].tables[ti].temp
+        return 0
+    }
     return index_create_resolved(db, nm, db[0].tables[ti].name, colmap, ncols, unique, ti, db[0].tables[ti].temp, origin, null, 0)
 }
 
@@ -2932,14 +3287,83 @@ function index_drop_at(db: ptr<Database>, ii: i32) {
     }
 }
 
+# does `name` start with "sqlite_" (case-insensitive)? Every such name is
+# reserved for sqlite's own tables.
+function name_is_sqlite_prefixed(name: ptr<u8>) -> i32 {
+    let mut pfx: array<u8, 7> = [115, 113, 108, 105, 116, 101, 95]
+    let mut k: i32 = 0
+    while k < 7 {
+        let mut bc: u8 = name[k]
+        if bc >= 65 and bc <= 90 {
+            bc = bc + 32
+        }
+        if bc != pfx[k] {
+            return 0
+        }
+        k = k + 1
+    }
+    return 1
+}
+
+# is `name` (already resolved to table index ti, or -1) one of sqlite's
+# system tables? Those may not be indexed, altered or given triggers:
+# sqlite_sequence and any other stored sqlite_* table, the schema table
+# under its four names, and sqlite_stat1 once ANALYZE has created it.
+function is_system_table(db: ptr<Database>, name: ptr<u8>, ti: i32) -> i32 {
+    if name_is_sqlite_prefixed(name) == 0 {
+        return 0
+    }
+    if ti >= 0 {
+        return 1
+    }
+    if buf_eq_str_ci(name, "sqlite_master") == 1 or buf_eq_str_ci(name, "sqlite_schema") == 1 or buf_eq_str_ci(name, "sqlite_temp_master") == 1 or buf_eq_str_ci(name, "sqlite_temp_schema") == 1 {
+        return 1
+    }
+    if buf_eq_str_ci(name, "sqlite_stat1") == 1 and db[0].stat1_exists == 1 {
+        return 1
+    }
+    return 0
+}
+
+# the name sqlite prints for a system table: the stored spelling
+function system_table_err(db: ptr<Database>, name: ptr<u8>, ti: i32, what: string) {
+    if ti >= 0 {
+        let n1: string = db[0].tables[ti].name.b
+        db_set_err(db, "table " + n1 + " may not be " + what)
+        return
+    }
+    let mut lb: NameBuf = NameBuf { b: [] }
+    let mut k: i32 = 0
+    while k < 127 and name[k] != 0 {
+        let mut bc: u8 = name[k]
+        if bc >= 65 and bc <= 90 {
+            bc = bc + 32
+        }
+        lb.b[k] = bc
+        k = k + 1
+    }
+    lb.b[k] = 0
+    let n2: string = lb.b
+    db_set_err(db, "table " + n2 + " may not be " + what)
+}
+
 function exec_alter(db: ptr<Database>, a: ptr<AlterStmt>) -> i32 {
     let ti: i32 = find_table_sc(db, a[0].table.b, a[0].schema)
+    if is_system_table(db, a[0].table.b, ti) == 1 {
+        system_table_err(db, a[0].table.b, ti, "altered")
+        return 1
+    }
     if ti < 0 {
         let tnm: string = a[0].table.b
         db_set_err(db, "no such table: " + tnm)
         return 1
     }
     if a[0].op == ALTER_RENAME_TABLE {
+        if name_is_sqlite_prefixed(a[0].new_name.b) == 1 {
+            let rn: string = a[0].new_name.b
+            db_set_err(db, "object name reserved for internal use: " + rn)
+            return 1
+        }
         return alter_rename_table(db, ti, a)
     }
     if a[0].op == ALTER_ADD_COLUMN {
@@ -3058,55 +3482,257 @@ function sql_span_eq(sql: string, start: i32, len: i32, name: ptr<u8>) -> i32 {
 # CREATE text); 0 replaces every match (view / trigger table references).
 # Returns a heap NUL-terminated copy; *olen = its length, or -1 on failure
 # (tokenizer error / no token stream).
+# token index of the first token spelling keyword `kw` in a stored CREATE
+# text (-1 if absent). Quoted names never match.
+function sql_kw_tok(db: ptr<Database>, sql: string, sql_len: i32, kw: string) -> i32 {
+    if sql == null or sql_len < 1 {
+        return 0 - 1
+    }
+    let mut p: Parser = new_parser()
+    p.db = db as ptr<void>
+    let nt: i32 = parser_tokenize(&p, sql)
+    let mut hit: i32 = 0 - 1
+    let mut i: i32 = 0
+    while i < nt {
+        if tok_is_kw(p.toks, i, kw) == 1 {
+            hit = i
+            break
+        }
+        i = i + 1
+    }
+    parser_free(&p)
+    return hit
+}
+
+# does a name need quoting to be read back as one identifier token?
+function name_needs_quote(name: ptr<u8>) -> i32 {
+    let mut k: i32 = 0
+    if name[0] == 0 or (name[0] >= 48 and name[0] <= 57) {
+        return 1
+    }
+    while name[k] != 0 {
+        let c: i32 = name[k] as i32
+        let ok: i32 = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+        if ok == 0 {
+            return 1
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+# sqlite's keyword list (sqlite3KeywordCode), space-delimited on both sides.
+# identPut quotes an identifier that is one of these.
+const SQL_KEYWORDS: string = " ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS ASC ATTACH AUTOINCREMENT BEFORE BEGIN BETWEEN BY CASCADE CASE CAST CHECK COLLATE COLUMN COMMIT CONFLICT CONSTRAINT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DATABASE DEFAULT DEFERRABLE DEFERRED DELETE DESC DETACH DISTINCT DO DROP EACH ELSE END ESCAPE EXCEPT EXCLUDE EXCLUSIVE EXISTS EXPLAIN FAIL FILTER FIRST FOLLOWING FOR FOREIGN FROM FULL GENERATED GLOB GROUP GROUPS HAVING IF IGNORE IMMEDIATE IN INDEX INDEXED INITIALLY INNER INSERT INSTEAD INTERSECT INTO IS ISNULL JOIN KEY LAST LEFT LIKE LIMIT MATCH MATERIALIZED NATURAL NO NOT NOTHING NOTNULL NULL NULLS OF OFFSET ON OR ORDER OTHERS OUTER OVER PARTITION PLAN PRAGMA PRECEDING PRIMARY QUERY RAISE RANGE RECURSIVE REFERENCES REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT RETURNING RIGHT ROLLBACK ROW ROWS SAVEPOINT SELECT SET TABLE TEMP TEMPORARY THEN TIES TO TRANSACTION TRIGGER UNBOUNDED UNION UNIQUE UPDATE USING VACUUM VALUES VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT "
+
+# is `name` an SQL keyword (case-insensitive)?
+function name_is_keyword(name: ptr<u8>) -> i32 {
+    let kw: ptr<u8> = SQL_KEYWORDS
+    let nl: i32 = buf_len(name)
+    if nl == 0 {
+        return 0
+    }
+    let mut i: i32 = 0
+    while kw[i] != 0 {
+        if kw[i] == 32 {
+            let mut j: i32 = 0
+            while j < nl {
+                let mut c: i32 = name[j] as i32
+                if c >= 97 and c <= 122 {
+                    c = c - 32
+                }
+                if (kw[i + 1 + j] as i32) != c {
+                    break
+                }
+                j = j + 1
+            }
+            if j == nl and kw[i + 1 + nl] == 32 {
+                return 1
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+# append `name` to dst the way sqlite's identPut does: bare when it is a
+# plain non-keyword identifier, otherwise double-quoted with quotes doubled
+function ident_put(dst: ptr<u8>, pos: i32, name: ptr<u8>) -> i32 {
+    let mut k: i32 = pos
+    let q: i32 = name_needs_quote(name) == 1 or name_is_keyword(name) == 1
+    if q == 1 {
+        dst[k] = 34
+        k = k + 1
+    }
+    let mut i: i32 = 0
+    while name[i] != 0 {
+        dst[k] = name[i]
+        k = k + 1
+        if name[i] == 34 {
+            dst[k] = 34
+            k = k + 1
+        }
+        i = i + 1
+    }
+    if q == 1 {
+        dst[k] = 34
+        k = k + 1
+    }
+    return k
+}
+
+# The CREATE TABLE text sqlite stores for CREATE TABLE ... AS SELECT. The AS
+# SELECT body is not kept: sqlite writes a column list from the result
+# columns (createTableStmt), each with the type word of its affinity, on one
+# line when short and one column per line otherwise. Also fills each
+# column's declared type so PRAGMA table_info agrees with a reload.
+function ctas_sql_render(tname: ptr<u8>, cols: ptr<ColDef>, ncols: i32, len_out: ptr<i32>) -> ptr<u8> {
+    let mut n: i32 = 0
+    let mut cap: i32 = 64 + 2 * buf_len(tname)
+    let mut i: i32 = 0
+    while i < ncols {
+        let mut il: i32 = 2
+        let mut j: i32 = 0
+        while cols[i].name.b[j] != 0 {
+            il = il + 1
+            if cols[i].name.b[j] == 34 {
+                il = il + 1
+            }
+            j = j + 1
+        }
+        n = n + il + 5
+        cap = cap + 2 * j + 16
+        i = i + 1
+    }
+    let mut tl: i32 = 2
+    let mut tj: i32 = 0
+    while tname[tj] != 0 {
+        tl = tl + 1
+        if tname[tj] == 34 {
+            tl = tl + 1
+        }
+        tj = tj + 1
+    }
+    n = n + tl
+    let multi: i32 = n >= 50
+    let out: ptr<u8> = malloc((cap + 1) as i64) as ptr<u8>
+    let mut k: i32 = buf_set_str(out, cap, "CREATE TABLE ")
+    k = ident_put(out, k, tname)
+    out[k] = 40
+    k = k + 1
+    i = 0
+    while i < ncols {
+        if multi == 1 {
+            if i > 0 {
+                out[k] = 44
+                k = k + 1
+            }
+            out[k] = 10
+            out[k + 1] = 32
+            out[k + 2] = 32
+            k = k + 3
+        } elif i > 0 {
+            out[k] = 44
+            k = k + 1
+        }
+        k = ident_put(out, k, cols[i].name.b)
+        let a: i32 = cols[i].aff
+        buf_set_str(cols[i].tname.b, 127, "")
+        if a == AFF_TEXT {
+            k = k + buf_set_str(out + k, cap - k, " TEXT")
+            buf_set_str(cols[i].tname.b, 127, "TEXT")
+        } elif a == AFF_NUMERIC {
+            k = k + buf_set_str(out + k, cap - k, " NUM")
+            buf_set_str(cols[i].tname.b, 127, "NUM")
+        } elif a == AFF_INTEGER {
+            k = k + buf_set_str(out + k, cap - k, " INT")
+            buf_set_str(cols[i].tname.b, 127, "INT")
+        } elif a == AFF_REAL {
+            k = k + buf_set_str(out + k, cap - k, " REAL")
+            buf_set_str(cols[i].tname.b, 127, "REAL")
+        }
+        i = i + 1
+    }
+    if multi == 1 {
+        out[k] = 10
+        k = k + 1
+    }
+    out[k] = 41
+    k = k + 1
+    out[k] = 0
+    len_out[0] = k
+    return out
+}
+
 function sql_rewrite_ident(db: ptr<Database>, sql: string, sql_len: i32, old: ptr<u8>, new: ptr<u8>, first_only: i32, olen: ptr<i32>) -> ptr<u8> {
+    return sql_rewrite_ident_q(db, sql, sql_len, old, new, first_only, 0, 0, 0 - 1, olen)
+}
+
+# Replace identifier tokens naming `old` with `new` in a stored CREATE text.
+# A token matches by its bare name, so an already quoted "old" is found too.
+# first_only = 1 stops after the first match. quote = 1 writes the new name
+# double-quoted, the way sqlite's ALTER TABLE RENAME does (%w quoting, an
+# embedded quote doubled). Only tokens from index from_tok on are considered,
+# and stop_tok >= 0 ends the search before that token index.
+function sql_rewrite_ident_q(db: ptr<Database>, sql: string, sql_len: i32, old: ptr<u8>, new: ptr<u8>, first_only: i32, quote: i32, from_tok: i32, stop_tok: i32, olen: ptr<i32>) -> ptr<u8> {
     if sql == null or sql_len < 1 {
         olen[0] = 0 - 1
         return null
     }
     let mut p: Parser = new_parser()
     p.db = db as ptr<void>
-    let nt: i32 = parser_tokenize(&p, sql)
+    let mut nt: i32 = parser_tokenize(&p, sql)
     if nt < 1 {
         parser_free(&p)
         olen[0] = 0 - 1
         return null
     }
-    let old_len: i32 = buf_len(old)
+    if stop_tok >= 0 and stop_tok < nt {
+        nt = stop_tok
+    }
     let new_len: i32 = buf_len(new)
-    # count the replacements to size the output
+    # the replacement text
+    let mut rep: ptr<u8> = malloc((2 * new_len + 3) as i64) as ptr<u8>
+    let mut rl: i32 = 0
+    if quote == 1 {
+        rep[rl] = 34
+        rl = rl + 1
+    }
+    let mut q: i32 = 0
+    while q < new_len {
+        rep[rl] = new[q]
+        rl = rl + 1
+        if quote == 1 and new[q] == 34 {
+            rep[rl] = 34
+            rl = rl + 1
+        }
+        q = q + 1
+    }
+    if quote == 1 {
+        rep[rl] = 34
+        rl = rl + 1
+    }
+    # size the output: every match swaps its token span for the replacement
     let mut nrepl: i32 = 0
-    let mut i: i32 = 0
+    let mut delta: i32 = 0
+    let mut i: i32 = from_tok
     while i < nt {
-        if p.toks[i].kind == TK_WORD and p.toks[i].len == old_len and
-           sql_span_eq(sql, p.toks[i].start, old_len, old) == 1 {
+        if p.toks[i].kind == TK_WORD and buf_eq_ci(p.toks[i].raw, old) == 1 {
             nrepl = nrepl + 1
+            delta = delta + rl - p.toks[i].len
             if first_only == 1 {
                 break
             }
         }
         i = i + 1
     }
-    if nrepl == 0 {
-        # no match: hand back a fresh copy (callers always free the result)
-        let mut c: ptr<u8> = malloc((sql_len + 1) as i64) as ptr<u8>
-        let mut k: i32 = 0
-        while k < sql_len {
-            c[k] = sql[k]
-            k = k + 1
-        }
-        c[sql_len] = 0
-        olen[0] = sql_len
-        parser_free(&p)
-        return c
-    }
-    let out_len: i32 = sql_len + nrepl * (new_len - old_len)
+    let out_len: i32 = sql_len + delta
     let mut out: ptr<u8> = malloc((out_len + 1) as i64) as ptr<u8>
     let mut o: i32 = 0
     let mut pos: i32 = 0
-    i = 0
+    i = from_tok
     while i < nt and nrepl > 0 {
-        if p.toks[i].kind == TK_WORD and p.toks[i].len == old_len and
-           sql_span_eq(sql, p.toks[i].start, old_len, old) == 1 {
+        if p.toks[i].kind == TK_WORD and buf_eq_ci(p.toks[i].raw, old) == 1 {
             # verbatim text between pos and the token start
             let mut g: i32 = pos
             while g < p.toks[i].start {
@@ -3115,8 +3741,8 @@ function sql_rewrite_ident(db: ptr<Database>, sql: string, sql_len: i32, old: pt
                 g = g + 1
             }
             let mut n2: i32 = 0
-            while n2 < new_len {
-                out[o] = new[n2]
+            while n2 < rl {
+                out[o] = rep[n2]
                 o = o + 1
                 n2 = n2 + 1
             }
@@ -3135,6 +3761,7 @@ function sql_rewrite_ident(db: ptr<Database>, sql: string, sql_len: i32, old: pt
     }
     out[out_len] = 0
     olen[0] = out_len
+    mem_free(rep as ptr<void>)
     parser_free(&p)
     return out
 }
@@ -3540,11 +4167,23 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
                 db[0].indexes[ii].name = nn
             }
             buf_set_str(db[0].indexes[ii].table.b, 127, a[0].new_name.b)
-            # re-render the index's CREATE text (its name / table name both
-            # changed) so a schema reload rebuilds it identically
             let mut sl5: i32 = 0
-            let mut nsql5: ptr<u8> = index_sql_render(db, ti, db[0].indexes[ii].name.b, db[0].indexes[ii].table.b, db[0].indexes[ii].cols, db[0].indexes[ii].col_count, db[0].indexes[ii].unique, &sl5)
-            sql_set(db, &db[0].indexes[ii].sql, &db[0].indexes[ii].sql_len, nsql5, sl5)
+            if db[0].indexes[ii].origin != 0 {
+                # constraint index: no stored text (sql is NULL); keep the
+                # in-memory rendering in step with the new names
+                let mut nsql5: ptr<u8> = index_sql_render(db, ti, db[0].indexes[ii].name.b, db[0].indexes[ii].table.b, db[0].indexes[ii].cols, db[0].indexes[ii].col_count, db[0].indexes[ii].unique, &sl5)
+                sql_set(db, &db[0].indexes[ii].sql, &db[0].indexes[ii].sql_len, nsql5, sl5)
+            } else {
+                # CREATE INDEX text: sqlite replaces the ON table token with
+                # the quoted new name and leaves every other byte alone
+                let ontk: i32 = sql_kw_tok(db, db[0].indexes[ii].sql, db[0].indexes[ii].sql_len, "ON")
+                if ontk >= 0 {
+                    let mut nsql6: ptr<u8> = sql_rewrite_ident_q(db, db[0].indexes[ii].sql, db[0].indexes[ii].sql_len, a[0].table.b, a[0].new_name.b, 1, 1, ontk + 1, 0 - 1, &sl5)
+                    if sl5 >= 0 {
+                        sql_set(db, &db[0].indexes[ii].sql, &db[0].indexes[ii].sql_len, nsql6, sl5)
+                    }
+                }
+            }
             if update_index_rootpage(db, ii) != 0 {
                 db_set_err(db, "schema write failed")
                 return 1
@@ -3557,11 +4196,38 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
     # rebuild the catalog record, and persist it with the new tbl_name
     let mut gi: i32 = 0
     while gi < db[0].trigger_count {
-        if buf_eq_ci(db[0].triggers[gi].tbl_name.b, a[0].table.b) == 1 {
+        # sqlite rewrites the ON <table> token of the table's own triggers
+        # to the quoted new name. With PRAGMA legacy_alter_table = ON (the
+        # default of the pinned build) that is all it rewrites: references
+        # inside trigger bodies keep the old name. With it OFF every
+        # reference in every trigger body follows, whichever table the
+        # trigger is on.
+        let on_this: i32 = buf_eq_ci(db[0].triggers[gi].tbl_name.b, a[0].table.b)
+        let mut touch: i32 = on_this
+        if on_this == 0 and db[0].p_legacy == 0 and db[0].triggers[gi].schema == db[0].tables[ti].schema and sql_contains_ident(db, db[0].triggers[gi].sql, db[0].triggers[gi].sql_len, a[0].table.b) == 1 {
+            touch = 1
+        }
+        if touch == 1 {
             let mut slw: i32 = 0
-            let mut nsqw: ptr<u8> = sql_rewrite_ident(db, db[0].triggers[gi].sql, db[0].triggers[gi].sql_len, a[0].table.b, a[0].new_name.b, 0, &slw)
-            if slw >= 0 {
-                sql_set(db, &db[0].triggers[gi].sql, &db[0].triggers[gi].sql_len, nsqw, slw)
+            let mut fromtk: i32 = sql_kw_tok(db, db[0].triggers[gi].sql, db[0].triggers[gi].sql_len, "ON")
+            if on_this == 0 {
+                fromtk = sql_kw_tok(db, db[0].triggers[gi].sql, db[0].triggers[gi].sql_len, "BEGIN")
+            }
+            if fromtk >= 0 {
+                let mut only1: i32 = 1
+                if db[0].p_legacy == 0 {
+                    only1 = 0
+                }
+                let mut nsqw: ptr<u8> = sql_rewrite_ident_q(db, db[0].triggers[gi].sql, db[0].triggers[gi].sql_len, a[0].table.b, a[0].new_name.b, only1, 1, fromtk + 1, 0 - 1, &slw)
+                if slw >= 0 {
+                    sql_set(db, &db[0].triggers[gi].sql, &db[0].triggers[gi].sql_len, nsqw, slw)
+                }
+            }
+            # the catalog row's tbl_name: the new name for the table's own
+            # triggers, unchanged for a trigger on another table
+            let mut tbn: NameBuf = db[0].triggers[gi].tbl_name
+            if on_this == 1 {
+                buf_set_str(tbn.b, 127, a[0].new_name.b)
             }
             let mut hp2: Parser = new_parser()
             hp2.db = db as ptr<void>
@@ -3574,8 +4240,8 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
                 sv[0] = v_text(tb2, 0, 7)
                 let nlen: i32 = buf_len(db[0].triggers[gi].name.b)
                 sv[1] = v_text(db[0].triggers[gi].name.b, 0, nlen)
-                let nlen2: i32 = buf_len(a[0].new_name.b)
-                sv[2] = v_text(a[0].new_name.b, 0, nlen2)
+                let nlen2: i32 = buf_len(tbn.b)
+                sv[2] = v_text(tbn.b, 0, nlen2)
                 sv[3] = v_int(0)
                 sv[4] = v_text(db[0].triggers[gi].sql, 0, db[0].triggers[gi].sql_len)
                 let mut sl2: i32 = 0
@@ -3586,10 +4252,10 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
                     let mut f2: ptr<DbFile> = db_schema_file(db, db[0].triggers[gi].schema)
                     btree_delete(f2, 1, db[0].triggers[gi].schema_rowid)
                     if btree_insert(f2, 1, db[0].triggers[gi].schema_rowid, srec2, sl2) >= 0 {
-                        buf_set_str(db[0].triggers[gi].tbl_name.b, 127, a[0].new_name.b)
+                        buf_set_str(db[0].triggers[gi].tbl_name.b, 127, tbn.b)
                     }
                 } else {
-                    buf_set_str(db[0].triggers[gi].tbl_name.b, 127, a[0].new_name.b)
+                    buf_set_str(db[0].triggers[gi].tbl_name.b, 127, tbn.b)
                 }
                 mem_free(srec2 as ptr<void>)
             }
@@ -3602,13 +4268,16 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
     # JOIN references), update the body copy, and persist the new text
     let mut vi2: i32 = 0
     while vi2 < db[0].view_count {
-        if db[0].views[vi2].sql_len > 0 and sql_contains_ident(db, db[0].views[vi2].sql, db[0].views[vi2].sql_len, a[0].table.b) == 1 {
+        # legacy_alter_table = ON leaves views alone (a view naming the old
+        # table then fails to resolve, as in sqlite)
+        let astk: i32 = sql_kw_tok(db, db[0].views[vi2].sql, db[0].views[vi2].sql_len, "AS")
+        if db[0].p_legacy == 0 and astk >= 0 and db[0].views[vi2].sql_len > 0 and sql_contains_ident(db, db[0].views[vi2].sql, db[0].views[vi2].sql_len, a[0].table.b) == 1 {
             let mut slv: i32 = 0
-            let mut nsqv: ptr<u8> = sql_rewrite_ident(db, db[0].views[vi2].sql, db[0].views[vi2].sql_len, a[0].table.b, a[0].new_name.b, 0, &slv)
+            let mut nsqv: ptr<u8> = sql_rewrite_ident_q(db, db[0].views[vi2].sql, db[0].views[vi2].sql_len, a[0].table.b, a[0].new_name.b, 0, 1, astk + 1, 0 - 1, &slv)
             if slv >= 0 {
                 sql_set(db, &db[0].views[vi2].sql, &db[0].views[vi2].sql_len, nsqv, slv)
                 let mut slb: i32 = 0
-                let mut nsqb: ptr<u8> = sql_rewrite_ident(db, db[0].views[vi2].body, db[0].views[vi2].body_len, a[0].table.b, a[0].new_name.b, 0, &slb)
+                let mut nsqb: ptr<u8> = sql_rewrite_ident_q(db, db[0].views[vi2].body, db[0].views[vi2].body_len, a[0].table.b, a[0].new_name.b, 0, 1, 0, 0 - 1, &slb)
                 if slb >= 0 {
                     sql_set(db, &db[0].views[vi2].body, &db[0].views[vi2].body_len, nsqb, slb)
                 }
@@ -3620,11 +4289,16 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
         }
         vi2 = vi2 + 1
     }
+    # an AUTOINCREMENT table's counter row follows the rename
+    if ainc_rename_seq_rows(db, db[0].tables[ti].schema, db[0].tables[ti].name.b, a[0].new_name.b) != 0 {
+        db_set_err(db, "schema write failed")
+        return 1
+    }
     buf_set_str(db[0].tables[ti].name.b, 127, a[0].new_name.b)
     # rewrite the table's own CREATE text: its name token becomes the new
     # name (a schema reload re-parses it to find the renamed table)
     let mut slt: i32 = 0
-    let mut nsqt: ptr<u8> = sql_rewrite_ident(db, db[0].tables[ti].sql, db[0].tables[ti].sql_len, a[0].table.b, a[0].new_name.b, 1, &slt)
+    let mut nsqt: ptr<u8> = sql_rewrite_ident_q(db, db[0].tables[ti].sql, db[0].tables[ti].sql_len, a[0].table.b, a[0].new_name.b, 1, 1, 0, 0 - 1, &slt)
     if slt >= 0 {
         sql_set(db, &db[0].tables[ti].sql, &db[0].tables[ti].sql_len, nsqt, slt)
     }
@@ -3735,7 +4409,7 @@ function alter_rename_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i
     # rewrite every identifier equal to the old name in the stored CREATE
     # text (the column def plus any CHECK / DEFAULT references), like SQLite
     let mut slc: i32 = 0
-    let mut nsqc: ptr<u8> = sql_rewrite_ident(db, db[0].tables[ti].sql, db[0].tables[ti].sql_len, a[0].old_col.b, a[0].new_name.b, 0, &slc)
+    let mut nsqc: ptr<u8> = sql_rewrite_ident_q(db, db[0].tables[ti].sql, db[0].tables[ti].sql_len, a[0].old_col.b, a[0].new_name.b, 0, name_needs_quote(a[0].new_name.b), 0, 0 - 1, &slc)
     if slc >= 0 {
         sql_set(db, &db[0].tables[ti].sql, &db[0].tables[ti].sql_len, nsqc, slc)
     }
@@ -3755,7 +4429,7 @@ function alter_rename_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i
             }
             if refs == 1 {
                 let mut sli: i32 = 0
-                let mut nsqi: ptr<u8> = sql_rewrite_ident(db, db[0].indexes[ii].sql, db[0].indexes[ii].sql_len, a[0].old_col.b, a[0].new_name.b, 0, &sli)
+                let mut nsqi: ptr<u8> = sql_rewrite_ident_q(db, db[0].indexes[ii].sql, db[0].indexes[ii].sql_len, a[0].old_col.b, a[0].new_name.b, 0, name_needs_quote(a[0].new_name.b), 0, 0 - 1, &sli)
                 if sli >= 0 {
                     sql_set(db, &db[0].indexes[ii].sql, &db[0].indexes[ii].sql_len, nsqi, sli)
                     if update_index_rootpage(db, ii) != 0 {
@@ -3912,24 +4586,13 @@ function exec_create_view(db: ptr<Database>, v: ptr<CreateViewStmt>) -> i32 {
     # the catalog + View struct store the full CREATE VIEW text (like
     # sqlite's sqlite_master.sql); the body is kept separately for the lazy
     # re-parse at query time
-    let mut full: array<u8, 8192> = []
-    let mut fpos: i32 = buf_set_str(full, 8191, "CREATE VIEW ")
-    if v[0].if_not_exists == 1 {
-        fpos = fpos + buf_set_str(full + fpos, 8191 - fpos, "IF NOT EXISTS ")
-    }
-    let vn: i32 = buf_len(v[0].name.b)
-    fpos = fpos + buf_copy(full + fpos, 8191 - fpos, v[0].name.b, vn)
-    fpos = fpos + buf_set_str(full + fpos, 8191 - fpos, " AS ")
-    let mut fk: i32 = 0
-    while fk < v[0].sql_len and fpos < 8191 {
-        full[fpos] = v[0].sql[fk]
-        fpos = fpos + 1
-        fk = fk + 1
-    }
+    # the parser captured the statement in sqlite's stored form ("CREATE VIEW "
+    # plus the source text from the view's name to the end of the SELECT)
+    let mut fpos: i32 = v[0].full_len
     let fullb: ptr<u8> = malloc((fpos + 1) as i64) as ptr<u8>
     let mut fk2: i32 = 0
     while fk2 < fpos {
-        fullb[fk2] = full[fk2]
+        fullb[fk2] = v[0].full[fk2]
         fk2 = fk2 + 1
     }
     fullb[fpos] = 0
@@ -4162,9 +4825,49 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         }
         return 1
     }
+    # With foreign keys on, DROP TABLE first deletes every row (sqlite's
+    # implicit DELETE): foreign key actions on child tables run, an
+    # immediate violation fails the DROP and keeps the table, a deferred one
+    # is reported at COMMIT. No trigger fires.
+    if db[0].foreign_keys == 1 and db[0].tables[ti].row_count > 0 and db[0].trig_off == 0 {
+        let mut refd: i32 = 0
+        let mut ct: i32 = 0
+        while ct < db[0].temp_start {
+            let mut fk9: i32 = 0
+            while fk9 < db[0].tables[ct].fk_count {
+                if ct != ti and buf_eq_ci(db[0].tables[ct].fks[fk9].parent.b, db[0].tables[ti].name.b) == 1 {
+                    refd = 1
+                }
+                fk9 = fk9 + 1
+            }
+            ct = ct + 1
+        }
+        if refd == 1 {
+            let mut dp: Parser = new_parser()
+            dp.db = db as ptr<void>
+            let mut ds: Stmt = zero_stmt()
+            ds.delete.table = db[0].tables[ti].name
+            ds.delete.schema = db[0].tables[ti].schema
+            let mut drb: ResultBuf = rbuf_new()
+            let mut dnr: i32 = 0
+            db[0].trig_off = 1
+            db[0].trig_depth = db[0].trig_depth + 1
+            let drc: i32 = exec_delete(db, &dp, &ds.delete, &drb, &dnr, 1)
+            db[0].trig_depth = db[0].trig_depth - 1
+            db[0].trig_off = 0
+            rbuf_free(&drb)
+            parser_free(&dp)
+            if drc != 0 {
+                return 1
+            }
+        }
+    }
     let was_temp: i32 = db[0].tables[ti].temp
     let was_ainc: i32 = db[0].tables[ti].ainc
     let was_schema: i32 = db[0].tables[ti].schema
+    # the name as stored (DROP may spell it in another case; the counter row
+    # carries the stored spelling)
+    let was_name: NameBuf = db[0].tables[ti].name
     # free the table's b-tree pages and remove its catalog row (temp tables
     # own neither)
     if was_temp == 0 {
@@ -4194,6 +4897,23 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
         i = i + 1
     }
     db[0].table_count = db[0].table_count - 1
+    # the deferred foreign key queue names child tables by index: drop the
+    # entries for this table and shift the ones above it down
+    let mut fq: i32 = 0
+    let mut fw: i32 = 0
+    while fq < db[0].fk_pend_count {
+        let pv: i32 = db[0].fk_pending[fq]
+        if pv != ti {
+            if pv > ti {
+                db[0].fk_pending[fw] = pv - 1
+            } else {
+                db[0].fk_pending[fw] = pv
+            }
+            fw = fw + 1
+        }
+        fq = fq + 1
+    }
+    db[0].fk_pend_count = fw
     # the trailing duplicate slot must be zeroed: a later CREATE TABLE would
     # otherwise reuse its stale rows/cols pointers (and col_cap) as-is
     db[0].tables[db[0].table_count] = Table {
@@ -4206,7 +4926,7 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
     # AUTOINCREMENT tables: DROP removes the sqlite_sequence counter row
     # (the sqlite_sequence table itself stays)
     if was_ainc == 1 {
-        ainc_drop_seq_row(db, was_schema, d[0].table.b)
+        ainc_drop_seq_row(db, was_schema, was_name.b)
     }
     # SQLite drops a table's indexes with it: free their trees + catalog rows
     # (temp indexes have neither)
@@ -4275,7 +4995,12 @@ function index_schema_record_alloc(db: ptr<Database>, ii: i32, len_out: ptr<i32>
     let tlen: i32 = buf_len(db[0].indexes[ii].table.b)
     sv[2] = v_text(db[0].indexes[ii].table.b, 0, tlen)
     sv[3] = v_int(db[0].indexes[ii].rootpage as i64)
-    if db[0].indexes[ii].sql != null and db[0].indexes[ii].sql_len > 0 {
+    if db[0].indexes[ii].origin != 0 {
+        # an index sqlite creates for a UNIQUE or PRIMARY KEY constraint has
+        # no CREATE statement: its sql column is NULL, and a reload rebuilds
+        # it from the table's own CREATE text
+        sv[4] = v_null()
+    } elif db[0].indexes[ii].sql != null and db[0].indexes[ii].sql_len > 0 {
         sv[4] = v_text(db[0].indexes[ii].sql, 0, db[0].indexes[ii].sql_len)
     } else {
         let mut emp: array<u8, 2> = []
@@ -4451,6 +5176,10 @@ function exec_create_index(db: ptr<Database>, c: ptr<CreateIndexStmt>) -> i32 {
     let mut ti: i32 = find_table_sc(db, c[0].table.b, c[0].schema)
     if ti < 0 and c[0].schema == SCHEMA_MAIN {
         ti = find_table_sc(db, c[0].table.b, SCHEMA_TEMP)
+    }
+    if is_system_table(db, c[0].table.b, ti) == 1 {
+        system_table_err(db, c[0].table.b, ti, "indexed")
+        return 1
     }
     if ti < 0 {
         db_set_err(db, "no such table")
@@ -4694,7 +5423,8 @@ function check_row(db: ptr<Database>, ti: i32, row: Row) -> i32 {
         }
         let v: Value = eval_expr(&vp, row, eidx)
         parser_free(&vp)
-        if v_truth(v) == 0 {
+        # a CHECK fails only on a false result: NULL passes, like sqlite
+        if v.t != TYPE_NULL and v_truth(v) == 0 {
             let msg: string = "CHECK constraint failed: " + ct
             db_set_err(db, msg)
             return 1
@@ -5645,6 +6375,9 @@ function fk_drain(db: ptr<Database>) -> i32 {
                 let mut r: i32 = 0
                 while r < db[0].tables[cti].row_count {
                     if fk_row_violates(db, cti, k, db[0].tables[cti].rows[r]) != 0 {
+                        # a deferred check reports the constraint, also when
+                        # the parent table itself was dropped meanwhile
+                        db_set_err(db, "FOREIGN KEY constraint failed")
                         fk_clear(db)
                         return 1
                     }
@@ -5743,6 +6476,53 @@ function fk_persist_child(db: ptr<Database>, cti: i32, oldrow: Row, newrow: Row)
 # CASCADE sets child FK columns to them; for a DELETE, newrow.ncols is 0 and
 # CASCADE deletes the child rows (rowids appended to del_rids for the caller
 # to remove after the parent rows). Returns 0 ok, 1 error (db.err set).
+# hold an immediate NO ACTION check on child row `rid` of table cti,
+# constraint k, until the outermost statement ends
+function fk_stmt_note(db: ptr<Database>, cti: i32, k: i32, rid: i64) {
+    let n: i32 = db[0].fk_st_n
+    i32arr_grow(&db[0].fk_st_ti, &db[0].fk_st_tcap, n + 1)
+    i32arr_grow(&db[0].fk_st_k, &db[0].fk_st_kcap, n + 1)
+    i64arr_grow(&db[0].fk_st_rid, &db[0].fk_st_rcap, n + 1)
+    db[0].fk_st_ti[n] = cti
+    db[0].fk_st_k[n] = k
+    db[0].fk_st_rid[n] = rid
+    db[0].fk_st_n = n + 1
+}
+
+# the statement is complete: a held check fails only if its child row still
+# exists and still has no parent. A row that a CASCADE removed, a SET NULL
+# cleared, or whose parent key is present again passes.
+function fk_stmt_check(db: ptr<Database>) -> i32 {
+    let mut i: i32 = 0
+    while i < db[0].fk_st_n {
+        let cti: i32 = db[0].fk_st_ti[i]
+        let k: i32 = db[0].fk_st_k[i]
+        let rid: i64 = db[0].fk_st_rid[i]
+        if cti < db[0].table_count and k < db[0].tables[cti].fk_count {
+            let mut lo: i32 = 0
+            let mut hi: i32 = db[0].tables[cti].row_count
+            while lo < hi {
+                let mid: i32 = (lo + hi) / 2
+                if db[0].tables[cti].rows[mid].rowid < rid {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < db[0].tables[cti].row_count and db[0].tables[cti].rows[lo].rowid == rid {
+                if fk_row_violates(db, cti, k, db[0].tables[cti].rows[lo]) != 0 {
+                    db_set_err(db, "FOREIGN KEY constraint failed")
+                    db[0].fk_st_n = 0
+                    return 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    db[0].fk_st_n = 0
+    return 0
+}
+
 function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is_update: i32, del_ctis: ptr<ptr<i32> >, del_ctis_cap: ptr<i32>, del_rids: ptr<ptr<i64> >, del_rids_cap: ptr<i32>, ndel: ptr<i32>) -> i32 {
     let mut cti: i32 = 0
     while cti < db[0].table_count {
@@ -5764,6 +6544,27 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
                 let mut action: i32 = f.on_delete
                 if is_update == 1 {
                     action = f.on_update
+                    # an UPDATE that leaves this constraint's parent columns
+                    # as they were does nothing to it (sqlite's
+                    # fkParentIsModified): no action runs and no check fires
+                    let mut same: i32 = 1
+                    let mut pc: i32 = 0
+                    while pc < f.ncols {
+                        let ov: Value = prow.cells[f.pidx[pc]]
+                        let nv: Value = newrow.cells[f.pidx[pc]]
+                        if ov.t == TYPE_NULL or nv.t == TYPE_NULL {
+                            if ov.t != nv.t {
+                                same = 0
+                            }
+                        } elif v_compare_coll(ov, nv, COLL_BINARY) != 0 {
+                            same = 0
+                        }
+                        pc = pc + 1
+                    }
+                    if same == 1 {
+                        k = k + 1
+                        continue
+                    }
                 }
                 let defd: i32 = fk_is_deferred(db, f)
                 let mut r: i32 = 0
@@ -5787,9 +6588,15 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
                         } elif action == FK_ACT_NONE {
                             if defd == 1 {
                                 fk_enqueue(db, cti)
-                            } else {
+                            } elif db[0].tables[cti].wr == 1 {
+                                # no rowid to find the row again by: fail now
                                 db_set_err(db, "FOREIGN KEY constraint failed")
                                 return 1
+                            } else {
+                                # checked when the statement ends: another
+                                # constraint's CASCADE or SET NULL on the
+                                # same row may resolve it first
+                                fk_stmt_note(db, cti, k, crow.rowid)
                             }
                         } elif action == FK_ACT_CASCADE {
                             if is_update == 1 {
@@ -5985,7 +6792,243 @@ function fk_cascade_remove(db: ptr<Database>, cti: i32, rid: i64, skip_ti: i32, 
     return 0
 }
 
+# The AUTOINCREMENT registers belong to the outermost DML statement in flight
+# (sqlite keeps them on the top-level statement). ainc_enter returns 1 when
+# the caller is that outermost statement; trigger-body DML nested inside it
+# shares the registers. ainc_leave writes sqlite_sequence once, when the
+# outermost statement completes. A failed statement writes nothing: with
+# OR FAIL the rows already inserted stay but the counter row keeps its old
+# value, exactly like sqlite.
+function ainc_enter(db: ptr<Database>) -> i32 {
+    let d: i32 = db[0].ainc_depth
+    db[0].ainc_depth = d + 1
+    if d == 0 {
+        db[0].ainc_n = 0
+        return 1
+    }
+    return 0
+}
+
+function ainc_leave(db: ptr<Database>, own: i32, rc: i32) -> i32 {
+    db[0].ainc_depth = db[0].ainc_depth - 1
+    if own == 0 {
+        return rc
+    }
+    let mut r2: i32 = rc
+    if rc == 0 {
+        if ainc_flush(db) != 0 {
+            r2 = 1
+        }
+    }
+    db[0].ainc_n = 0
+    # the outermost statement is also where held immediate foreign key
+    # checks are settled
+    if r2 == 0 {
+        if fk_stmt_check(db) != 0 {
+            r2 = 1
+        }
+    }
+    db[0].fk_st_n = 0
+    return r2
+}
+
+# Load the register of every AUTOINCREMENT table that a trigger fired by
+# `event` on table ti could insert into, following nested triggers. sqlite
+# compiles the trigger programs with the statement, so each such table gets
+# its register (and, on completion, its sqlite_sequence row, with seq 0 if
+# nothing was inserted) whether or not the trigger fires for any row.
+# all_cols = 1 skips the UPDATE OF column filter (nested UPDATEs).
+function ainc_prime_triggers(db: ptr<Database>, ti: i32, event: i32, upd_cols: ptr<NameBuf>, upd_n: i32, all_cols: i32, depth: i32) {
+    if db[0].trigger_count == 0 or depth > 16 {
+        return
+    }
+    let mut g: i32 = db[0].trigger_count - 1
+    while g >= 0 {
+        if db[0].triggers[g].running == 0 and buf_eq_ci(db[0].triggers[g].tbl_name.b, db[0].tables[ti].name.b) == 1 {
+            let mut hp: Parser = new_parser()
+            hp.db = db as ptr<void>
+            hp.allow_raise = 1
+            let mut hs: Stmt = zero_stmt()
+            let mut good: i32 = 0
+            if parser_tokenize(&hp, db[0].triggers[g].sql) >= 0 and
+               parse_statement(&hp, &hs) == 1 and hs.kind == ST_CREATE_TRIGGER and
+               hs.trigger.event == event {
+                good = 1
+                hs.trigger.schema = db[0].triggers[g].schema
+                if hs.trigger.of_count > 0 and event == TRG_EV_UPDATE and all_cols == 0 {
+                    good = 0
+                    let mut oi: i32 = 0
+                    while oi < hs.trigger.of_count {
+                        let mut ui: i32 = 0
+                        while ui < upd_n {
+                            if buf_eq_ci(hs.trigger.of_cols[oi].b, upd_cols[ui].b) == 1 {
+                                good = 1
+                            }
+                            ui = ui + 1
+                        }
+                        oi = oi + 1
+                    }
+                }
+            }
+            if good == 1 {
+                db[0].triggers[g].running = 1
+                let mut bp: Parser = new_parser()
+                bp.db = db as ptr<void>
+                bp.allow_raise = 1
+                let trg: ptr<TriggerStmt> = &hs.trigger
+                if parser_tokenize(&bp, trg[0].body) >= 0 {
+                    let mut trsch: i32 = trg[0].schema
+                    if trsch == SCHEMA_MAIN and db[0].tables[ti].schema >= SCHEMA_ATTACH {
+                        trsch = db[0].tables[ti].schema
+                    }
+                    let mut trist: i32 = 0
+                    if trsch == SCHEMA_TEMP {
+                        trist = 1
+                    }
+                    while true {
+                        while tok_is_op(bp.toks, bp.pos, ";") == 1 {
+                            bp.pos = bp.pos + 1
+                        }
+                        if tok_kind(bp.toks, bp.pos) == TK_EOF {
+                            break
+                        }
+                        let mut bs: Stmt = zero_stmt()
+                        if parse_statement(&bp, &bs) == 0 {
+                            stmt_free(&bs)
+                            break
+                        }
+                        if trigger_stmt_fix(db, &bp, &bs, trsch, trist, trg[0].name.b) == 0 {
+                            if bs.kind == ST_INSERT {
+                                let t2: i32 = find_table_sc(db, bs.insert.table.b, bs.insert.schema)
+                                if t2 >= 0 {
+                                    if db[0].tables[t2].ainc == 1 {
+                                        ainc_reg(db, t2)
+                                    }
+                                    ainc_prime_triggers(db, t2, TRG_EV_INSERT, null, 0, 0, depth + 1)
+                                }
+                            } elif bs.kind == ST_UPDATE {
+                                let t3: i32 = find_table_sc(db, bs.update.table.b, bs.update.schema)
+                                if t3 >= 0 {
+                                    ainc_prime_triggers(db, t3, TRG_EV_UPDATE, null, 0, 1, depth + 1)
+                                }
+                            } elif bs.kind == ST_DELETE {
+                                let t4: i32 = find_table_sc(db, bs.delete.table.b, bs.delete.schema)
+                                if t4 >= 0 {
+                                    ainc_prime_triggers(db, t4, TRG_EV_DELETE, null, 0, 0, depth + 1)
+                                }
+                            }
+                        }
+                        stmt_free(&bs)
+                    }
+                }
+                parser_free(&bp)
+                db[0].triggers[g].running = 0
+            }
+            stmt_free(&hs)
+            parser_free(&hp)
+        }
+        g = g - 1
+    }
+}
+
+# With foreign keys on, sqlite resolves every foreign key of the table a
+# statement writes while it prepares the statement (sqlite3FkCheck): a
+# missing parent table is "no such table: main.X" and a parent key that is
+# not a PRIMARY KEY or UNIQUE group is "foreign key mismatch", whatever the
+# rows hold. An UPDATE only looks at constraints whose child columns it sets
+# (and at self-references). The implicit DELETE of DROP TABLE skips this.
+function fk_child_prepare(db: ptr<Database>, ti: i32, is_update: i32, upd_cols: ptr<NameBuf>, upd_n: i32) -> i32 {
+    if db[0].foreign_keys == 0 or db[0].trig_off == 1 {
+        return 0
+    }
+    let mut k: i32 = 0
+    while k < db[0].tables[ti].fk_count {
+        let f: FkDef = db[0].tables[ti].fks[k]
+        let mut need: i32 = 1
+        if is_update == 1 and buf_eq_ci(f.parent.b, db[0].tables[ti].name.b) == 0 {
+            need = 0
+            let mut c: i32 = 0
+            while c < f.ncols {
+                let mut u: i32 = 0
+                while u < upd_n {
+                    if buf_eq_ci(f.cnames[c].b, upd_cols[u].b) == 1 {
+                        need = 1
+                    }
+                    u = u + 1
+                }
+                c = c + 1
+            }
+        }
+        if need == 1 {
+            if fk_resolve_parent(db, ti, k) < 0 {
+                return 1
+            }
+        }
+        k = k + 1
+    }
+    return 0
+}
+
 function exec_insert(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    let own: i32 = ainc_enter(db)
+    if own == 1 {
+        let ti: i32 = find_table_sc(db, ins[0].table.b, ins[0].schema)
+        if ti >= 0 {
+            # the target's register exists from the start of the statement:
+            # an INSERT ... SELECT of zero rows still creates the counter row
+            if db[0].tables[ti].ainc == 1 {
+                ainc_reg(db, ti)
+            }
+            ainc_prime_triggers(db, ti, TRG_EV_INSERT, null, 0, 0, 0)
+        }
+    }
+    let fti: i32 = find_table_sc(db, ins[0].table.b, ins[0].schema)
+    if fti >= 0 and db[0].tables[fti].fk_count > 0 {
+        if fk_child_prepare(db, fti, 0, null, 0) != 0 {
+            return ainc_leave(db, own, 1)
+        }
+    }
+    let rc: i32 = exec_insert_inner(db, p, ins, res, nres, mode)
+    return ainc_leave(db, own, rc)
+}
+
+function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    let own: i32 = ainc_enter(db)
+    if own == 1 {
+        let ti: i32 = find_table_sc(db, u[0].table.b, u[0].schema)
+        if ti >= 0 {
+            ainc_prime_triggers(db, ti, TRG_EV_UPDATE, u[0].colnames, u[0].col_count, 0, 0)
+        }
+    }
+    let fti: i32 = find_table_sc(db, u[0].table.b, u[0].schema)
+    if fti >= 0 and db[0].tables[fti].fk_count > 0 {
+        if fk_child_prepare(db, fti, 1, u[0].colnames, u[0].col_count) != 0 {
+            return ainc_leave(db, own, 1)
+        }
+    }
+    let rc: i32 = exec_update_inner(db, p, u, res, nres, mode)
+    return ainc_leave(db, own, rc)
+}
+
+function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+    let own: i32 = ainc_enter(db)
+    if own == 1 {
+        let ti: i32 = find_table_sc(db, d[0].table.b, d[0].schema)
+        if ti >= 0 {
+            ainc_prime_triggers(db, ti, TRG_EV_DELETE, null, 0, 0, 0)
+        }
+    }
+    let fti: i32 = find_table_sc(db, d[0].table.b, d[0].schema)
+    if fti >= 0 and db[0].tables[fti].fk_count > 0 {
+        if fk_child_prepare(db, fti, 0, null, 0) != 0 {
+            return ainc_leave(db, own, 1)
+        }
+    }
+    let rc: i32 = exec_delete_inner(db, p, d, res, nres, mode)
+    return ainc_leave(db, own, rc)
+}
+
+function exec_insert_inner(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let ti: i32 = find_table_sc(db, ins[0].table.b, ins[0].schema)
     if ti < 0 {
         # a write through a view requires an INSTEAD OF INSERT trigger
@@ -6374,11 +7417,17 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
     # reused rowid).
     let mut auto_rid: i64 = db[0].tables[ti].next_rowid
     if db[0].tables[ti].ainc == 1 {
-        auto_rid = ainc_auto_rowid(db, ti)
+        auto_rid = ainc_peek_rowid(db, ti)
+    } elif db[0].tables[ti].wr == 0 {
+        auto_rid = tbl_auto_rowid(db, ti)
     }
+    # 1 when the rowid is engine-assigned (no explicit value): the final
+    # value is taken after the BEFORE triggers ran, like sqlite's OP_NewRowid
+    let mut rid_auto: i32 = 0
     if pk_idx >= 0 {
         if row.cells[pk_idx].t == TYPE_NULL {
             row.cells[pk_idx] = v_int(auto_rid)
+            rid_auto = 1
         }
         if row.cells[pk_idx].t != TYPE_INTEGER {
             db_set_err(db, "datatype mismatch")
@@ -6388,6 +7437,7 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
         row.rowid = row.cells[pk_idx].i
     } elif ridv.t == TYPE_NULL {
         row.rowid = auto_rid
+        rid_auto = 1
     } elif ridv.t == TYPE_INTEGER {
         row.rowid = ridv.i
     } elif ridv.t == TYPE_REAL and ridv.r == (ridv.r as i64) as f64 {
@@ -6398,26 +7448,9 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
         row_free(&row)
         return 1
     }
-    # NOT NULL constraints
-    let mut k2: i32 = 0
-    while k2 < ncols {
-        if db[0].tables[ti].cols[k2].notnull == 1 and row.cells[k2].t == TYPE_NULL {
-            let cnm: string = db[0].tables[ti].cols[k2].name.b
-            let tnm: string = db[0].tables[ti].name.b
-            db_set_err(db, "NOT NULL constraint failed: " + tnm + "." + cnm)
-            row_free(&row)
-            return 1
-        }
-        k2 = k2 + 1
-    }
-    # CHECK constraints (evaluated against the candidate row)
-    if check_row(db, ti, row) != 0 {
-        row_free(&row)
-        return 1
-    }
-    # BEFORE INSERT triggers (constraints already passed; the rowid is
-    # assigned). RAISE(IGNORE) skips this row — the write never happens and
-    # AFTER triggers do not fire.
+    # BEFORE INSERT triggers run first, ahead of the rowid allocation and of
+    # every constraint check (sqlite's order). RAISE(IGNORE) skips this row:
+    # the write never happens and AFTER triggers do not fire.
     let mut zrow: Row = Row { cells: null, cap: 0, rowid: 0 }
     let btrc: i32 = fire_triggers(db, ti, TRG_EV_INSERT, TRG_BEFORE, 1, row, 0, zrow, null, 0)
     if btrc == RAISE_IGNORE {
@@ -6427,6 +7460,74 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
     if btrc != 0 {
         row_free(&row)
         return btrc
+    }
+    # AUTOINCREMENT: the counter register moves now, before any conflict
+    # check, so a row that OR IGNORE / DO NOTHING / DO UPDATE then skips has
+    # still consumed its rowid (sqlite allocates in OP_NewRowid and applies
+    # OP_MemMax to explicit rowids ahead of the constraint checks). The auto
+    # value is taken again here because a BEFORE trigger may have inserted
+    # into this same table and moved the shared register.
+    if db[0].tables[ti].ainc == 1 {
+        if rid_auto == 1 {
+            let mut full: i32 = 0
+            let nrid: i64 = ainc_alloc_rowid(db, ti, &full)
+            if full == 1 {
+                db_set_err(db, "database or disk is full")
+                row_free(&row)
+                return 1
+            }
+            row.rowid = nrid
+            if pk_idx >= 0 {
+                row.cells[pk_idx] = v_int(nrid)
+            }
+        } else {
+            ainc_note_rowid(db, ti, row.rowid)
+        }
+    }
+    # NOT NULL constraints, resolved by the statement's conflict clause:
+    # OR IGNORE skips the row, OR REPLACE stores the column's DEFAULT when it
+    # has a non-NULL one, and everything else fails the statement (OR FAIL
+    # keeps the earlier rows, OR ROLLBACK ends the transaction).
+    let mut k2: i32 = 0
+    while k2 < ncols {
+        if db[0].tables[ti].cols[k2].notnull == 1 and row.cells[k2].t == TYPE_NULL {
+            if ins[0].or_clause == OR_REPLACE and db[0].tables[ti].cols[k2].has_default == 1 {
+                row.cells[k2] = apply_affinity(default_value(db, ti, k2), db[0].tables[ti].cols[k2].aff)
+            }
+        }
+        if db[0].tables[ti].cols[k2].notnull == 1 and row.cells[k2].t == TYPE_NULL {
+            if ins[0].or_clause == OR_IGNORE {
+                row_free(&row)
+                return 0
+            }
+            let cnm: string = db[0].tables[ti].cols[k2].name.b
+            let tnm: string = db[0].tables[ti].name.b
+            db_set_err(db, "NOT NULL constraint failed: " + tnm + "." + cnm)
+            row_free(&row)
+            if ins[0].or_clause == OR_FAIL {
+                return 2
+            }
+            if ins[0].or_clause == OR_ROLLBACK {
+                return 3
+            }
+            return 1
+        }
+        k2 = k2 + 1
+    }
+    # CHECK constraints (evaluated against the candidate row). OR IGNORE
+    # skips the row; OR REPLACE has no way to satisfy a CHECK and fails.
+    if check_row(db, ti, row) != 0 {
+        row_free(&row)
+        if ins[0].or_clause == OR_IGNORE {
+            return 0
+        }
+        if ins[0].or_clause == OR_FAIL {
+            return 2
+        }
+        if ins[0].or_clause == OR_ROLLBACK {
+            return 3
+        }
+        return 1
     }
     # conflict resolution: rowid collision or unique-index key match. The ON
     # CONFLICT clause takes precedence over INSERT OR (SQLite: OR REPLACE /
@@ -6503,14 +7604,6 @@ function insert_row_core(db: ptr<Database>, p: ptr<Parser>, ins: ptr<InsertStmt>
     # rowid allocation skips explicit high values (SQLite: next = max+1)
     if row.rowid >= db[0].tables[ti].next_rowid {
         db[0].tables[ti].next_rowid = row.rowid + 1
-    }
-    # AUTOINCREMENT: keep sqlite_sequence.seq = max(seq, rowid) so the counter
-    # survives deletes and reloads (the in-memory next_rowid does not persist)
-    if db[0].tables[ti].ainc == 1 {
-        if ainc_bump_seq(db, ti, row.rowid) != 0 {
-            row_free(&row)
-            return 1
-        }
     }
     # FOREIGN KEY: every FK on the child table must reference an existing
     # parent key (immediate: checked now; deferred: queued for the next
@@ -6934,7 +8027,7 @@ function update_from_match(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>
     return has_best
 }
 
-function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+function exec_update_inner(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let ti: i32 = find_table_sc(db, u[0].table.b, u[0].schema)
     if ti < 0 {
         db_set_err(db, "no such table")
@@ -7394,7 +8487,7 @@ function exec_update(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>, res:
 }
 
 # DELETE FROM table [WHERE expr]
-function exec_delete(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
+function exec_delete_inner(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let ti: i32 = find_table_sc(db, d[0].table.b, d[0].schema)
     if ti < 0 {
         # a delete through a view requires an INSTEAD OF DELETE trigger
@@ -12483,6 +13576,186 @@ function pragma_table_list(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<Result
 # PRAGMA [schema.]index_list(name): seq|name|unique|origin|partial. Indexes
 # are listed newest-first (SQLite keeps per-table indexes as a reverse-ordered
 # list); origin is c / u / pk.
+# the action word PRAGMA foreign_key_list prints for an FK_ACT_* code
+function fk_act_text(act: i32) -> Value {
+    let mut b: array<u8, 16> = []
+    if act == FK_ACT_RESTRICT {
+        buf_set_str(b, 15, "RESTRICT")
+    } elif act == FK_ACT_CASCADE {
+        buf_set_str(b, 15, "CASCADE")
+    } elif act == FK_ACT_SET_NULL {
+        buf_set_str(b, 15, "SET NULL")
+    } elif act == FK_ACT_SET_DEFAULT {
+        buf_set_str(b, 15, "SET DEFAULT")
+    } else {
+        buf_set_str(b, 15, "NO ACTION")
+    }
+    return v_text(b, 0, buf_len(b))
+}
+
+# PRAGMA foreign_key_list(table): one row per column of each foreign key,
+# (id, seq, table, from, to, on_update, on_delete, match). sqlite numbers
+# the constraints from the last declared (id 0) back to the first, prints
+# the parent name as written, leaves `to` NULL when REFERENCES named no
+# columns, and always reports match as NONE. An unknown table gives no rows.
+function pragma_fk_list(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    if pg[0].has_arg == 0 {
+        return 0
+    }
+    let ti: i32 = find_table_sc(db, pg[0].arg.b, pg[0].schema)
+    if ti < 0 {
+        return 0
+    }
+    let nfk: i32 = db[0].tables[ti].fk_count
+    let mut n: i32 = 0
+    let mut id: i32 = 0
+    while id < nfk {
+        let f: FkDef = db[0].tables[ti].fks[nfk - 1 - id]
+        let mut sq: i32 = 0
+        while sq < f.ncols {
+            let mut vals: ptr<Value> = valarr_alloc(8)
+            vals[0] = v_int(id as i64)
+            vals[1] = v_int(sq as i64)
+            vals[2] = v_text(f.parent.b, 0, buf_len(f.parent.b))
+            if f.cidx[sq] >= 0 and f.cidx[sq] < db[0].tables[ti].col_count {
+                vals[3] = v_text(db[0].tables[ti].cols[f.cidx[sq]].name.b, 0, buf_len(db[0].tables[ti].cols[f.cidx[sq]].name.b))
+            } else {
+                vals[3] = v_text(f.cnames[sq].b, 0, buf_len(f.cnames[sq].b))
+            }
+            if f.pcol_given == 1 {
+                vals[4] = v_text(f.pnames[sq].b, 0, buf_len(f.pnames[sq].b))
+            } else {
+                vals[4] = v_null()
+            }
+            vals[5] = fk_act_text(f.on_update)
+            vals[6] = fk_act_text(f.on_delete)
+            let mut mb: array<u8, 8> = []
+            buf_set_str(mb, 7, "NONE")
+            vals[7] = v_text(mb, 0, 4)
+            pragma_put_row(res, n, vals, 8)
+            mem_free(vals as ptr<void>)
+            n = n + 1
+            sq = sq + 1
+        }
+        id = id + 1
+    }
+    nres[0] = n
+    return 0
+}
+
+# append the foreign_key_check rows of one table: for each row in rowid
+# order and each constraint in id order, a row (table, rowid, parent, fkid)
+# when the child columns are all non-NULL and no parent row matches. A
+# missing parent table makes every such row a violation; a parent whose
+# referenced columns are not a PRIMARY KEY or UNIQUE group is an error
+# ("foreign key mismatch"). rowid is NULL for a WITHOUT ROWID table.
+function fk_check_table(db: ptr<Database>, ti: i32, res: ptr<ResultBuf>, n: ptr<i32>) -> i32 {
+    let nfk: i32 = db[0].tables[ti].fk_count
+    if nfk == 0 {
+        return 0
+    }
+    # resolve every constraint once: -1 = parent table missing
+    let mut ptis: ptr<i32> = i32arr_alloc(nfk)
+    let mut id: i32 = 0
+    while id < nfk {
+        let k: i32 = nfk - 1 - id
+        let f: FkDef = db[0].tables[ti].fks[k]
+        let mut pt: i32 = find_table_sc(db, f.parent.b, db[0].tables[ti].schema)
+        if pt < 0 and db[0].tables[ti].schema != SCHEMA_MAIN {
+            pt = find_table_sc(db, f.parent.b, SCHEMA_MAIN)
+        }
+        if pt >= 0 {
+            pt = fk_resolve_parent(db, ti, k)
+            if pt < 0 {
+                mem_free(ptis as ptr<void>)
+                return 1
+            }
+        }
+        ptis[id] = pt
+        id = id + 1
+    }
+    let mut r: i32 = 0
+    while r < db[0].tables[ti].row_count {
+        let row: Row = db[0].tables[ti].rows[r]
+        id = 0
+        while id < nfk {
+            let k2: i32 = nfk - 1 - id
+            let f2: FkDef = db[0].tables[ti].fks[k2]
+            let mut hasnull: i32 = 0
+            let mut c: i32 = 0
+            while c < f2.ncols {
+                if row.cells[f2.cidx[c]].t == TYPE_NULL {
+                    hasnull = 1
+                }
+                c = c + 1
+            }
+            let mut ok: i32 = hasnull
+            if ok == 0 and ptis[id] >= 0 {
+                let pti: i32 = ptis[id]
+                let mut pr: i32 = 0
+                while pr < db[0].tables[pti].row_count {
+                    if fk_keys_equal(db, ti, k2, pti, db[0].tables[pti].rows[pr], row) == 1 {
+                        ok = 1
+                        break
+                    }
+                    pr = pr + 1
+                }
+            }
+            if ok == 0 {
+                let mut vals: ptr<Value> = valarr_alloc(4)
+                vals[0] = v_text(db[0].tables[ti].name.b, 0, buf_len(db[0].tables[ti].name.b))
+                if db[0].tables[ti].wr == 1 {
+                    vals[1] = v_null()
+                } else {
+                    vals[1] = v_int(row.rowid)
+                }
+                vals[2] = v_text(f2.parent.b, 0, buf_len(f2.parent.b))
+                vals[3] = v_int(id as i64)
+                pragma_put_row(res, n[0], vals, 4)
+                mem_free(vals as ptr<void>)
+                n[0] = n[0] + 1
+            }
+            id = id + 1
+        }
+        r = r + 1
+    }
+    mem_free(ptis as ptr<void>)
+    return 0
+}
+
+# PRAGMA foreign_key_check [(table)]: list the rows that violate a foreign
+# key, whether or not enforcement is on. With a table argument only that
+# table is checked ("no such table: X" when it does not exist); without one
+# every table of the schema is.
+function pragma_fk_check(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
+    let mut n: i32 = 0
+    if pg[0].has_arg == 1 {
+        let ti: i32 = find_table_sc(db, pg[0].arg.b, pg[0].schema)
+        if ti < 0 {
+            let tn: string = pg[0].arg.b
+            db_set_err(db, "no such table: " + tn)
+            return 1
+        }
+        if fk_check_table(db, ti, res, &n) != 0 {
+            return 1
+        }
+        nres[0] = n
+        return 0
+    }
+    let mut t: i32 = 0
+    while t < db[0].temp_start {
+        let sc: i32 = db[0].tables[t].schema
+        if pg[0].schema == SCHEMA_ANY or pg[0].schema == sc {
+            if fk_check_table(db, t, res, &n) != 0 {
+                return 1
+            }
+        }
+        t = t + 1
+    }
+    nres[0] = n
+    return 0
+}
+
 function pragma_index_list(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, nres: ptr<i32>) -> i32 {
     if pg[0].has_arg == 0 {
         return 0
@@ -13392,6 +14665,12 @@ function exec_pragma(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf>, 
     if buf_eq_str_ci(pg[0].name.b, "database_list") == 1 {
         return pragma_database_list(db, pg, res, nres)
     }
+    if buf_eq_str_ci(pg[0].name.b, "foreign_key_list") == 1 {
+        return pragma_fk_list(db, pg, res, nres)
+    }
+    if buf_eq_str_ci(pg[0].name.b, "foreign_key_check") == 1 {
+        return pragma_fk_check(db, pg, res, nres)
+    }
     if buf_eq_str_ci(pg[0].name.b, "foreign_keys") == 1 {
         return pragma_foreign_keys(db, pg, res, nres)
     }
@@ -13709,6 +14988,10 @@ function print_pragma_res(pname: ptr<u8>, res: ptr<ResultBuf>, nres: i32) {
         buf_set_str(hb, 95, "schema|name|type|ncol|wr|strict")
     } elif buf_eq_str_ci(pname, "index_list") == 1 {
         buf_set_str(hb, 95, "seq|name|unique|origin|partial")
+    } elif buf_eq_str_ci(pname, "foreign_key_list") == 1 {
+        buf_set_str(hb, 95, "id|seq|table|from|to|on_update|on_delete|match")
+    } elif buf_eq_str_ci(pname, "foreign_key_check") == 1 {
+        buf_set_str(hb, 95, "table|rowid|parent|fkid")
     } elif buf_eq_str_ci(pname, "journal_mode") == 1 {
         buf_set_str(hb, 95, "journal_mode")
     } elif buf_eq_str_ci(pname, "database_list") == 1 {
@@ -15876,7 +17159,7 @@ function validate_trigger_stmt(p: ptr<Parser>, db: ptr<Database>, s: ptr<Stmt>) 
 # (ok), RAISE_IGNORE (a BEFORE trigger asked to skip the row), or an error rc
 # (1 = abort, 2 = FAIL, 3 = ROLLBACK).
 function fire_triggers(db: ptr<Database>, ti: i32, event: i32, timing: i32, has_new: i32, newrow: Row, has_old: i32, oldrow: Row, upd_cols: ptr<NameBuf>, upd_n: i32) -> i32 {
-    if db[0].trigger_count == 0 {
+    if db[0].trigger_count == 0 or db[0].trig_off == 1 {
         return 0
     }
     let mut g: i32 = db[0].trigger_count - 1
@@ -15893,6 +17176,10 @@ function fire_triggers(db: ptr<Database>, ti: i32, event: i32, timing: i32, has_
                parse_statement(&hp, &hs) == 1 and hs.kind == ST_CREATE_TRIGGER and
                hs.trigger.event == event and hs.trigger.timing == timing {
                 hdr_ok = 1
+                # the stored text carries no TEMP keyword or schema qualifier
+                # (sqlite_schema.sql never does): the catalog entry says
+                # which schema the trigger lives in
+                hs.trigger.schema = db[0].triggers[g].schema
                 # UPDATE OF col, ...: fires only when a SET column is listed
                 if hs.trigger.of_count > 0 and event == TRG_EV_UPDATE {
                     good = 0
@@ -15977,6 +17264,10 @@ function exec_create_trigger(db: ptr<Database>, t: ptr<TriggerStmt>) -> i32 {
     }
     let ti: i32 = find_table_sc(db, t[0].table.b, onsch)
     let is_view: i32 = find_view_sc(db, t[0].table.b, onsch)
+    if is_system_table(db, t[0].table.b, ti) == 1 {
+        db_set_err(db, "cannot create trigger on system table")
+        return 1
+    }
     if ti < 0 and is_view < 0 {
         db_set_err(db, "no such table")
         return 1
@@ -17875,6 +19166,9 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].create_view.sql as ptr<void>)
     s[0].create_view.sql = null
     s[0].create_view.sql_len = 0
+    mem_free(s[0].create_view.full as ptr<void>)
+    s[0].create_view.full = null
+    s[0].create_view.full_len = 0
     mem_free(s[0].insert.val_exprs as ptr<void>)
     s[0].insert.val_exprs = null
     s[0].insert.val_expr_cap = 0
@@ -17956,7 +19250,7 @@ export function zero_stmt() -> Stmt {
             col_count: 0, cols: null, col_cap: 0, unique: 0
         },
         drop_index: DropIndexStmt { name: NameBuf { b: [] }, schema: SCHEMA_ANY, if_not_exists: 0 },
-        create_view: CreateViewStmt { name: NameBuf { b: [] }, schema: SCHEMA_MAIN, if_not_exists: 0, sql_len: 0, sql: null },
+        create_view: CreateViewStmt { name: NameBuf { b: [] }, schema: SCHEMA_MAIN, if_not_exists: 0, sql_len: 0, sql: null, full_len: 0, full: null },
         alter: AlterStmt {
             table: NameBuf { b: [] }, schema: SCHEMA_ANY, op: 0,
             new_name: NameBuf { b: [] }, old_col: NameBuf { b: [] },

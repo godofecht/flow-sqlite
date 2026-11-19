@@ -3852,6 +3852,7 @@ function parse_create_view(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32) -> i32 {
     if p_read_tblname(p, s[0].create_view.name.b, 127, &sch, s[0].sname.b) == 0 {
         return 0
     }
+    let name_tok: i32 = p[0].pos - 1
     if sch != SCHEMA_ANY {
         s[0].create_view.schema = sch
     }
@@ -3888,6 +3889,8 @@ function parse_create_view(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32) -> i32 {
     buf[n] = 0
     s[0].create_view.sql = buf
     s[0].create_view.sql_len = n
+    # the full statement as sqlite stores it (name token to end of SELECT)
+    s[0].create_view.full = p_capture_canon(p, "CREATE VIEW ", name_tok, aend, &s[0].create_view.full_len)
     return 1
 }
 
@@ -4029,6 +4032,11 @@ function p_parse_coltype(p: ptr<Parser>, tn: ptr<u8>, tncap: i32) -> i32 {
     if tt.kind != TK_WORD {
         return 0
     }
+    # a column with no declared type goes straight to its constraints:
+    # `a UNIQUE` has no type, and UNIQUE must not be read as one
+    if tok_is_kw(p[0].toks, p[0].pos, "PRIMARY") == 1 or tok_is_kw(p[0].toks, p[0].pos, "UNIQUE") == 1 or tok_is_kw(p[0].toks, p[0].pos, "NOT") == 1 or tok_is_kw(p[0].toks, p[0].pos, "NULL") == 1 or tok_is_kw(p[0].toks, p[0].pos, "DEFAULT") == 1 or tok_is_kw(p[0].toks, p[0].pos, "CHECK") == 1 or tok_is_kw(p[0].toks, p[0].pos, "REFERENCES") == 1 or tok_is_kw(p[0].toks, p[0].pos, "CONSTRAINT") == 1 or tok_is_kw(p[0].toks, p[0].pos, "COLLATE") == 1 or tok_is_kw(p[0].toks, p[0].pos, "GENERATED") == 1 or tok_is_kw(p[0].toks, p[0].pos, "AS") == 1 or tok_is_kw(p[0].toks, p[0].pos, "AUTOINCREMENT") == 1 {
+        return 0
+    }
     let mut tnlen: i32 = tok_raw_copy(p[0].toks, p[0].pos, tn, tncap)
     p_advance(p)
     let mut nwords: i32 = 1
@@ -4090,6 +4098,41 @@ function p_capture_sql(p: ptr<Parser>, a: i32, b: i32, len_out: ptr<i32>) -> ptr
     return buf
 }
 
+# The text sqlite stores in sqlite_schema.sql for a CREATE statement: a fixed
+# "CREATE <kind> " prefix followed by the source text from the object's name
+# token to the end of the statement. TEMP, IF NOT EXISTS, a schema qualifier
+# and the user's spelling of the leading keywords never reach the catalog.
+# a is the name token, b one past the last token of the statement.
+function p_capture_canon(p: ptr<Parser>, prefix: string, a: i32, b: i32, len_out: ptr<i32>) -> ptr<u8> {
+    if b <= a {
+        len_out[0] = 0
+        return null
+    }
+    let pp: ptr<u8> = prefix
+    let mut pl: i32 = 0
+    while pp[pl] != 0 {
+        pl = pl + 1
+    }
+    let s0: i32 = p[0].toks[a].start
+    let e0: i32 = p[0].toks[b - 1].start + p[0].toks[b - 1].len
+    let n: i32 = e0 - s0
+    let buf: ptr<u8> = malloc((pl + n + 1) as i64) as ptr<u8>
+    let psrc: ptr<u8> = p[0].sql
+    let mut k: i32 = 0
+    while k < pl {
+        buf[k] = pp[k]
+        k = k + 1
+    }
+    k = 0
+    while k < n {
+        buf[pl + k] = psrc[s0 + k]
+        k = k + 1
+    }
+    buf[pl + n] = 0
+    len_out[0] = pl + n
+    return buf
+}
+
 function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     let cstart: i32 = p[0].pos   # token index of CREATE
     p_advance(p)   # CREATE
@@ -4135,6 +4178,8 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     if p_read_tblname(p, s[0].create.table.b, 127, &sch, s[0].sname.b) == 0 {
         return 0
     }
+    # the name token: the stored CREATE text starts here
+    let name_tok: i32 = p[0].pos - 1
     if sch != SCHEMA_ANY {
         s[0].create.schema = sch
     }
@@ -4156,7 +4201,7 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         s[0].create.col_count = 0
         # capture the full CTAS text: the reload re-runs the SELECT to re-
         # derive the columns, so the text must include the AS SELECT body
-        s[0].create.sql = p_capture_sql(p, cstart, p[0].pos, &s[0].create.sql_len)
+        s[0].create.sql = p_capture_canon(p, "CREATE TABLE ", name_tok, p[0].pos, &s[0].create.sql_len)
         return 1
     }
     if p_accept_op(p, "(") == 0 {
@@ -4298,6 +4343,16 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     # table-level constraints: PRIMARY KEY (c, ...) / UNIQUE (c, ...) /
     # CHECK (expr) / FOREIGN KEY (c, ...) REFERENCES ... / CONSTRAINT name
     while true {
+        # constraints are separated by commas: take one when another
+        # table constraint follows it (the comma before the first was
+        # consumed by the column list)
+        if p_op(p, ",") == 1 and p[0].pos + 1 < p[0].ntok {
+            let nx: i32 = p[0].pos + 1
+            if tok_is_kw(p[0].toks, nx, "PRIMARY") == 1 or tok_is_kw(p[0].toks, nx, "UNIQUE") == 1 or tok_is_kw(p[0].toks, nx, "CHECK") == 1 or tok_is_kw(p[0].toks, nx, "FOREIGN") == 1 or tok_is_kw(p[0].toks, nx, "CONSTRAINT") == 1 {
+                p_advance(p)
+                continue
+            }
+        }
         if p_kw(p, "PRIMARY") == 1 and p[0].toks[p[0].pos + 1].kind == TK_WORD and tok_is_kw(p[0].toks, p[0].pos + 1, "KEY") == 1 {
             p_advance(p)
             p_advance(p)
@@ -4490,7 +4545,7 @@ function parse_create(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
     }
     # capture the full CREATE TABLE text for sqlite_master.sql
-    s[0].create.sql = p_capture_sql(p, cstart, p[0].pos, &s[0].create.sql_len)
+    s[0].create.sql = p_capture_canon(p, "CREATE TABLE ", name_tok, p[0].pos, &s[0].create.sql_len)
     return 1
 }
 
@@ -4881,6 +4936,7 @@ function parse_create_trigger(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32, cstart
     if p_read_tblname(p, s[0].trigger.name.b, 127, &sch, s[0].sname.b) == 0 {
         return 0
     }
+    let name_tok: i32 = p[0].pos - 1
     if sch != SCHEMA_ANY {
         s[0].trigger.schema = sch
     }
@@ -4989,17 +5045,10 @@ function parse_create_trigger(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32, cstart
         p_set_err(p, "empty trigger body")
         return 0
     }
-    let s0: i32 = p[0].toks[cstart].start
-    let e0: i32 = p[0].toks[bend].start + p[0].toks[bend].len
-    let n: i32 = e0 - s0
-    let buf: ptr<u8> = malloc((n + 1) as i64) as ptr<u8>
+    let mut n: i32 = 0
+    let buf: ptr<u8> = p_capture_canon(p, "CREATE TRIGGER ", name_tok, bend + 1, &n)
     let psrc: ptr<u8> = p[0].sql
     let mut k: i32 = 0
-    while k < n {
-        buf[k] = psrc[s0 + k]
-        k = k + 1
-    }
-    buf[n] = 0
     s[0].trigger.sql = buf
     s[0].trigger.sql_len = n
     # also capture the body text (between BEGIN and END)
@@ -5051,6 +5100,7 @@ function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32, cstart: 
     if p_read_tblname(p, s[0].create_index.name.b, 127, &sch, s[0].sname.b) == 0 {
         return 0
     }
+    let name_tok: i32 = p[0].pos - 1
     if sch != SCHEMA_ANY {
         s[0].create_index.schema = sch
     }
@@ -5087,7 +5137,11 @@ function parse_create_index(p: ptr<Parser>, s: ptr<Stmt>, temp_kw: i32, cstart: 
         return 0
     }
     # capture the full CREATE INDEX text for sqlite_master.sql
-    s[0].create_index.sql = p_capture_sql(p, cstart, p[0].pos, &s[0].create_index.sql_len)
+    if s[0].create_index.unique == 1 {
+        s[0].create_index.sql = p_capture_canon(p, "CREATE UNIQUE INDEX ", name_tok, p[0].pos, &s[0].create_index.sql_len)
+    } else {
+        s[0].create_index.sql = p_capture_canon(p, "CREATE INDEX ", name_tok, p[0].pos, &s[0].create_index.sql_len)
+    }
     return 1
 }
 

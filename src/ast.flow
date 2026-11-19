@@ -584,7 +584,9 @@ export struct CreateViewStmt {
     schema: i32,        # SCHEMA_MAIN / SCHEMA_TEMP
     if_not_exists: i32,
     sql_len: i32,
-    sql: ptr<u8>   # heap-copied CREATE VIEW body text (NUL-terminated)
+    sql: ptr<u8>,  # heap-copied CREATE VIEW body text (NUL-terminated)
+    full_len: i32,
+    full: ptr<u8>  # the whole statement as sqlite_schema.sql stores it
 }
 
 # RETURNING clause shared by INSERT / UPDATE / DELETE (milestone 17): a

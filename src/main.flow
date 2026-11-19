@@ -1299,6 +1299,169 @@ function main() -> i32 {
     db_exec(dbp, "DROP TABLE m9ain;")
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence WHERE name='m9ain'", 0, "DROP TABLE removes seq row")
     total = total + 1
+    # ---- AUTOINCREMENT statement registers, rowid edges (issue #4) ----
+    # (expected values taken from sqlite3 3.51.0 running the same statements)
+    db_exec(dbp, "CREATE TABLE m43a(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT UNIQUE);")
+    db_exec(dbp, "CREATE TABLE m43src(v);")
+    db_exec(dbp, "INSERT INTO m43a(v) SELECT v FROM m43src;")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m43a'", 0, "empty INSERT SELECT creates the counter row")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('a'),('b');")
+    db_exec(dbp, "INSERT OR IGNORE INTO m43a(v) VALUES ('a'),('c');")
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43a", 4, "OR IGNORE skip consumes a rowid")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('a') ON CONFLICT(v) DO NOTHING;")
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('a') ON CONFLICT(v) DO UPDATE SET v = 'a2';")
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('d');")
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43a", 7, "DO NOTHING and DO UPDATE consume rowids")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('e'),('b');")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m43a'", 7, "failed INSERT writes no seq")
+    total = total + 1
+    db_exec(dbp, "INSERT OR FAIL INTO m43a(v) VALUES ('f'),('b');")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m43a'", 7, "OR FAIL keeps rows but not seq")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43a", 8, "OR FAIL kept its first row")
+    total = total + 1
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('g'),('h');")
+    db_exec(dbp, "ROLLBACK;")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m43a'", 7, "ROLLBACK restores seq")
+    total = total + 1
+    db_exec(dbp, "ALTER TABLE m43a RENAME TO m43b;")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence WHERE name='m43b'", 1, "RENAME carries the seq row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence WHERE name='m43a'", 0, "RENAME leaves no old seq row")
+    total = total + 1
+    db_exec(dbp, "UPDATE sqlite_sequence SET seq = '70xyz' WHERE name='m43b';")
+    db_exec(dbp, "INSERT INTO m43b(v) VALUES ('i');")
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43b", 71, "text seq is integerified")
+    total = total + 1
+    db_exec(dbp, "UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name='m43b';")
+    pass = pass + run_check_err(dbp, "INSERT INTO m43b(v) VALUES ('j');", "database or disk is full")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m43p(id INTEGER PRIMARY KEY, v);")
+    db_exec(dbp, "INSERT INTO m43p(v) VALUES (1),(2),(3);")
+    db_exec(dbp, "DELETE FROM m43p WHERE id = 3;")
+    db_exec(dbp, "INSERT INTO m43p(v) VALUES (4);")
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43p", 3, "plain rowid table reuses max+1")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m43p VALUES (-5, 0);")
+    db_exec(dbp, "DELETE FROM m43p WHERE id > 0;")
+    db_exec(dbp, "INSERT INTO m43p(v) VALUES (5);")
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43p", 0 - 4, "negative rowids: next is max+1")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m43p VALUES (-5, 1);", "negative rowid collision detected")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m43p VALUES (4611686018427387904, 9);")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m43p WHERE id = 4611686018427387904", 1, "rowid above 2^56 stored")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m43p VALUES (4611686018427387904, 9);", "rowid above 2^56 collision detected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE INDEX m43ix ON sqlite_sequence(name);", "table sqlite_sequence may not be indexed")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE sqlite_sequence RENAME TO m43x;", "table sqlite_sequence may not be altered")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TRIGGER m43tr AFTER INSERT ON sqlite_sequence BEGIN SELECT 1; END;", "cannot create trigger on system table")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m43log(id INTEGER PRIMARY KEY AUTOINCREMENT, m);")
+    db_exec(dbp, "CREATE TRIGGER m43t AFTER INSERT ON m43p WHEN new.v = 'never' BEGIN INSERT INTO m43log(m) VALUES (1); END;")
+    db_exec(dbp, "INSERT INTO m43p(v) VALUES (6);")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m43log'", 0, "unfired trigger target still gets a seq row")
+    total = total + 1
+    db_exec(dbp, "DROP TRIGGER m43t;")
+    db_exec(dbp, "DROP TABLE m43log;")
+    db_exec(dbp, "DROP TABLE m43p;")
+    db_exec(dbp, "DROP TABLE m43b;")
+    db_exec(dbp, "DROP TABLE m43src;")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence WHERE name LIKE 'm43%'", 0, "DROP removes every m43 seq row")
+    total = total + 1
+    # ---- sqlite_schema.sql fidelity (issue #6) ----
+    # (expected values taken from sqlite3 3.51.0 running the same statements)
+    db_exec(dbp, "CREATE TABLE IF NOT EXISTS main.m44a(a INTEGER PRIMARY KEY, b TEXT UNIQUE);")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44a'", "CREATE TABLE m44a(a INTEGER PRIMARY KEY, b TEXT UNIQUE)", "IF NOT EXISTS and schema qualifier are not stored")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE name='sqlite_autoindex_m44a_1' AND sql IS NULL", 1, "constraint index row has NULL sql")
+    total = total + 1
+    db_exec(dbp, "create   table  m44b ( x  ,  y );")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44b'", "CREATE TABLE m44b ( x  ,  y )", "leading keywords are normalized, the rest is kept")
+    total = total + 1
+    db_exec(dbp, "CREATE UNIQUE INDEX IF NOT EXISTS main.m44i ON m44b ( x , y );")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44i'", "CREATE UNIQUE INDEX m44i ON m44b ( x , y )", "CREATE INDEX text is canonical")
+    total = total + 1
+    db_exec(dbp, "CREATE VIEW IF NOT EXISTS main.m44v AS   SELECT x FROM m44b;")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44v'", "CREATE VIEW m44v AS   SELECT x FROM m44b", "CREATE VIEW text is canonical")
+    total = total + 1
+    db_exec(dbp, "CREATE TRIGGER IF NOT EXISTS main.m44t AFTER INSERT ON m44b BEGIN SELECT 1; END;")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44t'", "CREATE TRIGGER m44t AFTER INSERT ON m44b BEGIN SELECT 1; END", "CREATE TRIGGER text is canonical")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT rowid FROM sqlite_master WHERE name='sqlite_autoindex_m44a_1') - (SELECT rowid FROM sqlite_master WHERE name='m44a')", 1, "constraint index follows its table")
+    total = total + 1
+    db_exec(dbp, "ALTER TABLE m44b RENAME TO m44c;")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44c'", "CREATE TABLE \"m44c\" ( x  ,  y )", "RENAME quotes the new table name")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44i'", "CREATE UNIQUE INDEX m44i ON \"m44c\" ( x , y )", "RENAME rewrites the index ON clause only")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44t'", "CREATE TRIGGER m44t AFTER INSERT ON \"m44c\" BEGIN SELECT 1; END", "RENAME rewrites the trigger ON clause")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44v'", "CREATE VIEW m44v AS   SELECT x FROM m44b", "legacy_alter_table leaves the view text")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE \"m44 q\"(\"a b\" INT, [c d], `e`);")
+    db_exec(dbp, "INSERT INTO \"m44 q\" VALUES (1, 2, 3);")
+    pass = pass + run_check(dbp, "SELECT \"a b\" + [c d] + `e` FROM \"m44 q\"", 6, "quoted identifiers resolve")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m44d AS SELECT \"a b\" AS \"select\", e FROM \"m44 q\";")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44d'", "CREATE TABLE m44d(\"select\" INT,e)", "CTAS stores a synthesized column list")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m44e(a UNIQUE, b NOT NULL DEFAULT 3);")
+    db_exec(dbp, "INSERT INTO m44e(a) VALUES (1);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m44e(a) VALUES (1);", "typeless column UNIQUE is enforced")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT b FROM m44e", 3, "typeless column DEFAULT applies")
+    total = total + 1
+    db_exec(dbp, "DROP TRIGGER m44t;")
+    db_exec(dbp, "DROP VIEW m44v;")
+    db_exec(dbp, "DROP TABLE m44a;")
+    db_exec(dbp, "DROP TABLE m44c;")
+    db_exec(dbp, "DROP TABLE \"m44 q\";")
+    db_exec(dbp, "DROP TABLE m44d;")
+    db_exec(dbp, "DROP TABLE m44e;")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%m44%'", 0, "m44 objects dropped")
+    total = total + 1
+    # ---- foreign key pragmas, prepare-time checks, DROP TABLE (issue #3) ----
+    # (expected values and outcomes taken from sqlite3 3.51.0)
+    db_exec(dbp, "PRAGMA foreign_keys = ON;")
+    db_exec(dbp, "CREATE TABLE m45p(id INTEGER PRIMARY KEY, code TEXT UNIQUE, a INT, b INT, note, UNIQUE(a, b), CHECK(a < 100));")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE tbl_name='m45p' AND type='index'", 2, "several table constraints parse")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m45c(id INTEGER PRIMARY KEY, x INT, y INT, pc TEXT REFERENCES m45p(code) ON UPDATE SET NULL, FOREIGN KEY(x, y) REFERENCES m45p(a, b) ON DELETE CASCADE, FOREIGN KEY(id) REFERENCES m45p);")
+    db_exec(dbp, "INSERT INTO m45p VALUES (1, 'one', 10, 20, 'n');")
+    db_exec(dbp, "INSERT INTO m45c VALUES (1, 10, 20, 'one');")
+    pass = pass + run_check_ok(dbp, "UPDATE m45p SET note = 'changed' WHERE id = 1;", "parent UPDATE of a non-key column passes")
+    total = total + 1
+    pass = pass + run_check_ok(dbp, "UPDATE m45p SET code = 'uno' WHERE id = 1;", "parent UPDATE touches only the constraint on that column")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m45c WHERE pc IS NULL", 1, "ON UPDATE SET NULL applied")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "UPDATE m45p SET a = 11 WHERE id = 1;", "parent UPDATE of a referenced column still checked")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m45o(x REFERENCES m45nosuch(y), z);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m45o VALUES (NULL, 1);", "missing parent table fails an INSERT of NULL")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "DELETE FROM m45o;", "missing parent table fails a DELETE")
+    total = total + 1
+    db_exec(dbp, "DROP TABLE m45o;")
+    db_exec(dbp, "CREATE TABLE m45l(m);")
+    db_exec(dbp, "CREATE TRIGGER m45t BEFORE DELETE ON m45p BEGIN INSERT INTO m45l VALUES (1); END;")
+    pass = pass + run_check_ok(dbp, "DROP TABLE m45p;", "DROP TABLE of a parent runs its implicit DELETE")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m45c", 0, "implicit DELETE cascaded to the child")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m45l", 0, "implicit DELETE fired no trigger")
+    total = total + 1
+    db_exec(dbp, "DROP TABLE m45c;")
+    db_exec(dbp, "DROP TABLE m45l;")
+    db_exec(dbp, "PRAGMA foreign_keys = OFF;")
     pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m9d'", "CREATE TABLE m9d(a INTEGER DEFAULT 5, b TEXT DEFAULT 'x')", "table sql text in sqlite_master")
     total = total + 1
     # ---- FOREIGN KEY enforcement (milestone 39) ----

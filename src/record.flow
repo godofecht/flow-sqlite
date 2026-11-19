@@ -24,6 +24,11 @@ export const MAX_TEXT: i32 = 1073741823
 # ============================================================================
 
 export function varint_len(v: u64) -> i32 {
+    # values needing more than 56 bits take the 9-byte form (8 groups of 7
+    # bits, then a full final byte), never 10
+    if (v >> 56) != 0 {
+        return 9
+    }
     let mut n: i32 = 1
     let mut x: u64 = v
     while x >= 128 {
@@ -34,6 +39,21 @@ export function varint_len(v: u64) -> i32 {
 }
 
 export function put_varint(dst: ptr<u8>, v: u64) -> i32 {
+    # 9-byte form (sqlite3PutVarint64): the last byte carries the low 8 bits
+    # and the first eight carry the remaining 56 bits, 7 per byte, each with
+    # the continuation bit set. Negative rowids (as u64) and values at or
+    # above 2^56 all land here.
+    if (v >> 56) != 0 {
+        dst[8] = (v & 255) as u8
+        let mut y: u64 = v >> 8
+        let mut q: i32 = 7
+        while q >= 0 {
+            dst[q] = ((y & 127) | 128) as u8
+            y = y >> 7
+            q = q - 1
+        }
+        return 9
+    }
     let mut buf: array<u8, 10> = []
     let mut i: i32 = 0
     let mut x: u64 = v

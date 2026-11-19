@@ -239,7 +239,34 @@ export struct Database {
     # (autocommit) or at COMMIT. Cleared by ROLLBACK.
     fk_pending: ptr<i32>,
     fk_pend_cap: i32,
-    fk_pend_count: i32
+    fk_pend_count: i32,
+    # AUTOINCREMENT registers for the statement in flight (sqlite keeps one
+    # counter register per AUTOINCREMENT table for the whole statement: read
+    # from sqlite_sequence when the statement starts, advanced in memory per
+    # row, written back once when the statement completes). ainc_ti is the
+    # table index, ainc_mem the running counter, ainc_orig the value read at
+    # the start, ainc_has 1 when a sqlite_sequence row existed.
+    # immediate NO ACTION checks raised by a parent DELETE / UPDATE, held
+    # until the outermost statement ends (sqlite counts the violation and
+    # looks at the counter when the statement completes, after cascades):
+    # child table index, constraint index and child rowid per entry
+    fk_st_n: i32,
+    fk_st_tcap: i32,
+    fk_st_kcap: i32,
+    fk_st_rcap: i32,
+    fk_st_ti: ptr<i32>,
+    fk_st_k: ptr<i32>,
+    fk_st_rid: ptr<i64>,
+    trig_off: i32,      # 1 while DROP TABLE runs its implicit DELETE: foreign
+                        # key actions apply, triggers do not fire
+    load_implicit: i32, # 1 while a schema load registers a table's constraint
+                        # indexes (their catalog rows supply the root pages)
+    ainc_n: i32,
+    ainc_depth: i32,
+    ainc_ti: array<i32, 16>,
+    ainc_has: array<i32, 16>,
+    ainc_mem: array<i64, 16>,
+    ainc_orig: array<i64, 16>,
     cache_size: i32,    # PRAGMA cache_size (connection-scoped; 0 = unset)
     # ---- connection-scoped PRAGMA flags (sqlite defaults; set-forms store
     # the value and the get-form reports it, like sqlite's per-connection
@@ -415,6 +442,17 @@ export function db_init(db: ptr<Database>) {
     db[0].fk_pending = null
     db[0].fk_pend_cap = 0
     db[0].fk_pend_count = 0
+    db[0].ainc_n = 0
+    db[0].load_implicit = 0
+    db[0].trig_off = 0
+    db[0].fk_st_n = 0
+    db[0].fk_st_tcap = 0
+    db[0].fk_st_kcap = 0
+    db[0].fk_st_rcap = 0
+    db[0].fk_st_ti = null
+    db[0].fk_st_k = null
+    db[0].fk_st_rid = null
+    db[0].ainc_depth = 0
     db[0].cache_size = 0
     db[0].p_sync = 2
     db[0].p_temp = 0
@@ -753,6 +791,14 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, schema: i
     buf_set_str(db[0].tables[t].cols[2].name.b, 127, "tbl_name")
     buf_set_str(db[0].tables[t].cols[3].name.b, 127, "rootpage")
     buf_set_str(db[0].tables[t].cols[4].name.b, 127, "sql")
+    # declared types as in sqlite's own definition of the schema table:
+    # CREATE TABLE sqlite_schema(type text, name text, tbl_name text,
+    # rootpage int, sql text)
+    buf_set_str(db[0].tables[t].cols[0].tname.b, 127, "TEXT")
+    buf_set_str(db[0].tables[t].cols[1].tname.b, 127, "TEXT")
+    buf_set_str(db[0].tables[t].cols[2].tname.b, 127, "TEXT")
+    buf_set_str(db[0].tables[t].cols[3].tname.b, 127, "INT")
+    buf_set_str(db[0].tables[t].cols[4].tname.b, 127, "TEXT")
     # rows: real tables, then views, then indexes (catalog order)
     let mut tb: array<u8, 8> = []
     buf_set_str(tb, 7, "table")
@@ -778,7 +824,7 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, schema: i
             } else {
                 row.cells[4] = v_text(emp, 0, 0)
             }
-            row.rowid = (r + 1) as i64
+            row.rowid = db[0].tables[tbl].schema_rowid
             db[0].tables[t].rows[r] = row
             r = r + 1
         }
@@ -799,7 +845,7 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, schema: i
             } else {
                 row2.cells[4] = v_text(emp, 0, 0)
             }
-            row2.rowid = (r + 1) as i64
+            row2.rowid = db[0].views[vw].schema_rowid
             db[0].tables[t].rows[r] = row2
             r = r + 1
         }
@@ -816,12 +862,15 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, schema: i
             row3.cells[1] = v_text(db[0].indexes[ix].name.b, 0, ilen)
             row3.cells[2] = v_text(db[0].indexes[ix].table.b, 0, tlen)
             row3.cells[3] = v_int(db[0].indexes[ix].rootpage as i64)
-            if db[0].indexes[ix].sql != null {
+            if db[0].indexes[ix].origin != 0 {
+                # a UNIQUE / PRIMARY KEY constraint index has no CREATE text
+                row3.cells[4] = v_null()
+            } elif db[0].indexes[ix].sql != null {
                 row3.cells[4] = v_text(db[0].indexes[ix].sql, 0, db[0].indexes[ix].sql_len)
             } else {
                 row3.cells[4] = v_text(emp, 0, 0)
             }
-            row3.rowid = (r + 1) as i64
+            row3.rowid = db[0].indexes[ix].schema_rowid
             db[0].tables[t].rows[r] = row3
             r = r + 1
         }
@@ -845,7 +894,7 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, schema: i
             } else {
                 row4.cells[4] = v_text(emp, 0, 0)
             }
-            row4.rowid = (r + 1) as i64
+            row4.rowid = db[0].triggers[tr].schema_rowid
             db[0].tables[t].rows[r] = row4
             r = r + 1
         }
@@ -863,13 +912,41 @@ export function db_temp_make_schema(db: ptr<Database>, p: ptr<Parser>, schema: i
         row5.cells[1] = v_text(s1n, 0, 12)
         row5.cells[2] = v_text(s1n, 0, 12)
         row5.cells[3] = v_int(0)
-        row5.cells[4] = v_text(emp, 0, 0)
-        row5.rowid = (r + 1) as i64
+        let mut s1q: array<u8, 48> = []
+        let s1l: i32 = buf_set_str(s1q, 47, "CREATE TABLE sqlite_stat1(tbl,idx,stat)")
+        row5.cells[4] = v_text(s1q, 0, s1l)
+        row5.rowid = db[0].stat1_rid
         db[0].tables[t].rows[r] = row5
         r = r + 1
     }
+    # sqlite_schema is a table: a scan returns its rows in rowid order, which
+    # is creation order (a table, then the indexes its constraints made, then
+    # whatever was created next). Persistent objects carry their catalog
+    # rowid; TEMP objects have none and keep the build order above.
+    if schema != SCHEMA_TEMP {
+        let mut a2: i32 = 1
+        while a2 < r {
+            let cur: Row = db[0].tables[t].rows[a2]
+            let mut b2: i32 = a2 - 1
+            while b2 >= 0 and db[0].tables[t].rows[b2].rowid > cur.rowid {
+                db[0].tables[t].rows[b2 + 1] = db[0].tables[t].rows[b2]
+                b2 = b2 - 1
+            }
+            db[0].tables[t].rows[b2 + 1] = cur
+            a2 = a2 + 1
+        }
+    } else {
+        let mut a3: i32 = 0
+        while a3 < r {
+            db[0].tables[t].rows[a3].rowid = (a3 + 1) as i64
+            a3 = a3 + 1
+        }
+    }
     db[0].tables[t].row_count = r
     db[0].tables[t].next_rowid = r as i64 + 1
+    if r > 0 {
+        db[0].tables[t].next_rowid = db[0].tables[t].rows[r - 1].rowid + 1
+    }
     return t
 }
 
@@ -1011,6 +1088,20 @@ function temp_table_clone(src: Table) -> Table {
     }
     d.rootpage = src.rootpage
     d.schema_rowid = src.schema_rowid
+    # the CREATE text travels with the table: sqlite_temp_schema.sql must
+    # survive a statement rollback or a ROLLBACK that restores the snapshot
+    d.sql = null
+    d.sql_len = 0
+    if src.sql != null and src.sql_len > 0 {
+        d.sql = malloc((src.sql_len + 1) as i64) as ptr<u8>
+        let mut sq: i32 = 0
+        while sq < src.sql_len {
+            d.sql[sq] = src.sql[sq]
+            sq = sq + 1
+        }
+        d.sql[src.sql_len] = 0
+        d.sql_len = src.sql_len
+    }
     d.check_count = src.check_count
     d.wr = src.wr
     d.pk_count = src.pk_count
@@ -1215,6 +1306,7 @@ function temp_snap_free_arrays(db: ptr<Database>, snap: ptr<TempSnap>) {
         mem_free(snap[0].tabs[i].cols as ptr<void>)
         mem_free(snap[0].tabs[i].checks as ptr<void>)
         mem_free(snap[0].tabs[i].pk_cols as ptr<void>)
+        mem_free(snap[0].tabs[i].sql as ptr<void>)
         i = i + 1
     }
     i = 0

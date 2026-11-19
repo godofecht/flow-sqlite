@@ -15,8 +15,8 @@
 # root (its old content moves to a new child page) rather than replaced.
 #
 # Inserts split full pages half/half; deletes remove pointer entries without
-# rebalancing or freeblock tracking (pages may underflow and dead cell bytes
-# stay untracked — deliberate milestone simplifications).
+# rebalancing or freeblock tracking (pages may underflow; a delete that would
+# leave a hole compacts the page instead of tracking a freeblock).
 
 import sqlite.pager {
     DbFile, pager_get, pager_dirty, pager_alloc, pager_free, hdr_write,
@@ -299,16 +299,62 @@ function insert_cell(pg: ptr<u8>, off: i32, hs: i32, k: i32, cell: ptr<u8>, clen
     return 0
 }
 
-# Remove the cell at logical index k (pointer entry only; the bytes become
-# untracked dead space — no freeblock tracking in this milestone).
+# Rewrite the page's cells as one contiguous run at the end of the page, in
+# pointer order, and clear the freeblock list and the fragmented-byte count.
+# After this the page has no dead space at all, which is what sqlite's
+# integrity_check requires of a page whose header reports no freeblocks and
+# no fragmentation.
+function compact_cells(pg: ptr<u8>, off: i32, hs: i32) {
+    let n: i32 = b_count(pg, off)
+    let mut tmp: array<u8, 4096> = []
+    let mut pos: i32 = PAGE_SIZE
+    let mut i: i32 = 0
+    while i < n {
+        let oi: i32 = b_ptr(pg, off, hs, i)
+        let mut cl: i32 = 0
+        if hs == 8 {
+            cl = leaf_cell_len(pg, off, i)
+        } else {
+            cl = interior_cell_len(pg, off, i)
+        }
+        pos = pos - cl
+        let mut j: i32 = 0
+        while j < cl {
+            tmp[pos + j] = pg[oi + j]
+            j = j + 1
+        }
+        b_set_ptr(pg, off, hs, i, pos)
+        i = i + 1
+    }
+    let mut q: i32 = pos
+    while q < PAGE_SIZE {
+        pg[q] = tmp[q]
+        q = q + 1
+    }
+    b_set_content(pg, off, pos)
+    pg[off + 1] = 0
+    pg[off + 2] = 0
+    pg[off + 7] = 0
+}
+
+# Remove the cell at logical index k. A cell at the bottom of the content
+# area just gives its bytes back to the gap. Any other cell would leave a
+# hole between live cells; sqlite reports an untracked hole as corruption
+# ("Fragmentation of N bytes reported as 0"), so the page is compacted.
 function remove_cell(pg: ptr<u8>, off: i32, hs: i32, k: i32, n: i32) {
+    let gone: i32 = b_ptr(pg, off, hs, k)
+    let content: i32 = b_content(pg, off)
     let mut i: i32 = k
     while i < n - 1 {
         b_set_ptr(pg, off, hs, i, b_ptr(pg, off, hs, i + 1))
         i = i + 1
     }
     b_set_count(pg, off, n - 1)
-    refresh_content(pg, off, hs)
+    if gone == content {
+        refresh_content(pg, off, hs)
+    } else {
+        compact_cells(pg, off, hs)
+    }
 }
 
 # copy cells [a..b) from src into dst page (dst gets indices 0..b-a); cells
