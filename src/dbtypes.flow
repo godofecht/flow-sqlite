@@ -239,7 +239,19 @@ export struct Database {
     # (autocommit) or at COMMIT. Cleared by ROLLBACK.
     fk_pending: ptr<i32>,
     fk_pend_cap: i32,
-    fk_pend_count: i32
+    fk_pend_count: i32,
+    # AUTOINCREMENT registers for the statement in flight (sqlite keeps one
+    # counter register per AUTOINCREMENT table for the whole statement: read
+    # from sqlite_sequence when the statement starts, advanced in memory per
+    # row, written back once when the statement completes). ainc_ti is the
+    # table index, ainc_mem the running counter, ainc_orig the value read at
+    # the start, ainc_has 1 when a sqlite_sequence row existed.
+    ainc_n: i32,
+    ainc_depth: i32,
+    ainc_ti: array<i32, 16>,
+    ainc_has: array<i32, 16>,
+    ainc_mem: array<i64, 16>,
+    ainc_orig: array<i64, 16>,
     cache_size: i32,    # PRAGMA cache_size (connection-scoped; 0 = unset)
     # ---- connection-scoped PRAGMA flags (sqlite defaults; set-forms store
     # the value and the get-form reports it, like sqlite's per-connection
@@ -415,6 +427,8 @@ export function db_init(db: ptr<Database>) {
     db[0].fk_pending = null
     db[0].fk_pend_cap = 0
     db[0].fk_pend_count = 0
+    db[0].ainc_n = 0
+    db[0].ainc_depth = 0
     db[0].cache_size = 0
     db[0].p_sync = 2
     db[0].p_temp = 0

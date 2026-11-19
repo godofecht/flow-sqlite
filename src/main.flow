@@ -1299,6 +1299,83 @@ function main() -> i32 {
     db_exec(dbp, "DROP TABLE m9ain;")
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence WHERE name='m9ain'", 0, "DROP TABLE removes seq row")
     total = total + 1
+    # ---- AUTOINCREMENT statement registers, rowid edges (issue #4) ----
+    # (expected values taken from sqlite3 3.51.0 running the same statements)
+    db_exec(dbp, "CREATE TABLE m43a(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT UNIQUE);")
+    db_exec(dbp, "CREATE TABLE m43src(v);")
+    db_exec(dbp, "INSERT INTO m43a(v) SELECT v FROM m43src;")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m43a'", 0, "empty INSERT SELECT creates the counter row")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('a'),('b');")
+    db_exec(dbp, "INSERT OR IGNORE INTO m43a(v) VALUES ('a'),('c');")
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43a", 4, "OR IGNORE skip consumes a rowid")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('a') ON CONFLICT(v) DO NOTHING;")
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('a') ON CONFLICT(v) DO UPDATE SET v = 'a2';")
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('d');")
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43a", 7, "DO NOTHING and DO UPDATE consume rowids")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('e'),('b');")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m43a'", 7, "failed INSERT writes no seq")
+    total = total + 1
+    db_exec(dbp, "INSERT OR FAIL INTO m43a(v) VALUES ('f'),('b');")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m43a'", 7, "OR FAIL keeps rows but not seq")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43a", 8, "OR FAIL kept its first row")
+    total = total + 1
+    db_exec(dbp, "BEGIN;")
+    db_exec(dbp, "INSERT INTO m43a(v) VALUES ('g'),('h');")
+    db_exec(dbp, "ROLLBACK;")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m43a'", 7, "ROLLBACK restores seq")
+    total = total + 1
+    db_exec(dbp, "ALTER TABLE m43a RENAME TO m43b;")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence WHERE name='m43b'", 1, "RENAME carries the seq row")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence WHERE name='m43a'", 0, "RENAME leaves no old seq row")
+    total = total + 1
+    db_exec(dbp, "UPDATE sqlite_sequence SET seq = '70xyz' WHERE name='m43b';")
+    db_exec(dbp, "INSERT INTO m43b(v) VALUES ('i');")
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43b", 71, "text seq is integerified")
+    total = total + 1
+    db_exec(dbp, "UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name='m43b';")
+    pass = pass + run_check_err(dbp, "INSERT INTO m43b(v) VALUES ('j');", "database or disk is full")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m43p(id INTEGER PRIMARY KEY, v);")
+    db_exec(dbp, "INSERT INTO m43p(v) VALUES (1),(2),(3);")
+    db_exec(dbp, "DELETE FROM m43p WHERE id = 3;")
+    db_exec(dbp, "INSERT INTO m43p(v) VALUES (4);")
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43p", 3, "plain rowid table reuses max+1")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m43p VALUES (-5, 0);")
+    db_exec(dbp, "DELETE FROM m43p WHERE id > 0;")
+    db_exec(dbp, "INSERT INTO m43p(v) VALUES (5);")
+    pass = pass + run_check(dbp, "SELECT MAX(id) FROM m43p", 0 - 4, "negative rowids: next is max+1")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m43p VALUES (-5, 1);", "negative rowid collision detected")
+    total = total + 1
+    db_exec(dbp, "INSERT INTO m43p VALUES (4611686018427387904, 9);")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM m43p WHERE id = 4611686018427387904", 1, "rowid above 2^56 stored")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "INSERT INTO m43p VALUES (4611686018427387904, 9);", "rowid above 2^56 collision detected")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE INDEX m43ix ON sqlite_sequence(name);", "table sqlite_sequence may not be indexed")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "ALTER TABLE sqlite_sequence RENAME TO m43x;", "table sqlite_sequence may not be altered")
+    total = total + 1
+    pass = pass + run_check_err(dbp, "CREATE TRIGGER m43tr AFTER INSERT ON sqlite_sequence BEGIN SELECT 1; END;", "cannot create trigger on system table")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m43log(id INTEGER PRIMARY KEY AUTOINCREMENT, m);")
+    db_exec(dbp, "CREATE TRIGGER m43t AFTER INSERT ON m43p WHEN new.v = 'never' BEGIN INSERT INTO m43log(m) VALUES (1); END;")
+    db_exec(dbp, "INSERT INTO m43p(v) VALUES (6);")
+    pass = pass + run_check(dbp, "SELECT seq FROM sqlite_sequence WHERE name='m43log'", 0, "unfired trigger target still gets a seq row")
+    total = total + 1
+    db_exec(dbp, "DROP TRIGGER m43t;")
+    db_exec(dbp, "DROP TABLE m43log;")
+    db_exec(dbp, "DROP TABLE m43p;")
+    db_exec(dbp, "DROP TABLE m43b;")
+    db_exec(dbp, "DROP TABLE m43src;")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence WHERE name LIKE 'm43%'", 0, "DROP removes every m43 seq row")
+    total = total + 1
     pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m9d'", "CREATE TABLE m9d(a INTEGER DEFAULT 5, b TEXT DEFAULT 'x')", "table sql text in sqlite_master")
     total = total + 1
     # ---- FOREIGN KEY enforcement (milestone 39) ----
