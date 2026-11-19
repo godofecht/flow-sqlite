@@ -1008,6 +1008,86 @@ export function v_glob(a: Value, b: Value) -> Value {
 }
 
 # ============================================================================
+# Numeric prefix of a text value, the way sqlite coerces text in arithmetic:
+# leading whitespace, sign, digits, optional fraction, optional exponent, and
+# the rest is ignored. The result is INTEGER when the prefix is only digits
+# and fits int64, REAL otherwise, and 0 when there is no number at all. With
+# as_sum = 1 an integer prefix is returned as REAL (sum('12abc') is 12.0).
+export function text_num_prefix(src: ptr<u8>, len: i32, as_sum: i32) -> Value {
+    let mut i: i32 = 0
+    while i < len {
+        let c: i32 = src[i] as i32
+        if c == 32 or (c >= 9 and c <= 13) {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    let mut e: i32 = i
+    if e < len and ((src[e] as i32) == 43 or (src[e] as i32) == 45) {
+        e = e + 1
+    }
+    let ds: i32 = e
+    while e < len and (src[e] as i32) >= 48 and (src[e] as i32) <= 57 {
+        e = e + 1
+    }
+    let int_digits: i32 = e - ds
+    let mut frac_digits: i32 = 0
+    let mut is_real: i32 = 0
+    if e < len and (src[e] as i32) == 46 {
+        let mut f: i32 = e + 1
+        while f < len and (src[f] as i32) >= 48 and (src[f] as i32) <= 57 {
+            f = f + 1
+        }
+        frac_digits = f - (e + 1)
+        if int_digits + frac_digits > 0 {
+            is_real = 1
+            e = f
+        }
+    }
+    if int_digits + frac_digits == 0 {
+        if as_sum == 1 {
+            return v_real(0.0)
+        }
+        return v_int(0)
+    }
+    if e < len and ((src[e] as i32) == 101 or (src[e] as i32) == 69) {
+        let mut j: i32 = e + 1
+        if j < len and ((src[j] as i32) == 43 or (src[j] as i32) == 45) {
+            j = j + 1
+        }
+        if j < len and (src[j] as i32) >= 48 and (src[j] as i32) <= 57 {
+            while j < len and (src[j] as i32) >= 48 and (src[j] as i32) <= 57 {
+                j = j + 1
+            }
+            e = j
+            is_real = 1
+        }
+    }
+    if is_real == 0 {
+        # integer prefix: count digits after leading zeros to decide whether it fits
+        let mut z: i32 = ds
+        while z < ds + int_digits - 1 and (src[z] as i32) == 48 {
+            z = z + 1
+        }
+        let sig: i32 = ds + int_digits - z
+        let mut fits: i32 = 1
+        if sig >= 19 {
+            let f2: f64 = atof_prefix(src, len)
+            if f2 >= 9.2233720368547758e18 or f2 <= 0.0 - 9.2233720368547758e18 {
+                fits = 0
+            }
+        }
+        if fits == 1 {
+            if as_sum == 1 {
+                return v_real(atoi_prefix(src, len) as f64)
+            }
+            return v_int(atoi_prefix(src, len))
+        }
+    }
+    return v_real(atof_prefix(src, len))
+}
+
 # CAST(X AS type) — SQLite cast semantics (distinct from column affinity)
 # ============================================================================
 
@@ -1921,7 +2001,7 @@ function v_to_num(v: Value) -> Value {
     if span_is_num_text(pv, 0, v.tlen) == 1 {
         return v_real(parse_f64_span(pv, 0, v.tlen))
     }
-    return v_int(0)
+    return text_num_prefix(pv, v.tlen, 0)
 }
 
 # apply scalar function fnc to args a/b/c (nargs used by coalesce). a is always
