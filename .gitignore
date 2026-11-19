@@ -9,3 +9,7 @@ build/
 *.db
 *.db-shm
 *.db-wal
+
+# Upstream test files fetched by tests/parity/parity.py
+.upstream/
+__pycache__/

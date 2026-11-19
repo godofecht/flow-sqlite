@@ -1,0 +1,29 @@
+{
+  "upstream": {
+    "name": "sqllogictest",
+    "repo": "gregrahn/sqllogictest",
+    "commit": "c93ac416f05635ff5cc490009add936d9753d01d",
+    "url": "https://raw.githubusercontent.com/gregrahn/sqllogictest/{commit}/{path}"
+  },
+  "files": [
+    "test/evidence/in1.test",
+    "test/evidence/in2.test",
+    "test/evidence/slt_lang_aggfunc.test",
+    "test/evidence/slt_lang_createtrigger.test",
+    "test/evidence/slt_lang_createview.test",
+    "test/evidence/slt_lang_dropindex.test",
+    "test/evidence/slt_lang_droptable.test",
+    "test/evidence/slt_lang_droptrigger.test",
+    "test/evidence/slt_lang_dropview.test",
+    "test/evidence/slt_lang_reindex.test",
+    "test/evidence/slt_lang_replace.test",
+    "test/evidence/slt_lang_update.test",
+    "test/select1.test",
+    "test/select2.test",
+    "test/select3.test",
+    "test/random/expr/slt_good_0.test",
+    "test/random/select/slt_good_0.test",
+    "test/random/aggregates/slt_good_0.test",
+    "test/random/groupby/slt_good_0.test"
+  ]
+}
