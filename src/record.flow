@@ -111,7 +111,7 @@ export function put_int_be(dst: ptr<u8>, n: i32, v: i64) -> i32 {
     return n
 }
 
-# read a big-endian two's-complement value of n bytes (1,2,3,4 or 8)
+# read a big-endian two's-complement value of n bytes (1 to 6, or 8)
 export function get_int_be(src: ptr<u8>, n: i32) -> i64 {
     let mut v: i64 = 0
     let mut i: i32 = 0
@@ -182,6 +182,9 @@ export function serial_type_of(v: Value) -> i32 {
         if x >= -2147483648 and x <= 2147483647 {
             return 4
         }
+        if x >= -140737488355328 and x <= 140737488355327 {
+            return 5
+        }
         return 6
     }
     if v.t == TYPE_REAL {
@@ -206,6 +209,9 @@ export function serial_int_len(st: i32) -> i32 {
     if st == 4 {
         return 4
     }
+    if st == 5 {
+        return 6
+    }
     return 8   # st == 6
 }
 
@@ -224,7 +230,7 @@ function payload_len(st: i32, v: Value) -> i32 {
     if st == 7 {
         return 8
     }
-    if st >= 1 and st <= 4 {
+    if st >= 1 and st <= 5 {
         return serial_int_len(st)
     }
     if st == 6 {
@@ -297,7 +303,7 @@ export function record_encode(vals: ptr<Value>, n: i32, dst: ptr<u8>, cap: i32) 
         let st: i32 = sts[i]
         if st == 0 {
             # NULL: no payload
-        } elif st >= 1 and st <= 4 or st == 6 {
+        } elif st >= 1 and st <= 6 {
             pos = pos + put_int_be(dst + pos, serial_int_len(st), vals[i].i)
         } elif st == 7 {
             pos = pos + put_f64_be(dst + pos, vals[i].r)
@@ -357,7 +363,7 @@ export function record_decode(src: ptr<u8>, len: i32, vals: ptr<Value>, maxn: i3
             vals[vi] = v_int(0)
         } elif st == 9 {
             vals[vi] = v_int(1)
-        } elif st >= 1 and st <= 4 or st == 6 {
+        } elif st >= 1 and st <= 6 {
             let il: i32 = serial_int_len(st)
             if pos + il > len {
                 ph_add(PH_DECODE, ph_now() - t0)

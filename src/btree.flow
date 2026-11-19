@@ -634,6 +634,9 @@ function btree_ins(db: ptr<DbFile>, pageno: i32, rowid: i64, rec: ptr<u8>, rec_l
         memmove(pg + off, rpg2 + off, (PAGE_SIZE - off) as i64)
         pager_dirty(db, pageno)
         pager_free(db, rp2)
+        # pager_free may load a freelist trunk page and evict this page's
+        # cache slot, so fetch it again before reading from it
+        pg = pager_get(db, pageno)
         # separator = largest key in the lower half (cell mid - 1), so the
         # invariant "left child keys <= sep < right child keys" holds
         let mut sepk: i64 = 0
