@@ -511,6 +511,9 @@ function w_ins(db: ptr<DbFile>, pageno: i32, key: ptr<u8>, klen: i32, rec: ptr<u
         memmove(pg + off, rpg2 + off, (PAGE_SIZE - off) as i64)
         pager_dirty(db, pageno)
         pager_free(db, rp2)
+        # pager_free may load a freelist trunk page and evict this page's
+        # cache slot, so fetch it again before reading from it
+        pg = pager_get(db, pageno)
         # separator = largest key in the lower half (cell mid - 1)
         let mut sep: array<u8, 4096> = []
         let mut oi: i32 = w_ptr(pg, off, 8, mid - 1)

@@ -15,10 +15,8 @@ covers what a single process cannot:
 * attached files: the same exchange for a database created through ATTACH,
   then DETACH and ATTACH again inside one flow session.
 
-Index b-trees still use flow's own entry format. sqlite3 can open a flow
-file that has indexes and read its tables, and flow refuses a sqlite3 file
-that has indexes with a clear error. Both facts are checked here so a
-change in either direction shows up.
+Index b-trees use sqlite's page format, so a file with indexes goes both
+ways. tests/index_interop_test.py checks the index contents.
 
 Usage:
   python3 tests/schema_test.py           # builds build/repl when stale
@@ -141,12 +139,12 @@ def scenario_with_indexes(mode):
     check("%s [%s] sqlite3 reads flow file: schema and rows" % (tag, mode), own == got,
           diff(own, got, "sqlite3 on its own file", "sqlite3 on flow file"))
     rm(cross)
-    # the reverse direction is refused until index pages are exchangeable
+    # flow opens the file sqlite3 wrote and reports the same schema and rows
     copy_db(SQLITE_DB, FLOW_DB)
-    errs = sessions.flow_errors("SELECT 1;\n")
-    raw = sessions.flow_raw("SELECT 1;\n")
-    check("%s [%s] flow refuses a sqlite3 file with indexes" % (tag, mode),
-          "unsupported file format" in raw, raw[:300] + str(errs))
+    f3 = sessions.flow(q)
+    s3 = sessions.sqlite(q)
+    check("%s [%s] flow reads sqlite3 file with indexes" % (tag, mode), f3 == s3,
+          diff(s3, f3, "sqlite3", "flow-sqlite"))
     rm(FLOW_DB)
     rm(SQLITE_DB)
 

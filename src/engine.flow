@@ -92,8 +92,9 @@ import sqlite.dynarr {
 }
 import sqlite.idxtree {
     IdxCursor, idx_insert, idx_delete, idx_seek, idx_first, idx_next,
-    idx_cur_valid, idx_cur_key, idx_cur_rowid, idx_free_pages,
-    ikey_put_value, ikey_put_int, ikey_prefix, ikey_rowid_of_entry
+    idx_cur_valid, idx_cur_payload, idx_cur_rowid, idx_cur_has_prefix,
+    idx_free_pages, idx_init_root, idx_rec_prefix_eq, idx_rec_rowid,
+    idx_cell_local, ikey_put_value, ikey_put_int
 }
 import sqlite.wrbtree {
     WCursor, w_insert, w_delete, w_seek, w_first, w_next, w_cur_valid,
@@ -153,7 +154,23 @@ export function db_open(db: ptr<Database>, path: string, fresh: i32) -> i32 {
     if fresh == 1 {
         return 0
     }
-    return db_reload(db)
+    let lrc: i32 = db_reload(db)
+    if lrc != 0 {
+        return lrc
+    }
+    # a file last written by a flow build that kept indexes in its own entry
+    # format has zero at header offset 96 (sqlite3 and current flow store the
+    # library version there). Its index pages are unreadable now, so rebuild
+    # the file from the tables.
+    let hpg: ptr<u8> = pager_get(&db[0].file, 1)
+    if rd32(hpg, 96) == 0 and db[0].index_count > 0 {
+        let mut m: MaintStmt = MaintStmt {
+            schema: SCHEMA_MAIN, has_name: 0, name: NameBuf { b: [] },
+            has_into: 0, into: NameBuf { b: [] }
+        }
+        return vacuum_run(db, &m, 1)
+    }
+    return 0
 }
 
 # Rebuild the in-memory catalog + tables + indexes from the on-disk b-trees.
@@ -615,6 +632,14 @@ export function exec_detach(db: ptr<Database>, d: ptr<DetachStmt>) -> i32 {
 # ("cannot VACUUM from within a transaction"), and a non-main schema is
 # accepted and silently ignored (observed on 3.51 for attached databases).
 export function exec_vacuum(db: ptr<Database>, m: ptr<MaintStmt>) -> i32 {
+    return vacuum_run(db, m, 0)
+}
+
+# keep_order = 1 writes the catalog rows in their current rowid order instead
+# of sqlite's VACUUM order (tables first, then indexes, views, triggers). The
+# reserved-bytes and legacy-format rewrites use it, so the schema listing of
+# the file does not change.
+function vacuum_run(db: ptr<Database>, m: ptr<MaintStmt>, keep_order: i32) -> i32 {
     if db[0].txn == 1 {
         db_set_err(db, "cannot VACUUM from within a transaction")
         return 1
@@ -675,7 +700,7 @@ export function exec_vacuum(db: ptr<Database>, m: ptr<MaintStmt>) -> i32 {
     nf.cookie = db[0].file.cookie + 1
     nf.user_version = db[0].file.user_version
     nf.app_id = db[0].file.app_id
-    let wrc: i32 = vacuum_write_all(db, &nf)
+    let wrc: i32 = vacuum_write_all(db, &nf, keep_order)
     pager_close(&nf)
     if wrc != 0 {
         remove(tstr)
@@ -719,6 +744,21 @@ export function exec_vacuum(db: ptr<Database>, m: ptr<MaintStmt>) -> i32 {
     return db_reload_all(db)
 }
 
+# A main file whose pages reserve bytes (sqlite3 builds with a codec write 12)
+# cannot take flow's writes: flow lays pages out to the full page size. Before
+# the first write the file is rebuilt in place, which writes it with no
+# reserved bytes. Reads work on such a file as it is.
+function db_rewrite_main(db: ptr<Database>) -> i32 {
+    if db[0].file.reserve == 0 {
+        return 0
+    }
+    let mut m: MaintStmt = MaintStmt {
+        schema: SCHEMA_MAIN, has_name: 0, name: NameBuf { b: [] },
+        has_into: 0, into: NameBuf { b: [] }
+    }
+    return vacuum_run(db, &m, 1)
+}
+
 # re-serialize every main-schema object into the fresh pager nf: the page-1
 # catalog (tables, indexes, views, triggers, the stat1 record) plus each
 # table's rows and each index's entries, allocated compactly in catalog
@@ -730,16 +770,12 @@ function vacuum_write_index(db: ptr<Database>, nf: ptr<DbFile>, ii: i32, seqp: p
     # same root-split re-pointing as the table loop: idx_insert
     # returns the new root when the index tree splits
     let mut rp2: i32 = pager_alloc(nf)
+    idx_init_root(nf, rp2)
     let tti: i32 = find_table_sc(db, db[0].indexes[ii].table.b, SCHEMA_MAIN)
     if tti >= 0 {
         let mut r2: i32 = 0
         while r2 < db[0].tables[tti].row_count {
-            # key buffer sized for the worst-case index entry (an
-            # entry must fit one page; the order-preserving text
-            # encoding can double a value's length)
-            let mut key: array<u8, 4096> = []
-            let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r2], key, 4096)
-            let ir2: i32 = idx_insert(nf, rp2, key, klen)
+            let ir2: i32 = idx_tree_insert(db, nf, ii, rp2, db[0].tables[tti].rows[r2])
             if ir2 < 0 {
                 return 1
             }
@@ -822,63 +858,141 @@ function vacuum_write_trigger(db: ptr<Database>, nf: ptr<DbFile>, gi: i32, seqp:
     return 0
 }
 
-function vacuum_write_all(db: ptr<Database>, nf: ptr<DbFile>) -> i32 {
+# write table ti into the fresh file nf: a root page, its rows, then its
+# catalog row. with_idx = 1 also writes the indexes its UNIQUE / PRIMARY KEY
+# constraints made, straight after the table, as sqlite does when it re-runs
+# the CREATE TABLE.
+function vacuum_write_table(db: ptr<Database>, nf: ptr<DbFile>, ti: i32, seqp: ptr<i64>, with_idx: i32) -> i32 {
+    # a root split during the row burst returns the NEW root page
+    # (the old page keeps only its lower half); re-point rp so every
+    # subsequent insert goes into the real root and the catalog
+    # record below records the final root — otherwise the split
+    # pages leak as "never used" and the catalog tree points at a
+    # truncated table
+    let mut rp: i32 = pager_alloc(nf)
+    let mut r: i32 = 0
+    while r < db[0].tables[ti].row_count {
+        let row: Row = db[0].tables[ti].rows[r]
+        let mut rl: i32 = 0
+        let rec: ptr<u8> = rec_alloc(row.cells, db[0].tables[ti].col_count, &rl)
+        let mut ir: i32 = 0
+        if db[0].tables[ti].wr == 1 {
+            let mut key: array<u8, 4096> = []
+            let klen: i32 = wr_pk_key(db, ti, row, key, WMAX_KEY)
+            ir = w_insert(nf, rp, key, klen, rec, rl)
+        } else {
+            ir = btree_insert(nf, rp, row.rowid, rec, rl)
+        }
+        if ir < 0 {
+            return 1
+        }
+        rp = ir
+        r = r + 1
+    }
+    let saved: i32 = db[0].tables[ti].rootpage
+    db[0].tables[ti].rootpage = rp
+    let mut sl: i32 = 0
+    let srec: ptr<u8> = schema_record_alloc(db, ti, &sl)
+    db[0].tables[ti].rootpage = saved
+    if sl < 0 {
+        mem_free(srec as ptr<void>)
+        return 1
+    }
+    let sr: i32 = btree_insert(nf, 1, seqp[0], srec, sl)
+    mem_free(srec as ptr<void>)
+    if sr < 0 {
+        return 1
+    }
+    seqp[0] = seqp[0] + 1
+    # the indexes its UNIQUE / PRIMARY KEY constraints made follow
+    # the table directly, as when sqlite re-runs the CREATE TABLE
+    let mut ci: i32 = 0
+    while with_idx == 1 and ci < db[0].index_count {
+        if db[0].indexes[ci].schema == SCHEMA_MAIN and db[0].indexes[ci].temp == 0 and db[0].indexes[ci].origin != 0 and buf_eq_ci(db[0].indexes[ci].table.b, db[0].tables[ti].name.b) == 1 {
+            if vacuum_write_index(db, nf, ci, seqp) != 0 {
+                return 1
+            }
+        }
+        ci = ci + 1
+    }
+    return 0
+}
+
+function vacuum_write_all(db: ptr<Database>, nf: ptr<DbFile>, keep_order: i32) -> i32 {
     let mut seq: i64 = 1
+    if keep_order == 1 {
+        # every table, index, view and trigger in catalog rowid order
+        let mut lastr: i64 = 0
+        while true {
+            let mut best: i64 = 0
+            let mut bk: i32 = 0
+            let mut bi: i32 = 0 - 1
+            let mut k: i32 = 0
+            while k < db[0].temp_start {
+                if db[0].tables[k].schema == SCHEMA_MAIN and db[0].tables[k].temp == 0 and db[0].tables[k].schema_rowid > lastr and (bi < 0 or db[0].tables[k].schema_rowid < best) {
+                    best = db[0].tables[k].schema_rowid
+                    bk = 0
+                    bi = k
+                }
+                k = k + 1
+            }
+            k = 0
+            while k < db[0].index_count {
+                if db[0].indexes[k].schema == SCHEMA_MAIN and db[0].indexes[k].temp == 0 and db[0].indexes[k].schema_rowid > lastr and (bi < 0 or db[0].indexes[k].schema_rowid < best) {
+                    best = db[0].indexes[k].schema_rowid
+                    bk = 1
+                    bi = k
+                }
+                k = k + 1
+            }
+            k = 0
+            while k < db[0].view_count {
+                if db[0].views[k].schema == SCHEMA_MAIN and db[0].views[k].temp == 0 and db[0].views[k].schema_rowid > lastr and (bi < 0 or db[0].views[k].schema_rowid < best) {
+                    best = db[0].views[k].schema_rowid
+                    bk = 2
+                    bi = k
+                }
+                k = k + 1
+            }
+            k = 0
+            while k < db[0].trigger_count {
+                if db[0].triggers[k].schema == SCHEMA_MAIN and db[0].triggers[k].temp == 0 and db[0].triggers[k].schema_rowid > lastr and (bi < 0 or db[0].triggers[k].schema_rowid < best) {
+                    best = db[0].triggers[k].schema_rowid
+                    bk = 3
+                    bi = k
+                }
+                k = k + 1
+            }
+            if bi < 0 {
+                break
+            }
+            let mut wr: i32 = 0
+            if bk == 0 {
+                wr = vacuum_write_table(db, nf, bi, &seq, 0)
+            } elif bk == 1 {
+                wr = vacuum_write_index(db, nf, bi, &seq)
+            } elif bk == 2 {
+                wr = vacuum_write_view(db, nf, bi, &seq)
+            } else {
+                wr = vacuum_write_trigger(db, nf, bi, &seq)
+            }
+            if wr != 0 {
+                return 1
+            }
+            lastr = best
+        }
+        if stat1_write_record(db, nf, seq) != 0 {
+            return 1
+        }
+        hdr_write(nf)
+        return 0
+    }
     # tables: fresh root page, rows, then the catalog row
     let mut ti: i32 = 0
     while ti < db[0].temp_start {
         if db[0].tables[ti].schema == SCHEMA_MAIN and db[0].tables[ti].temp == 0 {
-            # a root split during the row burst returns the NEW root page
-            # (the old page keeps only its lower half); re-point rp so every
-            # subsequent insert goes into the real root and the catalog
-            # record below records the final root — otherwise the split
-            # pages leak as "never used" and the catalog tree points at a
-            # truncated table
-            let mut rp: i32 = pager_alloc(nf)
-            let mut r: i32 = 0
-            while r < db[0].tables[ti].row_count {
-                let row: Row = db[0].tables[ti].rows[r]
-                let mut rl: i32 = 0
-                let rec: ptr<u8> = rec_alloc(row.cells, db[0].tables[ti].col_count, &rl)
-                let mut ir: i32 = 0
-                if db[0].tables[ti].wr == 1 {
-                    let mut key: array<u8, 4096> = []
-                    let klen: i32 = wr_pk_key(db, ti, row, key, WMAX_KEY)
-                    ir = w_insert(nf, rp, key, klen, rec, rl)
-                } else {
-                    ir = btree_insert(nf, rp, row.rowid, rec, rl)
-                }
-                if ir < 0 {
-                    return 1
-                }
-                rp = ir
-                r = r + 1
-            }
-            let saved: i32 = db[0].tables[ti].rootpage
-            db[0].tables[ti].rootpage = rp
-            let mut sl: i32 = 0
-            let srec: ptr<u8> = schema_record_alloc(db, ti, &sl)
-            db[0].tables[ti].rootpage = saved
-            if sl < 0 {
-                mem_free(srec as ptr<void>)
+            if vacuum_write_table(db, nf, ti, &seq, 1) != 0 {
                 return 1
-            }
-            let sr: i32 = btree_insert(nf, 1, seq, srec, sl)
-            mem_free(srec as ptr<void>)
-            if sr < 0 {
-                return 1
-            }
-            seq = seq + 1
-            # the indexes its UNIQUE / PRIMARY KEY constraints made follow
-            # the table directly, as when sqlite re-runs the CREATE TABLE
-            let mut ci: i32 = 0
-            while ci < db[0].index_count {
-                if db[0].indexes[ci].schema == SCHEMA_MAIN and db[0].indexes[ci].temp == 0 and db[0].indexes[ci].origin != 0 and buf_eq_ci(db[0].indexes[ci].table.b, db[0].tables[ti].name.b) == 1 {
-                    if vacuum_write_index(db, nf, ci, &seq) != 0 {
-                        return 1
-                    }
-                }
-                ci = ci + 1
             }
         }
         ti = ti + 1
@@ -1417,14 +1531,10 @@ function reindex_one(db: ptr<Database>, ii: i32) -> i32 {
     # so the catalog update below records the real root and the split pages
     # don't dangle as unreferenced ("Page N: never used")
     let mut newroot: i32 = pager_alloc(f)
+    idx_init_root(f, newroot)
     let mut r: i32 = 0
     while r < db[0].tables[tti].row_count {
-        # key buffer sized for the worst-case index entry (an entry must fit
-        # one page; the order-preserving text encoding can double a value's
-        # length)
-        let mut key: array<u8, 4096> = []
-        let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r], key, 4096)
-        let ir: i32 = idx_insert(f, newroot, key, klen)
+        let ir: i32 = idx_tree_insert(db, f, ii, newroot, db[0].tables[tti].rows[r])
         if ir < 0 {
             db_set_err(db, "index write failed")
             return 1
@@ -1618,15 +1728,6 @@ function update_schema_rootpage(db: ptr<Database>, ti: i32) -> i32 {
 # register the index with the row's root page. origin is derived from the
 # name + column match, exactly like sqlite does when it re-parses the schema.
 function load_index(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid: i64, schema: i32, nv: i32) -> i32 {
-    # index b-trees use flow's own entry encoding. A file last written by
-    # sqlite3 (library version at header offset 96 is nonzero) holds indexes
-    # in sqlite's record format, which this engine cannot read or maintain:
-    # refuse the file instead of answering lookups from pages it misreads.
-    let hpg: ptr<u8> = pager_get(file, 1)
-    if hpg[96] != 0 or hpg[97] != 0 or hpg[98] != 0 or hpg[99] != 0 {
-        db_set_err(db, "unsupported file format: index written by sqlite3")
-        return 1
-    }
     # sqlite_autoindex_* row: the table's CREATE text already declared this
     # index (load mode registers it without a root page). Adopt the row's
     # root page and catalog rowid. The sql column is NULL in files written
@@ -5050,28 +5151,116 @@ function idx_cols_have_null(db: ptr<Database>, ii: i32, row: Row) -> i32 {
     return 0
 }
 
-# encode the index columns of a row (no rowid suffix)
-function idx_cols_key(db: ptr<Database>, ii: i32, row: Row, dst: ptr<u8>, cap: i32) -> i32 {
-    let mut pos: i32 = 0
-    let mut j: i32 = 0
-    while j < db[0].indexes[ii].col_count {
-        let ci: i32 = db[0].indexes[ii].cols[j]
-        pos = ikey_put_value(dst, cap, pos, row.cells[ci])
-        j = j + 1
+# the table an index is on: its own schema first, then any schema
+function idx_table(db: ptr<Database>, ii: i32) -> i32 {
+    let ti: i32 = find_table_sc(db, db[0].indexes[ii].table.b, db[0].indexes[ii].schema)
+    if ti >= 0 {
+        return ti
     }
-    return pos
+    return find_table(db, db[0].indexes[ii].table.b)
 }
 
-# encode a row's full index entry key: index columns + rowid suffix (or the
-# PRIMARY KEY key suffix on a WITHOUT ROWID table — SQLite appends the pk
-# columns to every index entry of a WR table, in place of the rowid)
-function idx_entry_key(db: ptr<Database>, ii: i32, row: Row, dst: ptr<u8>, cap: i32) -> i32 {
-    let pos: i32 = idx_cols_key(db, ii, row, dst, cap)
-    let ti: i32 = find_table(db, db[0].indexes[ii].table.b)
+# The collating sequence of each field of index ii's entries: the declared
+# collation of every index column, then of every PRIMARY KEY column on a
+# WITHOUT ROWID table. The trailing rowid compares as BINARY. Heap array,
+# freed by the caller.
+function idx_colls(db: ptr<Database>, ii: i32, n_out: ptr<i32>) -> ptr<i32> {
+    let ti: i32 = idx_table(db, ii)
+    let nc: i32 = db[0].indexes[ii].col_count
+    let mut extra: i32 = 0
     if ti >= 0 and db[0].tables[ti].wr == 1 {
-        return wr_pk_key(db, ti, row, dst, cap)
+        extra = db[0].tables[ti].pk_count
     }
-    return ikey_put_int(dst, cap, pos, row.rowid)
+    let mut cs: ptr<i32> = i32arr_alloc(nc + extra + 1)
+    let mut j: i32 = 0
+    while j < nc {
+        cs[j] = COLL_BINARY
+        if ti >= 0 {
+            cs[j] = db[0].tables[ti].cols[db[0].indexes[ii].cols[j]].coll
+        }
+        j = j + 1
+    }
+    j = 0
+    while j < extra {
+        cs[nc + j] = db[0].tables[ti].cols[db[0].tables[ti].pk_cols[j]].coll
+        j = j + 1
+    }
+    n_out[0] = nc + extra
+    return cs
+}
+
+# A row's index entry as a sqlite record: the index column values, then the
+# rowid (on a WITHOUT ROWID table, then the PRIMARY KEY column values).
+# with_tail = 0 stops after the index columns, which gives the record to
+# seek with when looking for entries that share those values. Heap buffer,
+# freed by the caller.
+function idx_rec(db: ptr<Database>, ii: i32, row: Row, with_tail: i32, len_out: ptr<i32>) -> ptr<u8> {
+    let ti: i32 = idx_table(db, ii)
+    let nc: i32 = db[0].indexes[ii].col_count
+    let mut tail: i32 = 0
+    let mut wr: i32 = 0
+    if ti >= 0 and db[0].tables[ti].wr == 1 {
+        wr = 1
+    }
+    if with_tail == 1 {
+        tail = 1
+        if wr == 1 {
+            tail = db[0].tables[ti].pk_count
+        }
+    }
+    let mut vals: ptr<Value> = valarr_alloc(nc + tail + 1)
+    let mut j: i32 = 0
+    while j < nc {
+        vals[j] = row.cells[db[0].indexes[ii].cols[j]]
+        j = j + 1
+    }
+    if with_tail == 1 {
+        if wr == 1 {
+            j = 0
+            while j < tail {
+                vals[nc + j] = row.cells[db[0].tables[ti].pk_cols[j]]
+                j = j + 1
+            }
+        } else {
+            vals[nc] = v_int(row.rowid)
+        }
+    }
+    let sz: i32 = record_size(vals, nc + tail)
+    let mut buf: ptr<u8> = malloc((sz as i64) + 16) as ptr<u8>
+    len_out[0] = record_encode(vals, nc + tail, buf, sz)
+    mem_free(vals as ptr<void>)
+    return buf
+}
+
+# add row's entry to index ii's tree at root in file f; returns the root, or
+# -1 on failure
+function idx_tree_insert(db: ptr<Database>, f: ptr<DbFile>, ii: i32, root: i32, row: Row) -> i32 {
+    let mut ncs: i32 = 0
+    let cs: ptr<i32> = idx_colls(db, ii, &ncs)
+    let mut klen: i32 = 0
+    let key: ptr<u8> = idx_rec(db, ii, row, 1, &klen)
+    let r: i32 = idx_insert(f, root, key, klen, cs, ncs)
+    mem_free(key as ptr<void>)
+    mem_free(cs as ptr<void>)
+    return r
+}
+
+# does index ii hold an entry whose index columns equal row's, under the
+# index's collations?
+function idx_tree_has(db: ptr<Database>, f: ptr<DbFile>, ii: i32, row: Row) -> i32 {
+    let mut ncs: i32 = 0
+    let cs: ptr<i32> = idx_colls(db, ii, &ncs)
+    let mut plen: i32 = 0
+    let pref: ptr<u8> = idx_rec(db, ii, row, 0, &plen)
+    let mut cur: IdxCursor = IdxCursor { stk: [], depth: 0 }
+    idx_seek(f, db[0].indexes[ii].rootpage, pref, plen, cs, ncs, &cur)
+    let mut hit: i32 = 0
+    if idx_cur_valid(&cur) == 1 {
+        hit = idx_cur_has_prefix(f, &cur, pref, plen, cs, ncs)
+    }
+    mem_free(pref as ptr<void>)
+    mem_free(cs as ptr<void>)
+    return hit
 }
 
 # "UNIQUE constraint failed: t.a, t.b" for a WITHOUT ROWID PRIMARY KEY
@@ -5118,28 +5307,15 @@ function idx_maintain_insert(db: ptr<Database>, ti: i32, ii: i32, row: Row) -> i
         return 0
     }
     let mut f: ptr<DbFile> = db_schema_file(db, db[0].indexes[ii].schema)
-    # key buffer sized for the worst-case index entry (an entry must fit one
-    # page; the order-preserving text encoding can double a value's length)
-    let mut key: array<u8, 4096> = []
-    let klen: i32 = idx_entry_key(db, ii, row, key, 4096)
     # unique constraint: no existing entry with the same index-column values
     if db[0].indexes[ii].unique == 1 and idx_cols_have_null(db, ii, row) == 0 {
-        let mut pref: array<u8, 4096> = []
-        let plen: i32 = idx_cols_key(db, ii, row, pref, 4096)
-        let mut cur: IdxCursor = IdxCursor { stk: [], depth: 0 }
-        idx_seek(f, db[0].indexes[ii].rootpage, pref, plen, &cur)
-        if idx_cur_valid(&cur) == 1 {
-            let mut ek: array<u8, 4096> = []
-            let mut elen: i32 = 0
-            idx_cur_key(f, &cur, ek, 700, &elen)
-            if ikey_prefix(ek, elen, pref, plen) == 1 {
-                idx_unique_err(db, ti, ii)
-                return 1
-            }
+        if idx_tree_has(db, f, ii, row) == 1 {
+            idx_unique_err(db, ti, ii)
+            return 1
         }
     }
     let oldroot: i32 = db[0].indexes[ii].rootpage
-    let nr: i32 = idx_insert(f, oldroot, key, klen)
+    let nr: i32 = idx_tree_insert(db, f, ii, oldroot, row)
     if nr < 0 {
         db_set_err(db, "index write failed")
         return 1
@@ -5160,11 +5336,13 @@ function idx_maintain_delete(db: ptr<Database>, ii: i32, row: Row) {
         return
     }
     let mut f: ptr<DbFile> = db_schema_file(db, db[0].indexes[ii].schema)
-    # key buffer sized for the worst-case index entry (an entry must fit one
-    # page; the order-preserving text encoding can double a value's length)
-    let mut key: array<u8, 4096> = []
-    let klen: i32 = idx_entry_key(db, ii, row, key, 4096)
-    idx_delete(f, db[0].indexes[ii].rootpage, key, klen)
+    let mut ncs: i32 = 0
+    let cs: ptr<i32> = idx_colls(db, ii, &ncs)
+    let mut klen: i32 = 0
+    let key: ptr<u8> = idx_rec(db, ii, row, 1, &klen)
+    idx_delete(f, db[0].indexes[ii].rootpage, key, klen, cs, ncs)
+    mem_free(key as ptr<void>)
+    mem_free(cs as ptr<void>)
 }
 
 # CREATE [UNIQUE] [TEMP] INDEX [IF NOT EXISTS] name ON table (col, ...)
@@ -5321,6 +5499,7 @@ function index_create_resolved(db: ptr<Database>, name: NameBuf, table: NameBuf,
         let mut f: ptr<DbFile> = db_schema_file(db, db[0].tables[ti].schema)
         let mut sp: ptr<i64> = db_schema_seq(db, db[0].tables[ti].schema)
         let rp: i32 = pager_alloc(f)
+        idx_init_root(f, rp)
         db[0].indexes[ii].rootpage = rp
         db[0].indexes[ii].schema_rowid = sp[0]
         let mut sl: i32 = 0
@@ -5444,12 +5623,21 @@ function idx_cols_equal(db: ptr<Database>, ii: i32, a: Row, b: Row) -> i32 {
     let mut j: i32 = 0
     while j < db[0].indexes[ii].col_count {
         let ci: i32 = db[0].indexes[ii].cols[j]
-        if v_compare(a.cells[ci], b.cells[ci]) != 0 {
+        if v_compare_coll(a.cells[ci], b.cells[ci], idx_col_coll(db, ii, j)) != 0 {
             return 0
         }
         j = j + 1
     }
     return 1
+}
+
+# declared collation of index ii's j-th column
+function idx_col_coll(db: ptr<Database>, ii: i32, j: i32) -> i32 {
+    let ti: i32 = idx_table(db, ii)
+    if ti < 0 {
+        return COLL_BINARY
+    }
+    return db[0].tables[ti].cols[db[0].indexes[ii].cols[j]].coll
 }
 
 # find any existing row that conflicts with the candidate (rowid collision or
@@ -5532,24 +5720,15 @@ function find_conflict(db: ptr<Database>, ti: i32, row: Row, ckind: ptr<i32>, ci
                 # b-tree point lookup on the index columns (same probe as
                 # idx_maintain_insert); on a hit, scan for the row index
                 let mut f2: ptr<DbFile> = db_schema_file(db, db[0].indexes[ki].schema)
-                let mut pref: array<u8, 4096> = []
-                let plen: i32 = idx_cols_key(db, ki, row, pref, 4096)
-                let mut cur: IdxCursor = IdxCursor { stk: [], depth: 0 }
-                idx_seek(f2, db[0].indexes[ki].rootpage, pref, plen, &cur)
-                if idx_cur_valid(&cur) == 1 {
-                    let mut ek: array<u8, 4096> = []
-                    let mut elen: i32 = 0
-                    idx_cur_key(f2, &cur, ek, 4096, &elen)
-                    if ikey_prefix(ek, elen, pref, plen) == 1 {
-                        let mut r3: i32 = 0
-                        while r3 < db[0].tables[ti].row_count {
-                            if idx_cols_equal(db, ki, row, db[0].tables[ti].rows[r3]) == 1 {
-                                ckind[0] = 1
-                                cii[0] = ki
-                                return r3
-                            }
-                            r3 = r3 + 1
+                if idx_tree_has(db, f2, ki, row) == 1 {
+                    let mut r3: i32 = 0
+                    while r3 < db[0].tables[ti].row_count {
+                        if idx_cols_equal(db, ki, row, db[0].tables[ti].rows[r3]) == 1 {
+                            ckind[0] = 1
+                            cii[0] = ki
+                            return r3
                         }
+                        r3 = r3 + 1
                     }
                 }
             }
@@ -12908,28 +13087,38 @@ function idx_restrict(db: ptr<Database>, p: ptr<Parser>, sel: SelectStmt, ti: i3
     if kv.t == TYPE_NULL {
         return   # col = NULL never matches (the full scan agrees)
     }
-    let mut pref: array<u8, 4096> = []
-    let plen: i32 = ikey_put_value(pref, 4096, 0, kv)
+    # the one-field record to seek with
+    let mut kvs: ptr<Value> = valarr_alloc(2)
+    kvs[0] = kv
+    let psz: i32 = record_size(kvs, 1)
+    let mut pref: ptr<u8> = malloc((psz as i64) + 16) as ptr<u8>
+    let plen: i32 = record_encode(kvs, 1, pref, psz)
+    mem_free(kvs as ptr<void>)
+    let mut ncs: i32 = 0
+    let cs: ptr<i32> = idx_colls(db, ii, &ncs)
     # walk the index from the first entry >= pref, collecting the rowids of
-    # entries that start with pref (equal key values, ordered by rowid)
+    # entries whose first field equals it (ordered by rowid)
     let mut f: ptr<DbFile> = db_schema_file(db, db[0].indexes[ii].schema)
     let mut cur: IdxCursor = IdxCursor { stk: [], depth: 0 }
-    idx_seek(f, db[0].indexes[ii].rootpage, pref, plen, &cur)
+    idx_seek(f, db[0].indexes[ii].rootpage, pref, plen, cs, ncs, &cur)
     let mut rids: ptr<i64> = null
     let mut rids_cap: i32 = 0
     let mut nrids: i32 = 0
     while idx_cur_valid(&cur) == 1 {
-        let mut ek: array<u8, 4096> = []
         let mut elen: i32 = 0
-        idx_cur_key(f, &cur, ek, 4096, &elen)
-        if elen < plen or ikey_prefix(ek, elen, pref, plen) == 0 {
+        let ek: ptr<u8> = idx_cur_payload(f, &cur, &elen)
+        if idx_rec_prefix_eq(ek, elen, pref, plen, cs, ncs) == 0 {
+            mem_free(ek as ptr<void>)
             break
         }
         i64arr_grow(&rids, &rids_cap, nrids + 1)
-        rids[nrids] = ikey_rowid_of_entry(ek, elen)
+        rids[nrids] = idx_rec_rowid(ek, elen)
         nrids = nrids + 1
-        idx_next(&db[0].file, &cur)
+        mem_free(ek as ptr<void>)
+        idx_next(f, &cur)
     }
+    mem_free(pref as ptr<void>)
+    mem_free(cs as ptr<void>)
     # map rowids -> row indices (rows are sorted by rowid: binary search) and
     # re-verify the WHERE clause on each candidate
     let mut c2: i32 = 0
@@ -14474,6 +14663,29 @@ function integrity_walk(db: ptr<Database>, f: ptr<DbFile>, root: i32, seen: ptr<
             # next cell read (the cached pointer is only valid until the next
             # pager_get that loads a different page)
             pg = pager_get(f, root)
+            if typ == 2 {
+                # an interior index cell is an entry too: [child][varint
+                # payload size][local payload][overflow page]
+                let mut ipl: u64 = 0
+                let ipv: i32 = get_varint(pg + cptr + 4, &ipl)
+                let ipn: i32 = ipl as i32
+                let iloc: i32 = idx_cell_local(f, ipn)
+                if cptr + 4 + ipv + iloc > PAGE_SIZE {
+                    integrity_err(root, "cell payload out of range", res, nerr, mx)
+                } elif iloc < ipn {
+                    let mut iov: i32 = rd32(pg, cptr + 4 + ipv + iloc)
+                    while iov >= 2 and iov <= f[0].page_count and nerr[0] < mx {
+                        if seen[iov] == 1 {
+                            integrity_err(iov, "multiple references", res, nerr, mx)
+                            break
+                        }
+                        seen[iov] = 1
+                        let mut iopg: ptr<u8> = pager_get(f, iov)
+                        iov = rd32(iopg, 0)
+                    }
+                    pg = pager_get(f, root)
+                }
+            }
         } else {
             # leaf cell: table pages [varint payload_len][varint rowid][local
             # payload][4-byte overflow ptr], index pages [varint payload_len]
@@ -14491,7 +14703,10 @@ function integrity_walk(db: ptr<Database>, f: ptr<DbFile>, root: i32, seen: ptr<
                 end = end + (pv2 as i64)
             }
             let pln: i32 = plen as i32
-            let local: i32 = ovf_local(pln)
+            let mut local: i32 = ovf_local(pln)
+            if typ == 10 {
+                local = idx_cell_local(f, pln)
+            }
             end = end + (local as i64)
             if pv < 1 or end > (PAGE_SIZE as i64) {
                 integrity_err(root, "cell payload out of range", res, nerr, mx)
@@ -18709,6 +18924,8 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
             if db[0].txn == 1 {
                 db_set_err(db, "cannot start a transaction within a transaction")
                 rc = 1
+            } elif db_rewrite_main(db) != 0 {
+                rc = 1
             } else {
                 txn_begin_all(db)
                 db[0].txn = 1
@@ -18846,7 +19063,15 @@ function db_run_loop(db: ptr<Database>, p: ptr<Parser>, sql: string, res: ptr<Re
                     qonly_block = 1
                 }
             }
-            if qonly_block == 1 {
+            let mut rewrite_fail: i32 = 0
+            if is_write == 1 and qonly_block == 0 and db[0].txn == 0 {
+                if db_rewrite_main(db) != 0 {
+                    rewrite_fail = 1
+                }
+            }
+            if rewrite_fail == 1 {
+                rc = 1
+            } elif qonly_block == 1 {
                 db_set_err(db, "attempt to write a readonly database")
                 rc = 1
             } elif is_write == 1 and db[0].txn == 1 {
