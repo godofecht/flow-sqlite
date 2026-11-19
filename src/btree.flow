@@ -1012,10 +1012,63 @@ export function btree_insert(db: ptr<DbFile>, root: i32, rowid: i64, rec: ptr<u8
 }
 
 # ============================================================================
-# Delete (leaf-only; no rebalance)
+# Delete (no rebalance; a leaf that loses its last cell is unlinked and freed)
 # ============================================================================
 
+# pp[lvl] is a non-root leaf that just lost its last cell. sqlite reports an
+# empty non-root page as malformed, so the leaf is cut out of its parent and
+# released. A non-root parent left with a single child is replaced by that
+# child in the grandparent. A root left with one child keeps it. A root whose
+# only leaf empties becomes an empty leaf itself.
+function unlink_empty_leaf(db: ptr<DbFile>, pp: ptr<i32>, pc: ptr<i32>, lvl: i32) {
+    let x: i32 = pp[lvl]
+    let p: i32 = pp[lvl - 1]
+    let j: i32 = pc[lvl - 1]
+    let pg: ptr<u8> = pager_get(db, p)
+    let off: i32 = b_off(p)
+    let np: i32 = b_count(pg, off)
+    if np == 0 {
+        pg[off] = TYPE_LEAF_TABLE
+        pg[off + 1] = 0
+        pg[off + 2] = 0
+        pg[off + 7] = 0
+        b_set_count(pg, off, 0)
+        b_set_content(pg, off, PAGE_SIZE)
+        pager_dirty(db, p)
+        pager_free(db, x)
+        return
+    }
+    let mut lone: i32 = 0
+    if j < np {
+        remove_cell(pg, off, 12, j, np)
+    } else {
+        let nr: i32 = rd32(pg, b_ptr(pg, off, 12, np - 1))
+        remove_cell(pg, off, 12, np - 1, np)
+        b_set_right(pg, off, nr)
+    }
+    pager_dirty(db, p)
+    if np == 1 and lvl >= 2 {
+        lone = b_right(pg, off)
+        let g: i32 = pp[lvl - 2]
+        let gj: i32 = pc[lvl - 2]
+        let gpg: ptr<u8> = pager_get(db, g)
+        let goff: i32 = b_off(g)
+        let gn: i32 = b_count(gpg, goff)
+        if gj < gn {
+            wr32(gpg, b_ptr(gpg, goff, 12, gj), lone)
+        } else {
+            b_set_right(gpg, goff, lone)
+        }
+        pager_dirty(db, g)
+        pager_free(db, p)
+    }
+    pager_free(db, x)
+}
+
 export function btree_delete(db: ptr<DbFile>, root: i32, rowid: i64) -> i32 {
+    let mut pp: array<i32, 24> = []
+    let mut pc: array<i32, 24> = []
+    let mut lvl: i32 = 0
     let mut pageno: i32 = root
     while true {
         let mut pg: ptr<u8> = pager_get(db, pageno)
@@ -1037,9 +1090,14 @@ export function btree_delete(db: ptr<DbFile>, root: i32, rowid: i64) -> i32 {
             }
             if child < 0 {
                 child = b_right(pg, off)
+                k = n
             }
+            pp[lvl] = pageno
+            pc[lvl] = k
+            lvl = lvl + 1
             pageno = child
         } else {
+            pp[lvl] = pageno
             let hs: i32 = 8
             let n: i32 = b_count(pg, off)
             let mut k: i32 = -1
@@ -1071,6 +1129,9 @@ export function btree_delete(db: ptr<DbFile>, root: i32, rowid: i64) -> i32 {
             }
             remove_cell(pg, off, hs, k, n)
             pager_dirty(db, pageno)
+            if n == 1 and lvl > 0 {
+                unlink_empty_leaf(db, pp, pc, lvl)
+            }
             return 0
         }
     }
