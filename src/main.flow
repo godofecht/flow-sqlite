@@ -1376,6 +1376,58 @@ function main() -> i32 {
     db_exec(dbp, "DROP TABLE m43src;")
     pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_sequence WHERE name LIKE 'm43%'", 0, "DROP removes every m43 seq row")
     total = total + 1
+    # ---- sqlite_schema.sql fidelity (issue #6) ----
+    # (expected values taken from sqlite3 3.51.0 running the same statements)
+    db_exec(dbp, "CREATE TABLE IF NOT EXISTS main.m44a(a INTEGER PRIMARY KEY, b TEXT UNIQUE);")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44a'", "CREATE TABLE m44a(a INTEGER PRIMARY KEY, b TEXT UNIQUE)", "IF NOT EXISTS and schema qualifier are not stored")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE name='sqlite_autoindex_m44a_1' AND sql IS NULL", 1, "constraint index row has NULL sql")
+    total = total + 1
+    db_exec(dbp, "create   table  m44b ( x  ,  y );")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44b'", "CREATE TABLE m44b ( x  ,  y )", "leading keywords are normalized, the rest is kept")
+    total = total + 1
+    db_exec(dbp, "CREATE UNIQUE INDEX IF NOT EXISTS main.m44i ON m44b ( x , y );")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44i'", "CREATE UNIQUE INDEX m44i ON m44b ( x , y )", "CREATE INDEX text is canonical")
+    total = total + 1
+    db_exec(dbp, "CREATE VIEW IF NOT EXISTS main.m44v AS   SELECT x FROM m44b;")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44v'", "CREATE VIEW m44v AS   SELECT x FROM m44b", "CREATE VIEW text is canonical")
+    total = total + 1
+    db_exec(dbp, "CREATE TRIGGER IF NOT EXISTS main.m44t AFTER INSERT ON m44b BEGIN SELECT 1; END;")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44t'", "CREATE TRIGGER m44t AFTER INSERT ON m44b BEGIN SELECT 1; END", "CREATE TRIGGER text is canonical")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT (SELECT rowid FROM sqlite_master WHERE name='sqlite_autoindex_m44a_1') - (SELECT rowid FROM sqlite_master WHERE name='m44a')", 1, "constraint index follows its table")
+    total = total + 1
+    db_exec(dbp, "ALTER TABLE m44b RENAME TO m44c;")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44c'", "CREATE TABLE \"m44c\" ( x  ,  y )", "RENAME quotes the new table name")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44i'", "CREATE UNIQUE INDEX m44i ON \"m44c\" ( x , y )", "RENAME rewrites the index ON clause only")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44t'", "CREATE TRIGGER m44t AFTER INSERT ON \"m44c\" BEGIN SELECT 1; END", "RENAME rewrites the trigger ON clause")
+    total = total + 1
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44v'", "CREATE VIEW m44v AS   SELECT x FROM m44b", "legacy_alter_table leaves the view text")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE \"m44 q\"(\"a b\" INT, [c d], `e`);")
+    db_exec(dbp, "INSERT INTO \"m44 q\" VALUES (1, 2, 3);")
+    pass = pass + run_check(dbp, "SELECT \"a b\" + [c d] + `e` FROM \"m44 q\"", 6, "quoted identifiers resolve")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m44d AS SELECT \"a b\" AS \"select\", e FROM \"m44 q\";")
+    pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m44d'", "CREATE TABLE m44d(\"select\" INT,e)", "CTAS stores a synthesized column list")
+    total = total + 1
+    db_exec(dbp, "CREATE TABLE m44e(a UNIQUE, b NOT NULL DEFAULT 3);")
+    db_exec(dbp, "INSERT INTO m44e(a) VALUES (1);")
+    pass = pass + run_check_err(dbp, "INSERT INTO m44e(a) VALUES (1);", "typeless column UNIQUE is enforced")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT b FROM m44e", 3, "typeless column DEFAULT applies")
+    total = total + 1
+    db_exec(dbp, "DROP TRIGGER m44t;")
+    db_exec(dbp, "DROP VIEW m44v;")
+    db_exec(dbp, "DROP TABLE m44a;")
+    db_exec(dbp, "DROP TABLE m44c;")
+    db_exec(dbp, "DROP TABLE \"m44 q\";")
+    db_exec(dbp, "DROP TABLE m44d;")
+    db_exec(dbp, "DROP TABLE m44e;")
+    pass = pass + run_check(dbp, "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%m44%'", 0, "m44 objects dropped")
+    total = total + 1
     pass = pass + run_check_str(dbp, "SELECT sql FROM sqlite_master WHERE name='m9d'", "CREATE TABLE m9d(a INTEGER DEFAULT 5, b TEXT DEFAULT 'x')", "table sql text in sqlite_master")
     total = total + 1
     # ---- FOREIGN KEY enforcement (milestone 39) ----

@@ -167,12 +167,10 @@ SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_sequence';""",
     ], "SELECT id, v FROM p ORDER BY id;", "INSERT INTO p(v) VALUES ('z');"),
 ]
 
-# scenarios whose sqlite3-written file flow cannot load yet, with the reason.
-# sqlite3 rewrites a renamed table's CREATE text with a quoted name
-# (CREATE TABLE "a2"(...)); loading that text is part of issue #6.
-FLOW_CANNOT_LOAD = {
-    "rename": "sqlite3 quotes the renamed table in sqlite_schema.sql, issue #6",
-}
+# scenarios whose sqlite3-written file flow cannot load, with the reason
+# (none at present; a table with an index would belong here, see
+# tests/schema_test.py)
+FLOW_CANNOT_LOAD = {}
 
 TAIL = "\nSELECT name, seq FROM sqlite_sequence ORDER BY name;"
 

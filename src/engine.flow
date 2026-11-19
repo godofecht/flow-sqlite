@@ -378,6 +378,22 @@ function db_remove_schema(db: ptr<Database>, schema: i32) {
         r = r + 1
     }
     let nremoved: i32 = db[0].table_count - w
+    # the vacated slots still hold the old structs: either freed pointers or
+    # copies of pointers that now belong to the slots moved down. Clear them,
+    # or the next table created there writes through a stale cols pointer.
+    let mut z: i32 = w
+    while z < db[0].table_count {
+        db[0].tables[z] = Table {
+            name: NameBuf { b: [] }, temp: 0, schema: SCHEMA_ANY, col_count: 0,
+            cols: null, col_cap: 0, row_count: 0, rows: null, row_cap: 0,
+            next_rowid: 0, ainc: 0, strict: 0, rootpage: 0, schema_rowid: 0,
+            check_count: 0, checks: null, checks_cap: 0, wr: 0, pk_count: 0,
+            pk_cols: null, pk_cap: 0, fks: null, fk_cap: 0, fk_count: 0
+        }
+        db[0].tables[z].sql = null
+        db[0].tables[z].sql_len = 0
+        z = z + 1
+    }
     db[0].table_count = w
     db[0].temp_start = db[0].temp_start - nremoved
     let mut w2: i32 = 0
@@ -394,6 +410,15 @@ function db_remove_schema(db: ptr<Database>, schema: i32) {
         }
         r2 = r2 + 1
     }
+    let mut z2: i32 = w2
+    while z2 < db[0].index_count {
+        db[0].indexes[z2].cols = null
+        db[0].indexes[z2].col_cap = 0
+        db[0].indexes[z2].col_count = 0
+        db[0].indexes[z2].sql = null
+        db[0].indexes[z2].sql_len = 0
+        z2 = z2 + 1
+    }
     db[0].index_count = w2
     let mut w3: i32 = 0
     let mut r3: i32 = 0
@@ -409,6 +434,14 @@ function db_remove_schema(db: ptr<Database>, schema: i32) {
         }
         r3 = r3 + 1
     }
+    let mut z3: i32 = w3
+    while z3 < db[0].view_count {
+        db[0].views[z3].sql = null
+        db[0].views[z3].sql_len = 0
+        db[0].views[z3].body = null
+        db[0].views[z3].body_len = 0
+        z3 = z3 + 1
+    }
     db[0].view_count = w3
     let mut w4: i32 = 0
     let mut r4: i32 = 0
@@ -422,6 +455,12 @@ function db_remove_schema(db: ptr<Database>, schema: i32) {
             w4 = w4 + 1
         }
         r4 = r4 + 1
+    }
+    let mut z4: i32 = w4
+    while z4 < db[0].trigger_count {
+        db[0].triggers[z4].sql = null
+        db[0].triggers[z4].sql_len = 0
+        z4 = z4 + 1
     }
     db[0].trigger_count = w4
 }
@@ -685,6 +724,104 @@ export function exec_vacuum(db: ptr<Database>, m: ptr<MaintStmt>) -> i32 {
 # table's rows and each index's entries, allocated compactly in catalog
 # order. The in-memory rootpage fields are temporarily replaced (schema_record
 # reads them) and restored, so VACUUM INTO leaves the live database untouched.
+# VACUUM: write one index (fresh root page, an entry per table row, then its
+# catalog row at *seqp)
+function vacuum_write_index(db: ptr<Database>, nf: ptr<DbFile>, ii: i32, seqp: ptr<i64>) -> i32 {
+    # same root-split re-pointing as the table loop: idx_insert
+    # returns the new root when the index tree splits
+    let mut rp2: i32 = pager_alloc(nf)
+    let tti: i32 = find_table_sc(db, db[0].indexes[ii].table.b, SCHEMA_MAIN)
+    if tti >= 0 {
+        let mut r2: i32 = 0
+        while r2 < db[0].tables[tti].row_count {
+            # key buffer sized for the worst-case index entry (an
+            # entry must fit one page; the order-preserving text
+            # encoding can double a value's length)
+            let mut key: array<u8, 4096> = []
+            let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r2], key, 4096)
+            let ir2: i32 = idx_insert(nf, rp2, key, klen)
+            if ir2 < 0 {
+                return 1
+            }
+            rp2 = ir2
+            r2 = r2 + 1
+        }
+    }
+    let saved2: i32 = db[0].indexes[ii].rootpage
+    db[0].indexes[ii].rootpage = rp2
+    let mut sl2: i32 = 0
+    let srec2: ptr<u8> = index_schema_record_alloc(db, ii, &sl2)
+    db[0].indexes[ii].rootpage = saved2
+    if sl2 < 0 {
+        mem_free(srec2 as ptr<void>)
+        return 1
+    }
+    let sr2: i32 = btree_insert(nf, 1, seqp[0], srec2, sl2)
+    mem_free(srec2 as ptr<void>)
+    if sr2 < 0 {
+        return 1
+    }
+    seqp[0] = seqp[0] + 1
+    return 0
+}
+
+# VACUUM: write one view's catalog row at *seqp
+function vacuum_write_view(db: ptr<Database>, nf: ptr<DbFile>, vi: i32, seqp: ptr<i64>) -> i32 {
+    let mut sv: ptr<Value> = valarr_alloc(5)
+    let mut vb: array<u8, 8> = []
+    buf_set_str(vb, 7, "view")
+    sv[0] = v_text(vb, 0, 4)
+    let nlen: i32 = buf_len(db[0].views[vi].name.b)
+    sv[1] = v_text(db[0].views[vi].name.b, 0, nlen)
+    sv[2] = v_text(db[0].views[vi].name.b, 0, nlen)
+    sv[3] = v_int(0)
+    let slen: i32 = db[0].views[vi].sql_len
+    sv[4] = v_text(db[0].views[vi].sql, 0, slen)
+    let mut sl3: i32 = 0
+    let srec3: ptr<u8> = rec_alloc(sv, 5, &sl3)
+    mem_free(sv as ptr<void>)
+    if sl3 < 0 {
+        mem_free(srec3 as ptr<void>)
+        return 1
+    }
+    if btree_insert(nf, 1, seqp[0], srec3, sl3) < 0 {
+        mem_free(srec3 as ptr<void>)
+        return 1
+    }
+    mem_free(srec3 as ptr<void>)
+    seqp[0] = seqp[0] + 1
+    return 0
+}
+
+# VACUUM: write one trigger's catalog row at *seqp
+function vacuum_write_trigger(db: ptr<Database>, nf: ptr<DbFile>, gi: i32, seqp: ptr<i64>) -> i32 {
+    let mut sv2: ptr<Value> = valarr_alloc(5)
+    let mut tg: array<u8, 8> = []
+    buf_set_str(tg, 7, "trigger")
+    sv2[0] = v_text(tg, 0, 7)
+    let nlen2: i32 = buf_len(db[0].triggers[gi].name.b)
+    sv2[1] = v_text(db[0].triggers[gi].name.b, 0, nlen2)
+    let tlen2: i32 = buf_len(db[0].triggers[gi].tbl_name.b)
+    sv2[2] = v_text(db[0].triggers[gi].tbl_name.b, 0, tlen2)
+    sv2[3] = v_int(0)
+    let slen2: i32 = db[0].triggers[gi].sql_len
+    sv2[4] = v_text(db[0].triggers[gi].sql, 0, slen2)
+    let mut sl4: i32 = 0
+    let srec4: ptr<u8> = rec_alloc(sv2, 5, &sl4)
+    mem_free(sv2 as ptr<void>)
+    if sl4 < 0 {
+        mem_free(srec4 as ptr<void>)
+        return 1
+    }
+    if btree_insert(nf, 1, seqp[0], srec4, sl4) < 0 {
+        mem_free(srec4 as ptr<void>)
+        return 1
+    }
+    mem_free(srec4 as ptr<void>)
+    seqp[0] = seqp[0] + 1
+    return 0
+}
+
 function vacuum_write_all(db: ptr<Database>, nf: ptr<DbFile>) -> i32 {
     let mut seq: i64 = 1
     # tables: fresh root page, rows, then the catalog row
@@ -732,111 +869,68 @@ function vacuum_write_all(db: ptr<Database>, nf: ptr<DbFile>) -> i32 {
                 return 1
             }
             seq = seq + 1
+            # the indexes its UNIQUE / PRIMARY KEY constraints made follow
+            # the table directly, as when sqlite re-runs the CREATE TABLE
+            let mut ci: i32 = 0
+            while ci < db[0].index_count {
+                if db[0].indexes[ci].schema == SCHEMA_MAIN and db[0].indexes[ci].temp == 0 and db[0].indexes[ci].origin != 0 and buf_eq_ci(db[0].indexes[ci].table.b, db[0].tables[ti].name.b) == 1 {
+                    if vacuum_write_index(db, nf, ci, &seq) != 0 {
+                        return 1
+                    }
+                }
+                ci = ci + 1
+            }
         }
         ti = ti + 1
     }
-    # indexes: fresh root page, entries for every row of the table
+    # explicit indexes (CREATE INDEX), in catalog order
     let mut ii: i32 = 0
     while ii < db[0].index_count {
-        if db[0].indexes[ii].schema == SCHEMA_MAIN and db[0].indexes[ii].temp == 0 {
-            # same root-split re-pointing as the table loop: idx_insert
-            # returns the new root when the index tree splits
-            let mut rp2: i32 = pager_alloc(nf)
-            let tti: i32 = find_table(db, db[0].indexes[ii].table.b)
-            if tti >= 0 {
-                let mut r2: i32 = 0
-                while r2 < db[0].tables[tti].row_count {
-                    # key buffer sized for the worst-case index entry (an
-                    # entry must fit one page; the order-preserving text
-                    # encoding can double a value's length)
-                    let mut key: array<u8, 4096> = []
-                    let klen: i32 = idx_entry_key(db, ii, db[0].tables[tti].rows[r2], key, 4096)
-                    let ir2: i32 = idx_insert(nf, rp2, key, klen)
-                    if ir2 < 0 {
-                        return 1
-                    }
-                    rp2 = ir2
-                    r2 = r2 + 1
-                }
-            }
-            let saved2: i32 = db[0].indexes[ii].rootpage
-            db[0].indexes[ii].rootpage = rp2
-            let mut sl2: i32 = 0
-            let srec2: ptr<u8> = index_schema_record_alloc(db, ii, &sl2)
-            db[0].indexes[ii].rootpage = saved2
-            if sl2 < 0 {
-                mem_free(srec2 as ptr<void>)
+        if db[0].indexes[ii].schema == SCHEMA_MAIN and db[0].indexes[ii].temp == 0 and db[0].indexes[ii].origin == 0 {
+            if vacuum_write_index(db, nf, ii, &seq) != 0 {
                 return 1
             }
-            let sr2: i32 = btree_insert(nf, 1, seq, srec2, sl2)
-            mem_free(srec2 as ptr<void>)
-            if sr2 < 0 {
-                return 1
-            }
-            seq = seq + 1
         }
         ii = ii + 1
     }
-    # views: ["view", name, name, 0, sql]
-    let mut vi: i32 = 0
-    while vi < db[0].view_count {
-        if db[0].views[vi].schema == SCHEMA_MAIN and db[0].views[vi].temp == 0 {
-            let mut sv: ptr<Value> = valarr_alloc(5)
-            let mut vb: array<u8, 8> = []
-            buf_set_str(vb, 7, "view")
-            sv[0] = v_text(vb, 0, 4)
-            let nlen: i32 = buf_len(db[0].views[vi].name.b)
-            sv[1] = v_text(db[0].views[vi].name.b, 0, nlen)
-            sv[2] = v_text(db[0].views[vi].name.b, 0, nlen)
-            sv[3] = v_int(0)
-            let slen: i32 = db[0].views[vi].sql_len
-            sv[4] = v_text(db[0].views[vi].sql, 0, slen)
-            let mut sl3: i32 = 0
-            let srec3: ptr<u8> = rec_alloc(sv, 5, &sl3)
-            mem_free(sv as ptr<void>)
-            if sl3 < 0 {
-                mem_free(srec3 as ptr<void>)
-                return 1
+    # views and triggers keep their relative catalog order (sqlite copies
+    # those rows in rowid order after the tables and indexes)
+    let mut last: i64 = 0
+    while true {
+        let mut best: i64 = 0
+        let mut bk: i32 = 0
+        let mut bi: i32 = 0 - 1
+        let mut vi: i32 = 0
+        while vi < db[0].view_count {
+            if db[0].views[vi].schema == SCHEMA_MAIN and db[0].views[vi].temp == 0 and db[0].views[vi].schema_rowid > last and (bi < 0 or db[0].views[vi].schema_rowid < best) {
+                best = db[0].views[vi].schema_rowid
+                bk = 0
+                bi = vi
             }
-            if btree_insert(nf, 1, seq, srec3, sl3) < 0 {
-                mem_free(srec3 as ptr<void>)
-                return 1
-            }
-            mem_free(srec3 as ptr<void>)
-            seq = seq + 1
+            vi = vi + 1
         }
-        vi = vi + 1
-    }
-    # triggers: ["trigger", name, tbl_name, 0, sql]
-    let mut gi: i32 = 0
-    while gi < db[0].trigger_count {
-        if db[0].triggers[gi].schema == SCHEMA_MAIN and db[0].triggers[gi].temp == 0 {
-            let mut sv2: ptr<Value> = valarr_alloc(5)
-            let mut tg: array<u8, 8> = []
-            buf_set_str(tg, 7, "trigger")
-            sv2[0] = v_text(tg, 0, 7)
-            let nlen2: i32 = buf_len(db[0].triggers[gi].name.b)
-            sv2[1] = v_text(db[0].triggers[gi].name.b, 0, nlen2)
-            let tlen2: i32 = buf_len(db[0].triggers[gi].tbl_name.b)
-            sv2[2] = v_text(db[0].triggers[gi].tbl_name.b, 0, tlen2)
-            sv2[3] = v_int(0)
-            let slen2: i32 = db[0].triggers[gi].sql_len
-            sv2[4] = v_text(db[0].triggers[gi].sql, 0, slen2)
-            let mut sl4: i32 = 0
-            let srec4: ptr<u8> = rec_alloc(sv2, 5, &sl4)
-            mem_free(sv2 as ptr<void>)
-            if sl4 < 0 {
-                mem_free(srec4 as ptr<void>)
-                return 1
+        let mut gi: i32 = 0
+        while gi < db[0].trigger_count {
+            if db[0].triggers[gi].schema == SCHEMA_MAIN and db[0].triggers[gi].temp == 0 and db[0].triggers[gi].schema_rowid > last and (bi < 0 or db[0].triggers[gi].schema_rowid < best) {
+                best = db[0].triggers[gi].schema_rowid
+                bk = 1
+                bi = gi
             }
-            if btree_insert(nf, 1, seq, srec4, sl4) < 0 {
-                mem_free(srec4 as ptr<void>)
-                return 1
-            }
-            mem_free(srec4 as ptr<void>)
-            seq = seq + 1
+            gi = gi + 1
         }
-        gi = gi + 1
+        if bi < 0 {
+            break
+        }
+        if bk == 0 {
+            if vacuum_write_view(db, nf, bi, &seq) != 0 {
+                return 1
+            }
+        } else {
+            if vacuum_write_trigger(db, nf, bi, &seq) != 0 {
+                return 1
+            }
+        }
+        last = best
     }
     # the ANALYZE record, if any
     if stat1_write_record(db, nf, seq) != 0 {
@@ -1524,6 +1618,33 @@ function update_schema_rootpage(db: ptr<Database>, ti: i32) -> i32 {
 # register the index with the row's root page. origin is derived from the
 # name + column match, exactly like sqlite does when it re-parses the schema.
 function load_index(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid: i64, schema: i32, nv: i32) -> i32 {
+    # index b-trees use flow's own entry encoding. A file last written by
+    # sqlite3 (library version at header offset 96 is nonzero) holds indexes
+    # in sqlite's record format, which this engine cannot read or maintain:
+    # refuse the file instead of answering lookups from pages it misreads.
+    let hpg: ptr<u8> = pager_get(file, 1)
+    if hpg[96] != 0 or hpg[97] != 0 or hpg[98] != 0 or hpg[99] != 0 {
+        db_set_err(db, "unsupported file format: index written by sqlite3")
+        return 1
+    }
+    # sqlite_autoindex_* row: the table's CREATE text already declared this
+    # index (load mode registers it without a root page). Adopt the row's
+    # root page and catalog rowid. The sql column is NULL in files written
+    # now and CREATE UNIQUE INDEX text in files written by earlier builds.
+    if nv >= 5 and vals[1].t == TYPE_TEXT {
+        let mut inm: NameBuf = NameBuf { b: [] }
+        buf_copy(inm.b, 127, vals[1].txt, vals[1].tlen)
+        inm.b[vals[1].tlen] = 0
+        if vals[1].tlen > 127 {
+            inm.b[127] = 0
+        }
+        let pi: i32 = find_index_sc(db, inm.b, schema)
+        if pi >= 0 and db[0].indexes[pi].origin != 0 and db[0].indexes[pi].rootpage == 0 and db[0].indexes[pi].temp == 0 {
+            db[0].indexes[pi].rootpage = vals[3].i as i32
+            db[0].indexes[pi].schema_rowid = rid
+            return 0
+        }
+    }
     if nv < 5 or vals[4].t != TYPE_TEXT or vals[4].tlen < 1 {
         db_set_err(db, "malformed database schema")
         return 1
@@ -1591,10 +1712,8 @@ function index_matches_pk(db: ptr<Database>, ti: i32, colmap: ptr<i32>, ncols: i
 # indices, adopt the catalog row's root page / rowid, derive origin, and
 # register in memory — nothing is persisted (the row already exists).
 function exec_create_index_load(db: ptr<Database>, p: ptr<Parser>, c: ptr<CreateIndexStmt>, rootpage: i32, rid: i64, schema: i32) -> i32 {
-    let mut ti: i32 = find_table_sc(db, c[0].table.b, c[0].schema)
-    if ti < 0 and c[0].schema == SCHEMA_MAIN {
-        ti = find_table_sc(db, c[0].table.b, SCHEMA_TEMP)
-    }
+    # the stored text names no schema: the catalog being loaded decides it
+    let mut ti: i32 = find_table_sc(db, c[0].table.b, schema)
     if ti < 0 {
         db_set_err(db, "malformed database schema")
         return 1
@@ -1776,9 +1895,17 @@ function load_table(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
         let mut row: Row = row_alloc(ncols)
         let nv: i32 = record_decode(rec, rl, row.cells, ncols)
         mem_free(rec as ptr<void>)
-        if nv != ncols {
+        if nv < 0 or nv > ncols {
             row_free(&row)
             return 1
+        }
+        # a record shorter than the column list was written before an
+        # ALTER TABLE ADD COLUMN (sqlite does not rewrite the rows): the
+        # missing trailing columns read as their DEFAULT
+        let mut fc: i32 = nv
+        while fc < ncols {
+            row.cells[fc] = apply_affinity(default_value(db, ti, fc), db[0].tables[ti].cols[fc].aff)
+            fc = fc + 1
         }
         row.rowid = k
         if pk_i >= 0 {
@@ -2176,6 +2303,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
     # PRIMARY KEY, 0 = UNIQUE group). PRAGMA index_list emits these names,
     # so the numbering must match sqlite3.
     let mut ai: i32 = 1
+    db[0].load_implicit = load_mode
     # 1. column-level constraints, in column order (pk before unique)
     let mut u: i32 = 0
     while u < c[0].col_count {
@@ -2185,7 +2313,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
                 # so no separate index exists — but SQLite still numbers it
                 # (index_list shows sqlite_autoindex_<t>_<n> with origin pk)
                 db[0].tables[ti].pk_ainum = ai
-            } elif load_mode == 0 {
+            } else {
                 let mut cm2: ptr<i32> = i32arr_alloc(1)
                 cm2[0] = u
                 if create_implicit_index(db, ti, cm2, 1, 1, ai, 2) != 0 {
@@ -2196,7 +2324,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
             }
             ai = ai + 1
         }
-        if load_mode == 0 and c[0].cols[u].unique == 1 and not (c[0].cols[u].pk == 1 and c[0].cols[u].pk_rowid == 0) {
+        if c[0].cols[u].unique == 1 and not (c[0].cols[u].pk == 1 and c[0].cols[u].pk_rowid == 0) {
             # a column that is both PRIMARY KEY and UNIQUE gets one index
             # (the pk one) in SQLite; skip the redundant UNIQUE
             let mut cm1: ptr<i32> = i32arr_alloc(1)
@@ -2218,7 +2346,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
             if c[0].wr == 1 {
                 # WITHOUT ROWID: the cluster gets the number, no index row
                 db[0].tables[ti].pk_ainum = ai
-            } elif load_mode == 0 {
+            } else {
                 let mut cm3: ptr<i32> = i32arr_alloc(c[0].tbl_pk_count)
                 let mut t3: i32 = 0
                 while t3 < c[0].tbl_pk_count {
@@ -2246,7 +2374,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
                 mem_free(cm3 as ptr<void>)
             }
             ai = ai + 1
-        } elif load_mode == 0 {
+        } else {
             # table-level UNIQUE group: the next uq group (offset counter)
             let mut g: i32 = 0
             while g < c[0].uq_count {
@@ -2292,11 +2420,10 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
                 g = g + 1
             }
             ai = ai + 1
-        } else {
-            ai = ai + 1
         }
         tk = tk + 1
     }
+    db[0].load_implicit = 0
     # first AUTOINCREMENT table in a schema materializes the sqlite_sequence
     # counter table there (SQLite creates it empty at CREATE time; the row
     # appears at the first insert). Load mode skips this: the catalog already
@@ -2910,6 +3037,17 @@ function exec_create_as_inner(db: ptr<Database>, p: ptr<Parser>, c: ptr<CreateSt
     }
     # create the table with the inferred columns (persists the catalog row +
     # b-tree root page for main-schema tables), reusing exec_create
+    # the stored text: a fresh CREATE gets sqlite's synthesized column list;
+    # a reload keeps whatever the catalog row holds
+    let mut syn: ptr<u8> = null
+    let mut syn_len: i32 = 0
+    let mut use_sql: ptr<u8> = c[0].sql
+    let mut use_len: i32 = c[0].sql_len
+    if load_mode == 0 {
+        syn = ctas_sql_render(c[0].table.b, cols, ncols, &syn_len)
+        use_sql = syn
+        use_len = syn_len
+    }
     let mut newc: CreateStmt = CreateStmt {
         table: c[0].table, schema: tsch, if_not_exists: 0,
         col_count: ncols, cols: cols, col_cap: ncols,
@@ -2918,7 +3056,7 @@ function exec_create_as_inner(db: ptr<Database>, p: ptr<Parser>, c: ptr<CreateSt
         uq_offs: null, uq_offs_cap: 0,
         check_count: 0, checks: null, checks_cap: 0,
         src_sub: 0 - 1, strict: 0,
-        sql: c[0].sql, sql_len: c[0].sql_len
+        sql: use_sql, sql_len: use_len
     }
     let mut rc: i32 = 0
     if load_mode == 1 {
@@ -2926,6 +3064,7 @@ function exec_create_as_inner(db: ptr<Database>, p: ptr<Parser>, c: ptr<CreateSt
     } else {
         rc = exec_create(db, &newc)
     }
+    mem_free(syn as ptr<void>)
     if rc != 0 {
         mem_free(cols as ptr<void>)
         rbuf_free(&sb)
@@ -3018,6 +3157,17 @@ function autoindex_name(tname: ptr<u8>, n: i32, dst: ptr<u8>) {
 function create_implicit_index(db: ptr<Database>, ti: i32, colmap: ptr<i32>, ncols: i32, unique: i32, seq: i32, origin: i32) -> i32 {
     let mut nm: NameBuf = NameBuf { b: [] }
     autoindex_name(db[0].tables[ti].name.b, seq, nm.b)
+    if db[0].load_implicit == 1 {
+        # schema load: the table's CREATE text declares the index, and its
+        # own catalog row (sql NULL) supplies the root page afterwards.
+        # Register it in memory only, with no root page yet.
+        let ii: i32 = db[0].index_count
+        if index_create_resolved(db, nm, db[0].tables[ti].name, colmap, ncols, unique, ti, 1, origin, null, 0) != 0 {
+            return 1
+        }
+        db[0].indexes[ii].temp = db[0].tables[ti].temp
+        return 0
+    }
     return index_create_resolved(db, nm, db[0].tables[ti].name, colmap, ncols, unique, ti, db[0].tables[ti].temp, origin, null, 0)
 }
 
@@ -3332,55 +3482,257 @@ function sql_span_eq(sql: string, start: i32, len: i32, name: ptr<u8>) -> i32 {
 # CREATE text); 0 replaces every match (view / trigger table references).
 # Returns a heap NUL-terminated copy; *olen = its length, or -1 on failure
 # (tokenizer error / no token stream).
+# token index of the first token spelling keyword `kw` in a stored CREATE
+# text (-1 if absent). Quoted names never match.
+function sql_kw_tok(db: ptr<Database>, sql: string, sql_len: i32, kw: string) -> i32 {
+    if sql == null or sql_len < 1 {
+        return 0 - 1
+    }
+    let mut p: Parser = new_parser()
+    p.db = db as ptr<void>
+    let nt: i32 = parser_tokenize(&p, sql)
+    let mut hit: i32 = 0 - 1
+    let mut i: i32 = 0
+    while i < nt {
+        if tok_is_kw(p.toks, i, kw) == 1 {
+            hit = i
+            break
+        }
+        i = i + 1
+    }
+    parser_free(&p)
+    return hit
+}
+
+# does a name need quoting to be read back as one identifier token?
+function name_needs_quote(name: ptr<u8>) -> i32 {
+    let mut k: i32 = 0
+    if name[0] == 0 or (name[0] >= 48 and name[0] <= 57) {
+        return 1
+    }
+    while name[k] != 0 {
+        let c: i32 = name[k] as i32
+        let ok: i32 = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+        if ok == 0 {
+            return 1
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+# sqlite's keyword list (sqlite3KeywordCode), space-delimited on both sides.
+# identPut quotes an identifier that is one of these.
+const SQL_KEYWORDS: string = " ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS ASC ATTACH AUTOINCREMENT BEFORE BEGIN BETWEEN BY CASCADE CASE CAST CHECK COLLATE COLUMN COMMIT CONFLICT CONSTRAINT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DATABASE DEFAULT DEFERRABLE DEFERRED DELETE DESC DETACH DISTINCT DO DROP EACH ELSE END ESCAPE EXCEPT EXCLUDE EXCLUSIVE EXISTS EXPLAIN FAIL FILTER FIRST FOLLOWING FOR FOREIGN FROM FULL GENERATED GLOB GROUP GROUPS HAVING IF IGNORE IMMEDIATE IN INDEX INDEXED INITIALLY INNER INSERT INSTEAD INTERSECT INTO IS ISNULL JOIN KEY LAST LEFT LIKE LIMIT MATCH MATERIALIZED NATURAL NO NOT NOTHING NOTNULL NULL NULLS OF OFFSET ON OR ORDER OTHERS OUTER OVER PARTITION PLAN PRAGMA PRECEDING PRIMARY QUERY RAISE RANGE RECURSIVE REFERENCES REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT RETURNING RIGHT ROLLBACK ROW ROWS SAVEPOINT SELECT SET TABLE TEMP TEMPORARY THEN TIES TO TRANSACTION TRIGGER UNBOUNDED UNION UNIQUE UPDATE USING VACUUM VALUES VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT "
+
+# is `name` an SQL keyword (case-insensitive)?
+function name_is_keyword(name: ptr<u8>) -> i32 {
+    let kw: ptr<u8> = SQL_KEYWORDS
+    let nl: i32 = buf_len(name)
+    if nl == 0 {
+        return 0
+    }
+    let mut i: i32 = 0
+    while kw[i] != 0 {
+        if kw[i] == 32 {
+            let mut j: i32 = 0
+            while j < nl {
+                let mut c: i32 = name[j] as i32
+                if c >= 97 and c <= 122 {
+                    c = c - 32
+                }
+                if (kw[i + 1 + j] as i32) != c {
+                    break
+                }
+                j = j + 1
+            }
+            if j == nl and kw[i + 1 + nl] == 32 {
+                return 1
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+# append `name` to dst the way sqlite's identPut does: bare when it is a
+# plain non-keyword identifier, otherwise double-quoted with quotes doubled
+function ident_put(dst: ptr<u8>, pos: i32, name: ptr<u8>) -> i32 {
+    let mut k: i32 = pos
+    let q: i32 = name_needs_quote(name) == 1 or name_is_keyword(name) == 1
+    if q == 1 {
+        dst[k] = 34
+        k = k + 1
+    }
+    let mut i: i32 = 0
+    while name[i] != 0 {
+        dst[k] = name[i]
+        k = k + 1
+        if name[i] == 34 {
+            dst[k] = 34
+            k = k + 1
+        }
+        i = i + 1
+    }
+    if q == 1 {
+        dst[k] = 34
+        k = k + 1
+    }
+    return k
+}
+
+# The CREATE TABLE text sqlite stores for CREATE TABLE ... AS SELECT. The AS
+# SELECT body is not kept: sqlite writes a column list from the result
+# columns (createTableStmt), each with the type word of its affinity, on one
+# line when short and one column per line otherwise. Also fills each
+# column's declared type so PRAGMA table_info agrees with a reload.
+function ctas_sql_render(tname: ptr<u8>, cols: ptr<ColDef>, ncols: i32, len_out: ptr<i32>) -> ptr<u8> {
+    let mut n: i32 = 0
+    let mut cap: i32 = 64 + 2 * buf_len(tname)
+    let mut i: i32 = 0
+    while i < ncols {
+        let mut il: i32 = 2
+        let mut j: i32 = 0
+        while cols[i].name.b[j] != 0 {
+            il = il + 1
+            if cols[i].name.b[j] == 34 {
+                il = il + 1
+            }
+            j = j + 1
+        }
+        n = n + il + 5
+        cap = cap + 2 * j + 16
+        i = i + 1
+    }
+    let mut tl: i32 = 2
+    let mut tj: i32 = 0
+    while tname[tj] != 0 {
+        tl = tl + 1
+        if tname[tj] == 34 {
+            tl = tl + 1
+        }
+        tj = tj + 1
+    }
+    n = n + tl
+    let multi: i32 = n >= 50
+    let out: ptr<u8> = malloc((cap + 1) as i64) as ptr<u8>
+    let mut k: i32 = buf_set_str(out, cap, "CREATE TABLE ")
+    k = ident_put(out, k, tname)
+    out[k] = 40
+    k = k + 1
+    i = 0
+    while i < ncols {
+        if multi == 1 {
+            if i > 0 {
+                out[k] = 44
+                k = k + 1
+            }
+            out[k] = 10
+            out[k + 1] = 32
+            out[k + 2] = 32
+            k = k + 3
+        } elif i > 0 {
+            out[k] = 44
+            k = k + 1
+        }
+        k = ident_put(out, k, cols[i].name.b)
+        let a: i32 = cols[i].aff
+        buf_set_str(cols[i].tname.b, 127, "")
+        if a == AFF_TEXT {
+            k = k + buf_set_str(out + k, cap - k, " TEXT")
+            buf_set_str(cols[i].tname.b, 127, "TEXT")
+        } elif a == AFF_NUMERIC {
+            k = k + buf_set_str(out + k, cap - k, " NUM")
+            buf_set_str(cols[i].tname.b, 127, "NUM")
+        } elif a == AFF_INTEGER {
+            k = k + buf_set_str(out + k, cap - k, " INT")
+            buf_set_str(cols[i].tname.b, 127, "INT")
+        } elif a == AFF_REAL {
+            k = k + buf_set_str(out + k, cap - k, " REAL")
+            buf_set_str(cols[i].tname.b, 127, "REAL")
+        }
+        i = i + 1
+    }
+    if multi == 1 {
+        out[k] = 10
+        k = k + 1
+    }
+    out[k] = 41
+    k = k + 1
+    out[k] = 0
+    len_out[0] = k
+    return out
+}
+
 function sql_rewrite_ident(db: ptr<Database>, sql: string, sql_len: i32, old: ptr<u8>, new: ptr<u8>, first_only: i32, olen: ptr<i32>) -> ptr<u8> {
+    return sql_rewrite_ident_q(db, sql, sql_len, old, new, first_only, 0, 0, 0 - 1, olen)
+}
+
+# Replace identifier tokens naming `old` with `new` in a stored CREATE text.
+# A token matches by its bare name, so an already quoted "old" is found too.
+# first_only = 1 stops after the first match. quote = 1 writes the new name
+# double-quoted, the way sqlite's ALTER TABLE RENAME does (%w quoting, an
+# embedded quote doubled). Only tokens from index from_tok on are considered,
+# and stop_tok >= 0 ends the search before that token index.
+function sql_rewrite_ident_q(db: ptr<Database>, sql: string, sql_len: i32, old: ptr<u8>, new: ptr<u8>, first_only: i32, quote: i32, from_tok: i32, stop_tok: i32, olen: ptr<i32>) -> ptr<u8> {
     if sql == null or sql_len < 1 {
         olen[0] = 0 - 1
         return null
     }
     let mut p: Parser = new_parser()
     p.db = db as ptr<void>
-    let nt: i32 = parser_tokenize(&p, sql)
+    let mut nt: i32 = parser_tokenize(&p, sql)
     if nt < 1 {
         parser_free(&p)
         olen[0] = 0 - 1
         return null
     }
-    let old_len: i32 = buf_len(old)
+    if stop_tok >= 0 and stop_tok < nt {
+        nt = stop_tok
+    }
     let new_len: i32 = buf_len(new)
-    # count the replacements to size the output
+    # the replacement text
+    let mut rep: ptr<u8> = malloc((2 * new_len + 3) as i64) as ptr<u8>
+    let mut rl: i32 = 0
+    if quote == 1 {
+        rep[rl] = 34
+        rl = rl + 1
+    }
+    let mut q: i32 = 0
+    while q < new_len {
+        rep[rl] = new[q]
+        rl = rl + 1
+        if quote == 1 and new[q] == 34 {
+            rep[rl] = 34
+            rl = rl + 1
+        }
+        q = q + 1
+    }
+    if quote == 1 {
+        rep[rl] = 34
+        rl = rl + 1
+    }
+    # size the output: every match swaps its token span for the replacement
     let mut nrepl: i32 = 0
-    let mut i: i32 = 0
+    let mut delta: i32 = 0
+    let mut i: i32 = from_tok
     while i < nt {
-        if p.toks[i].kind == TK_WORD and p.toks[i].len == old_len and
-           sql_span_eq(sql, p.toks[i].start, old_len, old) == 1 {
+        if p.toks[i].kind == TK_WORD and buf_eq_ci(p.toks[i].raw, old) == 1 {
             nrepl = nrepl + 1
+            delta = delta + rl - p.toks[i].len
             if first_only == 1 {
                 break
             }
         }
         i = i + 1
     }
-    if nrepl == 0 {
-        # no match: hand back a fresh copy (callers always free the result)
-        let mut c: ptr<u8> = malloc((sql_len + 1) as i64) as ptr<u8>
-        let mut k: i32 = 0
-        while k < sql_len {
-            c[k] = sql[k]
-            k = k + 1
-        }
-        c[sql_len] = 0
-        olen[0] = sql_len
-        parser_free(&p)
-        return c
-    }
-    let out_len: i32 = sql_len + nrepl * (new_len - old_len)
+    let out_len: i32 = sql_len + delta
     let mut out: ptr<u8> = malloc((out_len + 1) as i64) as ptr<u8>
     let mut o: i32 = 0
     let mut pos: i32 = 0
-    i = 0
+    i = from_tok
     while i < nt and nrepl > 0 {
-        if p.toks[i].kind == TK_WORD and p.toks[i].len == old_len and
-           sql_span_eq(sql, p.toks[i].start, old_len, old) == 1 {
+        if p.toks[i].kind == TK_WORD and buf_eq_ci(p.toks[i].raw, old) == 1 {
             # verbatim text between pos and the token start
             let mut g: i32 = pos
             while g < p.toks[i].start {
@@ -3389,8 +3741,8 @@ function sql_rewrite_ident(db: ptr<Database>, sql: string, sql_len: i32, old: pt
                 g = g + 1
             }
             let mut n2: i32 = 0
-            while n2 < new_len {
-                out[o] = new[n2]
+            while n2 < rl {
+                out[o] = rep[n2]
                 o = o + 1
                 n2 = n2 + 1
             }
@@ -3409,6 +3761,7 @@ function sql_rewrite_ident(db: ptr<Database>, sql: string, sql_len: i32, old: pt
     }
     out[out_len] = 0
     olen[0] = out_len
+    mem_free(rep as ptr<void>)
     parser_free(&p)
     return out
 }
@@ -3814,11 +4167,23 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
                 db[0].indexes[ii].name = nn
             }
             buf_set_str(db[0].indexes[ii].table.b, 127, a[0].new_name.b)
-            # re-render the index's CREATE text (its name / table name both
-            # changed) so a schema reload rebuilds it identically
             let mut sl5: i32 = 0
-            let mut nsql5: ptr<u8> = index_sql_render(db, ti, db[0].indexes[ii].name.b, db[0].indexes[ii].table.b, db[0].indexes[ii].cols, db[0].indexes[ii].col_count, db[0].indexes[ii].unique, &sl5)
-            sql_set(db, &db[0].indexes[ii].sql, &db[0].indexes[ii].sql_len, nsql5, sl5)
+            if db[0].indexes[ii].origin != 0 {
+                # constraint index: no stored text (sql is NULL); keep the
+                # in-memory rendering in step with the new names
+                let mut nsql5: ptr<u8> = index_sql_render(db, ti, db[0].indexes[ii].name.b, db[0].indexes[ii].table.b, db[0].indexes[ii].cols, db[0].indexes[ii].col_count, db[0].indexes[ii].unique, &sl5)
+                sql_set(db, &db[0].indexes[ii].sql, &db[0].indexes[ii].sql_len, nsql5, sl5)
+            } else {
+                # CREATE INDEX text: sqlite replaces the ON table token with
+                # the quoted new name and leaves every other byte alone
+                let ontk: i32 = sql_kw_tok(db, db[0].indexes[ii].sql, db[0].indexes[ii].sql_len, "ON")
+                if ontk >= 0 {
+                    let mut nsql6: ptr<u8> = sql_rewrite_ident_q(db, db[0].indexes[ii].sql, db[0].indexes[ii].sql_len, a[0].table.b, a[0].new_name.b, 1, 1, ontk + 1, 0 - 1, &sl5)
+                    if sl5 >= 0 {
+                        sql_set(db, &db[0].indexes[ii].sql, &db[0].indexes[ii].sql_len, nsql6, sl5)
+                    }
+                }
+            }
             if update_index_rootpage(db, ii) != 0 {
                 db_set_err(db, "schema write failed")
                 return 1
@@ -3831,11 +4196,38 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
     # rebuild the catalog record, and persist it with the new tbl_name
     let mut gi: i32 = 0
     while gi < db[0].trigger_count {
-        if buf_eq_ci(db[0].triggers[gi].tbl_name.b, a[0].table.b) == 1 {
+        # sqlite rewrites the ON <table> token of the table's own triggers
+        # to the quoted new name. With PRAGMA legacy_alter_table = ON (the
+        # default of the pinned build) that is all it rewrites: references
+        # inside trigger bodies keep the old name. With it OFF every
+        # reference in every trigger body follows, whichever table the
+        # trigger is on.
+        let on_this: i32 = buf_eq_ci(db[0].triggers[gi].tbl_name.b, a[0].table.b)
+        let mut touch: i32 = on_this
+        if on_this == 0 and db[0].p_legacy == 0 and db[0].triggers[gi].schema == db[0].tables[ti].schema and sql_contains_ident(db, db[0].triggers[gi].sql, db[0].triggers[gi].sql_len, a[0].table.b) == 1 {
+            touch = 1
+        }
+        if touch == 1 {
             let mut slw: i32 = 0
-            let mut nsqw: ptr<u8> = sql_rewrite_ident(db, db[0].triggers[gi].sql, db[0].triggers[gi].sql_len, a[0].table.b, a[0].new_name.b, 0, &slw)
-            if slw >= 0 {
-                sql_set(db, &db[0].triggers[gi].sql, &db[0].triggers[gi].sql_len, nsqw, slw)
+            let mut fromtk: i32 = sql_kw_tok(db, db[0].triggers[gi].sql, db[0].triggers[gi].sql_len, "ON")
+            if on_this == 0 {
+                fromtk = sql_kw_tok(db, db[0].triggers[gi].sql, db[0].triggers[gi].sql_len, "BEGIN")
+            }
+            if fromtk >= 0 {
+                let mut only1: i32 = 1
+                if db[0].p_legacy == 0 {
+                    only1 = 0
+                }
+                let mut nsqw: ptr<u8> = sql_rewrite_ident_q(db, db[0].triggers[gi].sql, db[0].triggers[gi].sql_len, a[0].table.b, a[0].new_name.b, only1, 1, fromtk + 1, 0 - 1, &slw)
+                if slw >= 0 {
+                    sql_set(db, &db[0].triggers[gi].sql, &db[0].triggers[gi].sql_len, nsqw, slw)
+                }
+            }
+            # the catalog row's tbl_name: the new name for the table's own
+            # triggers, unchanged for a trigger on another table
+            let mut tbn: NameBuf = db[0].triggers[gi].tbl_name
+            if on_this == 1 {
+                buf_set_str(tbn.b, 127, a[0].new_name.b)
             }
             let mut hp2: Parser = new_parser()
             hp2.db = db as ptr<void>
@@ -3848,8 +4240,8 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
                 sv[0] = v_text(tb2, 0, 7)
                 let nlen: i32 = buf_len(db[0].triggers[gi].name.b)
                 sv[1] = v_text(db[0].triggers[gi].name.b, 0, nlen)
-                let nlen2: i32 = buf_len(a[0].new_name.b)
-                sv[2] = v_text(a[0].new_name.b, 0, nlen2)
+                let nlen2: i32 = buf_len(tbn.b)
+                sv[2] = v_text(tbn.b, 0, nlen2)
                 sv[3] = v_int(0)
                 sv[4] = v_text(db[0].triggers[gi].sql, 0, db[0].triggers[gi].sql_len)
                 let mut sl2: i32 = 0
@@ -3860,10 +4252,10 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
                     let mut f2: ptr<DbFile> = db_schema_file(db, db[0].triggers[gi].schema)
                     btree_delete(f2, 1, db[0].triggers[gi].schema_rowid)
                     if btree_insert(f2, 1, db[0].triggers[gi].schema_rowid, srec2, sl2) >= 0 {
-                        buf_set_str(db[0].triggers[gi].tbl_name.b, 127, a[0].new_name.b)
+                        buf_set_str(db[0].triggers[gi].tbl_name.b, 127, tbn.b)
                     }
                 } else {
-                    buf_set_str(db[0].triggers[gi].tbl_name.b, 127, a[0].new_name.b)
+                    buf_set_str(db[0].triggers[gi].tbl_name.b, 127, tbn.b)
                 }
                 mem_free(srec2 as ptr<void>)
             }
@@ -3876,13 +4268,16 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
     # JOIN references), update the body copy, and persist the new text
     let mut vi2: i32 = 0
     while vi2 < db[0].view_count {
-        if db[0].views[vi2].sql_len > 0 and sql_contains_ident(db, db[0].views[vi2].sql, db[0].views[vi2].sql_len, a[0].table.b) == 1 {
+        # legacy_alter_table = ON leaves views alone (a view naming the old
+        # table then fails to resolve, as in sqlite)
+        let astk: i32 = sql_kw_tok(db, db[0].views[vi2].sql, db[0].views[vi2].sql_len, "AS")
+        if db[0].p_legacy == 0 and astk >= 0 and db[0].views[vi2].sql_len > 0 and sql_contains_ident(db, db[0].views[vi2].sql, db[0].views[vi2].sql_len, a[0].table.b) == 1 {
             let mut slv: i32 = 0
-            let mut nsqv: ptr<u8> = sql_rewrite_ident(db, db[0].views[vi2].sql, db[0].views[vi2].sql_len, a[0].table.b, a[0].new_name.b, 0, &slv)
+            let mut nsqv: ptr<u8> = sql_rewrite_ident_q(db, db[0].views[vi2].sql, db[0].views[vi2].sql_len, a[0].table.b, a[0].new_name.b, 0, 1, astk + 1, 0 - 1, &slv)
             if slv >= 0 {
                 sql_set(db, &db[0].views[vi2].sql, &db[0].views[vi2].sql_len, nsqv, slv)
                 let mut slb: i32 = 0
-                let mut nsqb: ptr<u8> = sql_rewrite_ident(db, db[0].views[vi2].body, db[0].views[vi2].body_len, a[0].table.b, a[0].new_name.b, 0, &slb)
+                let mut nsqb: ptr<u8> = sql_rewrite_ident_q(db, db[0].views[vi2].body, db[0].views[vi2].body_len, a[0].table.b, a[0].new_name.b, 0, 1, 0, 0 - 1, &slb)
                 if slb >= 0 {
                     sql_set(db, &db[0].views[vi2].body, &db[0].views[vi2].body_len, nsqb, slb)
                 }
@@ -3903,7 +4298,7 @@ function alter_rename_table(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i3
     # rewrite the table's own CREATE text: its name token becomes the new
     # name (a schema reload re-parses it to find the renamed table)
     let mut slt: i32 = 0
-    let mut nsqt: ptr<u8> = sql_rewrite_ident(db, db[0].tables[ti].sql, db[0].tables[ti].sql_len, a[0].table.b, a[0].new_name.b, 1, &slt)
+    let mut nsqt: ptr<u8> = sql_rewrite_ident_q(db, db[0].tables[ti].sql, db[0].tables[ti].sql_len, a[0].table.b, a[0].new_name.b, 1, 1, 0, 0 - 1, &slt)
     if slt >= 0 {
         sql_set(db, &db[0].tables[ti].sql, &db[0].tables[ti].sql_len, nsqt, slt)
     }
@@ -4014,7 +4409,7 @@ function alter_rename_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i
     # rewrite every identifier equal to the old name in the stored CREATE
     # text (the column def plus any CHECK / DEFAULT references), like SQLite
     let mut slc: i32 = 0
-    let mut nsqc: ptr<u8> = sql_rewrite_ident(db, db[0].tables[ti].sql, db[0].tables[ti].sql_len, a[0].old_col.b, a[0].new_name.b, 0, &slc)
+    let mut nsqc: ptr<u8> = sql_rewrite_ident_q(db, db[0].tables[ti].sql, db[0].tables[ti].sql_len, a[0].old_col.b, a[0].new_name.b, 0, name_needs_quote(a[0].new_name.b), 0, 0 - 1, &slc)
     if slc >= 0 {
         sql_set(db, &db[0].tables[ti].sql, &db[0].tables[ti].sql_len, nsqc, slc)
     }
@@ -4034,7 +4429,7 @@ function alter_rename_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i
             }
             if refs == 1 {
                 let mut sli: i32 = 0
-                let mut nsqi: ptr<u8> = sql_rewrite_ident(db, db[0].indexes[ii].sql, db[0].indexes[ii].sql_len, a[0].old_col.b, a[0].new_name.b, 0, &sli)
+                let mut nsqi: ptr<u8> = sql_rewrite_ident_q(db, db[0].indexes[ii].sql, db[0].indexes[ii].sql_len, a[0].old_col.b, a[0].new_name.b, 0, name_needs_quote(a[0].new_name.b), 0, 0 - 1, &sli)
                 if sli >= 0 {
                     sql_set(db, &db[0].indexes[ii].sql, &db[0].indexes[ii].sql_len, nsqi, sli)
                     if update_index_rootpage(db, ii) != 0 {
@@ -4191,24 +4586,13 @@ function exec_create_view(db: ptr<Database>, v: ptr<CreateViewStmt>) -> i32 {
     # the catalog + View struct store the full CREATE VIEW text (like
     # sqlite's sqlite_master.sql); the body is kept separately for the lazy
     # re-parse at query time
-    let mut full: array<u8, 8192> = []
-    let mut fpos: i32 = buf_set_str(full, 8191, "CREATE VIEW ")
-    if v[0].if_not_exists == 1 {
-        fpos = fpos + buf_set_str(full + fpos, 8191 - fpos, "IF NOT EXISTS ")
-    }
-    let vn: i32 = buf_len(v[0].name.b)
-    fpos = fpos + buf_copy(full + fpos, 8191 - fpos, v[0].name.b, vn)
-    fpos = fpos + buf_set_str(full + fpos, 8191 - fpos, " AS ")
-    let mut fk: i32 = 0
-    while fk < v[0].sql_len and fpos < 8191 {
-        full[fpos] = v[0].sql[fk]
-        fpos = fpos + 1
-        fk = fk + 1
-    }
+    # the parser captured the statement in sqlite's stored form ("CREATE VIEW "
+    # plus the source text from the view's name to the end of the SELECT)
+    let mut fpos: i32 = v[0].full_len
     let fullb: ptr<u8> = malloc((fpos + 1) as i64) as ptr<u8>
     let mut fk2: i32 = 0
     while fk2 < fpos {
-        fullb[fk2] = full[fk2]
+        fullb[fk2] = v[0].full[fk2]
         fk2 = fk2 + 1
     }
     fullb[fpos] = 0
@@ -4557,7 +4941,12 @@ function index_schema_record_alloc(db: ptr<Database>, ii: i32, len_out: ptr<i32>
     let tlen: i32 = buf_len(db[0].indexes[ii].table.b)
     sv[2] = v_text(db[0].indexes[ii].table.b, 0, tlen)
     sv[3] = v_int(db[0].indexes[ii].rootpage as i64)
-    if db[0].indexes[ii].sql != null and db[0].indexes[ii].sql_len > 0 {
+    if db[0].indexes[ii].origin != 0 {
+        # an index sqlite creates for a UNIQUE or PRIMARY KEY constraint has
+        # no CREATE statement: its sql column is NULL, and a reload rebuilds
+        # it from the table's own CREATE text
+        sv[4] = v_null()
+    } elif db[0].indexes[ii].sql != null and db[0].indexes[ii].sql_len > 0 {
         sv[4] = v_text(db[0].indexes[ii].sql, 0, db[0].indexes[ii].sql_len)
     } else {
         let mut emp: array<u8, 2> = []
@@ -6326,6 +6715,7 @@ function ainc_prime_triggers(db: ptr<Database>, ti: i32, event: i32, upd_cols: p
                parse_statement(&hp, &hs) == 1 and hs.kind == ST_CREATE_TRIGGER and
                hs.trigger.event == event {
                 good = 1
+                hs.trigger.schema = db[0].triggers[g].schema
                 if hs.trigger.of_count > 0 and event == TRG_EV_UPDATE and all_cols == 0 {
                     good = 0
                     let mut oi: i32 = 0
@@ -16401,6 +16791,10 @@ function fire_triggers(db: ptr<Database>, ti: i32, event: i32, timing: i32, has_
                parse_statement(&hp, &hs) == 1 and hs.kind == ST_CREATE_TRIGGER and
                hs.trigger.event == event and hs.trigger.timing == timing {
                 hdr_ok = 1
+                # the stored text carries no TEMP keyword or schema qualifier
+                # (sqlite_schema.sql never does): the catalog entry says
+                # which schema the trigger lives in
+                hs.trigger.schema = db[0].triggers[g].schema
                 # UPDATE OF col, ...: fires only when a SET column is listed
                 if hs.trigger.of_count > 0 and event == TRG_EV_UPDATE {
                     good = 0
@@ -18387,6 +18781,9 @@ export function stmt_free(s: ptr<Stmt>) {
     mem_free(s[0].create_view.sql as ptr<void>)
     s[0].create_view.sql = null
     s[0].create_view.sql_len = 0
+    mem_free(s[0].create_view.full as ptr<void>)
+    s[0].create_view.full = null
+    s[0].create_view.full_len = 0
     mem_free(s[0].insert.val_exprs as ptr<void>)
     s[0].insert.val_exprs = null
     s[0].insert.val_expr_cap = 0
@@ -18468,7 +18865,7 @@ export function zero_stmt() -> Stmt {
             col_count: 0, cols: null, col_cap: 0, unique: 0
         },
         drop_index: DropIndexStmt { name: NameBuf { b: [] }, schema: SCHEMA_ANY, if_not_exists: 0 },
-        create_view: CreateViewStmt { name: NameBuf { b: [] }, schema: SCHEMA_MAIN, if_not_exists: 0, sql_len: 0, sql: null },
+        create_view: CreateViewStmt { name: NameBuf { b: [] }, schema: SCHEMA_MAIN, if_not_exists: 0, sql_len: 0, sql: null, full_len: 0, full: null },
         alter: AlterStmt {
             table: NameBuf { b: [] }, schema: SCHEMA_ANY, op: 0,
             new_name: NameBuf { b: [] }, old_col: NameBuf { b: [] },
