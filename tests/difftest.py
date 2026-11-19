@@ -67,6 +67,8 @@ ERR_KEYS = [
     (re.compile(r"column reference without FROM"), "no such column"),
     (re.compile(r"PRIMARY KEY must be"), "datatype mismatch"),
     (re.compile(r"unsupported function"), "unsupported function"),
+    (re.compile(r"no such function"), "unsupported function"),
+    (re.compile(r"has no column named"), "no such column"),
     (re.compile(r"table full"), "table full"),
     (re.compile(r"row too large"), "row too large"),
     (re.compile(r"too many tables"), "too many tables"),

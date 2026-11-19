@@ -1,0 +1,5721 @@
+{
+ "schema_version": 1,
+ "generated_by": "python3 tests/audit/audit.py",
+ "flow_sqlite_commit": "cc014aed6c200ea6e3dedde4d557b9e8ed4c0b8c",
+ "reference": {
+  "engine": "sqlite3 CLI",
+  "version": "3.51.0 2025-06-12 13:14:41 f0ca7bba1c5e232e5d279fad6338121ab55af0c8c68c84cdfb18ba5114dcaapl (64-bit)",
+  "compile_options": [
+   "ATOMIC_INTRINSICS=1",
+   "BUG_COMPATIBLE_20160819",
+   "CCCRYPT256",
+   "CODEC=see-cccrypt",
+   "COMPILER=clang-17.0.0",
+   "DEFAULT_AUTOVACUUM",
+   "DEFAULT_CACHE_SIZE=2000",
+   "DEFAULT_CKPTFULLFSYNC",
+   "DEFAULT_FILE_FORMAT=4",
+   "DEFAULT_JOURNAL_SIZE_LIMIT=32768",
+   "DEFAULT_LOOKASIDE=1200,102",
+   "DEFAULT_MEMSTATUS=0",
+   "DEFAULT_MMAP_SIZE=0",
+   "DEFAULT_PAGE_SIZE=4096",
+   "DEFAULT_PCACHE_INITSZ=20",
+   "DEFAULT_RECURSIVE_TRIGGERS",
+   "DEFAULT_SECTOR_SIZE=4096",
+   "DEFAULT_SYNCHRONOUS=2",
+   "DEFAULT_WAL_AUTOCHECKPOINT=1000",
+   "DEFAULT_WAL_SYNCHRONOUS=1",
+   "DEFAULT_WORKER_THREADS=0",
+   "DIRECT_OVERFLOW_READ",
+   "DQS=3",
+   "ENABLE_API_ARMOR",
+   "ENABLE_BYTECODE_VTAB",
+   "ENABLE_COLUMN_METADATA",
+   "ENABLE_DBPAGE_VTAB",
+   "ENABLE_DBSTAT_VTAB",
+   "ENABLE_EXPLAIN_COMMENTS",
+   "ENABLE_FTS3",
+   "ENABLE_FTS3_PARENTHESIS",
+   "ENABLE_FTS3_TOKENIZER",
+   "ENABLE_FTS4",
+   "ENABLE_FTS5",
+   "ENABLE_LOCKING_STYLE=1",
+   "ENABLE_MATH_FUNCTIONS",
+   "ENABLE_NORMALIZE",
+   "ENABLE_PREUPDATE_HOOK",
+   "ENABLE_RTREE",
+   "ENABLE_SESSION",
+   "ENABLE_SETLK_TIMEOUT",
+   "ENABLE_SNAPSHOT",
+   "ENABLE_SQLLOG",
+   "ENABLE_STMT_SCANSTATUS",
+   "ENABLE_UNKNOWN_SQL_FUNCTION",
+   "ENABLE_UPDATE_DELETE_LIMIT",
+   "HAS_CODEC_RESTRICTED",
+   "HAVE_ISNAN",
+   "MALLOC_SOFT_LIMIT=1024",
+   "MAX_ATTACHED=10",
+   "MAX_COLUMN=2000",
+   "MAX_COMPOUND_SELECT=500",
+   "MAX_DEFAULT_PAGE_SIZE=8192",
+   "MAX_EXPR_DEPTH=1000",
+   "MAX_FUNCTION_ARG=127",
+   "MAX_LENGTH=2147483645",
+   "MAX_LIKE_PATTERN_LENGTH=50000",
+   "MAX_MMAP_SIZE=1073741824",
+   "MAX_PAGE_COUNT=1073741823",
+   "MAX_PAGE_SIZE=65536",
+   "MAX_SQL_LENGTH=1000000000",
+   "MAX_TRIGGER_DEPTH=1000",
+   "MAX_VARIABLE_NUMBER=500000",
+   "MAX_VDBE_OP=250000000",
+   "MAX_WORKER_THREADS=8",
+   "MUTEX_UNFAIR",
+   "OMIT_AUTORESET",
+   "OMIT_LOAD_EXTENSION",
+   "STMTJRNL_SPILL=131072",
+   "SYSTEM_MALLOC",
+   "TEMP_STORE=1",
+   "THREADSAFE=2",
+   "USE_URI"
+  ]
+ },
+ "summary": {
+  "pragma": {
+   "supported": 51,
+   "divergent": 23
+  },
+  "function": {
+   "unprobed": 78,
+   "divergent": 14,
+   "unsupported": 91,
+   "supported": 46
+  },
+  "keyword": {
+   "supported": 126,
+   "unsupported": 13,
+   "divergent": 8
+  },
+  "error_order": {
+   "supported": 36,
+   "divergent": 4
+  }
+ },
+ "rows": [
+  {
+   "area": "pragma",
+   "name": "activate_extensions",
+   "category": "optional-extension",
+   "status": "supported",
+   "probe": "PRAGMA activate_extensions",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4,
+   "reason": "SEE and CEROD only; a no-op in a stock build"
+  },
+  {
+   "area": "pragma",
+   "name": "analysis_limit",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA analysis_limit",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "application_id",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA application_id",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "auto_vacuum",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA auto_vacuum",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "automatic_index",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA automatic_index",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "busy_timeout",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA busy_timeout",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "cache_size",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA cache_size",
+   "sqlite3": [
+    "2000"
+   ],
+   "flow": [
+    "2000"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "cache_spill",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA cache_spill",
+   "sqlite3": [
+    "20000"
+   ],
+   "flow": [
+    "20000"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "case_sensitive_like",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA case_sensitive_like",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "cell_size_check",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA cell_size_check",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "checkpoint_fullfsync",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA checkpoint_fullfsync",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "collation_list",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA collation_list(t)",
+   "sqlite3": [
+    "0|decimal",
+    "1|BINARY"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "compile_options",
+   "category": "intentional",
+   "status": "divergent",
+   "probe": "PRAGMA compile_options(t)",
+   "sqlite3": [
+    "ATOMIC_INTRINSICS=1",
+    "BUG_COMPATIBLE_20160819"
+   ],
+   "flow": [],
+   "probes_run": 4,
+   "reason": "lists the options of the sqlite3 build; flow-sqlite has its own build"
+  },
+  {
+   "area": "pragma",
+   "name": "count_changes",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA count_changes",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "data_version",
+   "category": "nondeterministic",
+   "status": "divergent",
+   "probe": "PRAGMA data_version",
+   "sqlite3": [
+    "2"
+   ],
+   "flow": [
+    "6"
+   ],
+   "probes_run": 4,
+   "reason": "the value depends on the write history of the connection"
+  },
+  {
+   "area": "pragma",
+   "name": "database_list",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA database_list",
+   "sqlite3": [
+    "0|main|/private/var/folders/6n/6ssrqqs517z9ct_hvszxp0sr0000gn/T/audit.74q9bvrt/s/oracle.db"
+   ],
+   "flow": [
+    "0|main|repl.db"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "default_cache_size",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA default_cache_size",
+   "sqlite3": [
+    "2000"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "defer_foreign_keys",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA defer_foreign_keys",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "empty_result_callbacks",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA empty_result_callbacks",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "encoding",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA encoding",
+   "sqlite3": [
+    "UTF-8"
+   ],
+   "flow": [
+    "UTF-8"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "foreign_key_check",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA foreign_key_check",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 3
+  },
+  {
+   "area": "pragma",
+   "name": "foreign_key_list",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA foreign_key_list",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "foreign_keys",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA foreign_keys",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "freelist_count",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA freelist_count(t)",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "full_column_names",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA full_column_names",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "fullfsync",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA fullfsync",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "function_list",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA function_list",
+   "sqlite3": [
+    "pow|1|s|utf8|2|2099200",
+    "group_concat|1|w|utf8|1|2097152"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "hard_heap_limit",
+   "category": "compile-option",
+   "status": "divergent",
+   "probe": "PRAGMA hard_heap_limit",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [],
+   "probes_run": 4,
+   "reason": "depends on SQLITE_ENABLE_MEMORY_MANAGEMENT"
+  },
+  {
+   "area": "pragma",
+   "name": "hexkey",
+   "category": "optional-extension",
+   "status": "supported",
+   "probe": "PRAGMA hexkey",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4,
+   "reason": "SEE only"
+  },
+  {
+   "area": "pragma",
+   "name": "hexrekey",
+   "category": "optional-extension",
+   "status": "supported",
+   "probe": "PRAGMA hexrekey",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4,
+   "reason": "SEE only"
+  },
+  {
+   "area": "pragma",
+   "name": "ignore_check_constraints",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA ignore_check_constraints",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "incremental_vacuum",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA incremental_vacuum",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "index_info",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA index_info",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "index_list",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA index_list",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "index_xinfo",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA index_xinfo",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "integrity_check",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA integrity_check",
+   "sqlite3": [
+    "ok"
+   ],
+   "flow": [
+    "ok"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "journal_mode",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA journal_mode",
+   "sqlite3": [
+    "delete"
+   ],
+   "flow": [
+    "delete"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "journal_size_limit",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA journal_size_limit",
+   "sqlite3": [
+    "32768"
+   ],
+   "flow": [
+    "32768"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "key",
+   "category": "optional-extension",
+   "status": "divergent",
+   "probe": "PRAGMA key(t)",
+   "sqlite3": [
+    "ok"
+   ],
+   "flow": [],
+   "probes_run": 4,
+   "reason": "SEE only"
+  },
+  {
+   "area": "pragma",
+   "name": "legacy_alter_table",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA legacy_alter_table",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "lock_proxy_file",
+   "category": "compile-option",
+   "status": "supported",
+   "probe": "PRAGMA lock_proxy_file",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4,
+   "reason": "only meaningful with proxy locking on macOS builds"
+  },
+  {
+   "area": "pragma",
+   "name": "locking_mode",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA locking_mode",
+   "sqlite3": [
+    "normal"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "max_page_count",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA max_page_count(t)",
+   "sqlite3": [
+    "1073741823"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "mmap_size",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA mmap_size",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "module_list",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA module_list",
+   "sqlite3": [
+    "zipfile",
+    "fsdir"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "optimize",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA optimize",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "page_count",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA page_count(t)",
+   "sqlite3": [
+    "3"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "page_size",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA page_size",
+   "sqlite3": [
+    "4096"
+   ],
+   "flow": [
+    "4096"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "pragma_list",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA pragma_list(t)",
+   "sqlite3": [
+    "activate_extensions",
+    "analysis_limit"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "query_only",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA query_only",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "quick_check",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA quick_check",
+   "sqlite3": [
+    "ok"
+   ],
+   "flow": [
+    "ok"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "read_uncommitted",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA read_uncommitted",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "recursive_triggers",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA recursive_triggers",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "rekey",
+   "category": "optional-extension",
+   "status": "divergent",
+   "probe": "PRAGMA rekey(t)",
+   "sqlite3": [
+    "ok"
+   ],
+   "flow": [],
+   "probes_run": 4,
+   "reason": "SEE only"
+  },
+  {
+   "area": "pragma",
+   "name": "reverse_unordered_selects",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA reverse_unordered_selects",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "schema_version",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA schema_version",
+   "sqlite3": [
+    "2"
+   ],
+   "flow": [
+    "2"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "secure_delete",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA secure_delete",
+   "sqlite3": [
+    "2"
+   ],
+   "flow": [
+    "2"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "short_column_names",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA short_column_names",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "shrink_memory",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA shrink_memory",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "soft_heap_limit",
+   "category": "compile-option",
+   "status": "supported",
+   "probe": "PRAGMA soft_heap_limit",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4,
+   "reason": "depends on SQLITE_ENABLE_MEMORY_MANAGEMENT"
+  },
+  {
+   "area": "pragma",
+   "name": "synchronous",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA synchronous",
+   "sqlite3": [
+    "2"
+   ],
+   "flow": [
+    "2"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "table_info",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA table_info",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "table_list",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA main.table_list",
+   "sqlite3": [
+    "main|sqlite_schema|table|5|0|0",
+    "main|t|table|3|0|0"
+   ],
+   "flow": [
+    "main|sqlite_schema|table|5|0|0",
+    "main|t|table|3|0|0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "table_xinfo",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA table_xinfo",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "temp_store",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA temp_store",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "temp_store_directory",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA temp_store_directory",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 2
+  },
+  {
+   "area": "pragma",
+   "name": "textkey",
+   "category": "optional-extension",
+   "status": "divergent",
+   "probe": "PRAGMA textkey(t)",
+   "sqlite3": [
+    "ok"
+   ],
+   "flow": [],
+   "probes_run": 4,
+   "reason": "SEE only"
+  },
+  {
+   "area": "pragma",
+   "name": "textrekey",
+   "category": "optional-extension",
+   "status": "divergent",
+   "probe": "PRAGMA textrekey(t)",
+   "sqlite3": [
+    "ok"
+   ],
+   "flow": [],
+   "probes_run": 4,
+   "reason": "SEE only"
+  },
+  {
+   "area": "pragma",
+   "name": "threads",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA threads",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "trusted_schema",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA trusted_schema",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "user_version",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA user_version",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "wal_autocheckpoint",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA wal_autocheckpoint",
+   "sqlite3": [
+    "1000"
+   ],
+   "flow": [
+    "1000"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "wal_checkpoint",
+   "category": "core",
+   "status": "divergent",
+   "probe": "PRAGMA wal_checkpoint(t)",
+   "sqlite3": [
+    "0|-1|-1"
+   ],
+   "flow": [],
+   "probes_run": 4
+  },
+  {
+   "area": "pragma",
+   "name": "writable_schema",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA writable_schema",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "function",
+   "name": "->",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unprobed",
+   "probe": ""
+  },
+  {
+   "area": "function",
+   "name": "->>",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unprobed",
+   "probe": ""
+  },
+  {
+   "area": "function",
+   "name": "abs",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT abs('2024-03-05 06:07:08')",
+   "sqlite3": [
+    "2024.0"
+   ],
+   "flow": [
+    "0.0"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "acos",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT acos(1)",
+   "sqlite3": [
+    "0.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "acosh",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT acosh(1)",
+   "sqlite3": [
+    "0.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "asin",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT asin(1)",
+   "sqlite3": [
+    "1.5707963267949"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "asinh",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT asinh(1)",
+   "sqlite3": [
+    "0.881373587019543"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "atan",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT atan(1)",
+   "sqlite3": [
+    "0.785398163397448"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "atan2",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT atan2(1, 2)",
+   "sqlite3": [
+    "0.463647609000806"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "atanh",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT atanh(1)",
+   "sqlite3": [
+    "Inf"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "avg",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT avg('2024-03-05 06:07:08')",
+   "sqlite3": [
+    "2024.0"
+   ],
+   "flow": [
+    "0.0"
+   ],
+   "probes_run": 24
+  },
+  {
+   "area": "function",
+   "name": "base64",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "base85",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "bm25",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "ceil",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT ceil(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "ceiling",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT ceiling(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "changes",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT changes()",
+   "sqlite3": [
+    "3"
+   ],
+   "flow": [
+    "3"
+   ],
+   "probes_run": 2
+  },
+  {
+   "area": "function",
+   "name": "char",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT char('2024-03-05 06:07:08')",
+   "sqlite3": [
+    "\u07e8"
+   ],
+   "flow": [],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "coalesce",
+   "narg": -4,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT coalesce(1, 2)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 22
+  },
+  {
+   "area": "function",
+   "name": "concat",
+   "narg": -3,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT concat(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "concat_ws",
+   "narg": -4,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT concat_ws(1, 2)",
+   "sqlite3": [
+    "2"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 22
+  },
+  {
+   "area": "function",
+   "name": "cos",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT cos(1)",
+   "sqlite3": [
+    "0.54030230586814"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "cosh",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT cosh(1)",
+   "sqlite3": [
+    "1.54308063481524"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "count",
+   "narg": 0,
+   "kind": "window",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT count()",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 3
+  },
+  {
+   "area": "function",
+   "name": "count",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT count(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 24
+  },
+  {
+   "area": "function",
+   "name": "cume_dist",
+   "narg": 0,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT cume_dist() OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "0.333333333333333",
+    "0.666666666666667"
+   ],
+   "flow": [
+    "0.333333333333333",
+    "0.666666666666667"
+   ],
+   "probes_run": 1
+  },
+  {
+   "area": "function",
+   "name": "current_date",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unprobed",
+   "probe": ""
+  },
+  {
+   "area": "function",
+   "name": "current_time",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unprobed",
+   "probe": ""
+  },
+  {
+   "area": "function",
+   "name": "current_timestamp",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unprobed",
+   "probe": ""
+  },
+  {
+   "area": "function",
+   "name": "date",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT date(1)",
+   "sqlite3": [
+    "-4713-11-25"
+   ],
+   "flow": [
+    "-4713-11-25"
+   ],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "datetime",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT datetime(1)",
+   "sqlite3": [
+    "-4713-11-25 12:00:00"
+   ],
+   "flow": [
+    "-4713-11-25 12:00:00"
+   ],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "decimal",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "decimal_add",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "decimal_cmp",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "decimal_exp",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "decimal_mul",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "decimal_pow2",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "decimal_sub",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "decimal_sum",
+   "narg": 1,
+   "kind": "window",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "degrees",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT degrees(1)",
+   "sqlite3": [
+    "57.2957795130823"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "dense_rank",
+   "narg": 0,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT dense_rank() OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "1",
+    "2"
+   ],
+   "probes_run": 1
+  },
+  {
+   "area": "function",
+   "name": "dtostr",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "dtostr",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "edit",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "edit",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "exp",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT exp(1)",
+   "sqlite3": [
+    "2.71828182845905"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "first_value",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT first_value(a) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "1"
+   ],
+   "flow": [
+    "1",
+    "1"
+   ],
+   "probes_run": 8
+  },
+  {
+   "area": "function",
+   "name": "floor",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT floor(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "format",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT format(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "fts3_tokenizer",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "fts3_tokenizer",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "fts5",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "fts5_get_locale",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "fts5_insttoken",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "fts5_locale",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "fts5_source_id",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "glob",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT glob(1, 2)",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "group_concat",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT group_concat(a) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "1,2"
+   ],
+   "flow": [
+    "0.0",
+    "0.0"
+   ],
+   "probes_run": 24
+  },
+  {
+   "area": "function",
+   "name": "group_concat",
+   "narg": 2,
+   "kind": "window",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT group_concat(a, b) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "1abd2"
+   ],
+   "flow": [
+    "0.0",
+    "0.0"
+   ],
+   "probes_run": 21
+  },
+  {
+   "area": "function",
+   "name": "hex",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT hex(1)",
+   "sqlite3": [
+    "31"
+   ],
+   "flow": [
+    "31"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "highlight",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "ieee754",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "ieee754",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "ieee754_exponent",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "ieee754_from_blob",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "ieee754_inc",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "ieee754_mantissa",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "ieee754_to_blob",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "if",
+   "narg": -4,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT if(1, 2)",
+   "sqlite3": [
+    "2"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 22
+  },
+  {
+   "area": "function",
+   "name": "ifnull",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT ifnull(1, 2)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "iif",
+   "narg": -4,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT iif(1, 2)",
+   "sqlite3": [
+    "2"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 22
+  },
+  {
+   "area": "function",
+   "name": "instr",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT instr(1, 2)",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "0"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "json",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 13
+  },
+  {
+   "area": "function",
+   "name": "json_array",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_array(1)",
+   "sqlite3": [
+    "[1]"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 36
+  },
+  {
+   "area": "function",
+   "name": "json_array_length",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_array_length(1)",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 13
+  },
+  {
+   "area": "function",
+   "name": "json_array_length",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_array_length('{\"a\":1}', '$.a')",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 1
+  },
+  {
+   "area": "function",
+   "name": "json_error_position",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_error_position(1)",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "json_extract",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_extract(1)",
+   "sqlite3": [],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 17
+  },
+  {
+   "area": "function",
+   "name": "json_group_array",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_group_array(1)",
+   "sqlite3": [
+    "[1]"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 23
+  },
+  {
+   "area": "function",
+   "name": "json_group_object",
+   "narg": 2,
+   "kind": "window",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_group_object(1, 2)",
+   "sqlite3": [
+    "{\"1\":2}"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 21
+  },
+  {
+   "area": "function",
+   "name": "json_insert",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_insert(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "json_object",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_object('abc', 'b')",
+   "sqlite3": [
+    "{\"abc\":\"b\"}"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "function",
+   "name": "json_patch",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_patch(1, 2)",
+   "sqlite3": [
+    "2"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 2
+  },
+  {
+   "area": "function",
+   "name": "json_pretty",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_pretty(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 13
+  },
+  {
+   "area": "function",
+   "name": "json_pretty",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_pretty(1, 2)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 10
+  },
+  {
+   "area": "function",
+   "name": "json_quote",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_quote(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 15
+  },
+  {
+   "area": "function",
+   "name": "json_remove",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_remove(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "json_replace",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_replace(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "json_set",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_set(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "json_type",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_type(1)",
+   "sqlite3": [
+    "integer"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 13
+  },
+  {
+   "area": "function",
+   "name": "json_type",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_type('{\"a\":1}', '$.a')",
+   "sqlite3": [
+    "integer"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 1
+  },
+  {
+   "area": "function",
+   "name": "json_valid",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_valid(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "json_valid",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT json_valid(1, 2)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "function",
+   "name": "jsonb",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb(1)",
+   "sqlite3": [
+    "\u00131"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 13
+  },
+  {
+   "area": "function",
+   "name": "jsonb_array",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb_array(1)",
+   "sqlite3": [
+    "+\u00131"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 36
+  },
+  {
+   "area": "function",
+   "name": "jsonb_extract",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb_extract(1)",
+   "sqlite3": [],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 17
+  },
+  {
+   "area": "function",
+   "name": "jsonb_group_array",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb_group_array(1)",
+   "sqlite3": [
+    "+\u00131"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 23
+  },
+  {
+   "area": "function",
+   "name": "jsonb_group_object",
+   "narg": 2,
+   "kind": "window",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb_group_object(1, 2)",
+   "sqlite3": [
+    "L\u00171\u00132"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 21
+  },
+  {
+   "area": "function",
+   "name": "jsonb_insert",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb_insert(1)",
+   "sqlite3": [
+    "\u00131"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "jsonb_object",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb_object('abc', 'b')",
+   "sqlite3": [
+    "l7abc\u0017b"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "function",
+   "name": "jsonb_patch",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb_patch(1, 2)",
+   "sqlite3": [
+    "\u00132"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 2
+  },
+  {
+   "area": "function",
+   "name": "jsonb_remove",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb_remove(1)",
+   "sqlite3": [
+    "\u00131"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "jsonb_replace",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb_replace(1)",
+   "sqlite3": [
+    "\u00131"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "jsonb_set",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT jsonb_set(1)",
+   "sqlite3": [
+    "\u00131"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "julianday",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT julianday(1)",
+   "sqlite3": [
+    "1.0"
+   ],
+   "flow": [
+    "1.0"
+   ],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "lag",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT lag(a) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "1",
+    "2"
+   ],
+   "probes_run": 8
+  },
+  {
+   "area": "function",
+   "name": "lag",
+   "narg": 2,
+   "kind": "window",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT lag(a, b) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "ERR parse error"
+   ],
+   "probes_run": 7
+  },
+  {
+   "area": "function",
+   "name": "lag",
+   "narg": 3,
+   "kind": "window",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT lag(a, b, c) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "ERR parse error"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "function",
+   "name": "last_insert_rowid",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT last_insert_rowid()",
+   "sqlite3": [
+    "3"
+   ],
+   "flow": [
+    "3"
+   ],
+   "probes_run": 2
+  },
+  {
+   "area": "function",
+   "name": "last_value",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT last_value(a) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "1",
+    "2"
+   ],
+   "probes_run": 8
+  },
+  {
+   "area": "function",
+   "name": "lead",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT lead(a) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "2",
+    "3"
+   ],
+   "flow": [
+    "2",
+    "3"
+   ],
+   "probes_run": 8
+  },
+  {
+   "area": "function",
+   "name": "lead",
+   "narg": 2,
+   "kind": "window",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT lead(a, b) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "ERR parse error"
+   ],
+   "probes_run": 7
+  },
+  {
+   "area": "function",
+   "name": "lead",
+   "narg": 3,
+   "kind": "window",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT lead(a, b, c) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "ERR parse error"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "function",
+   "name": "length",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT length(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "like",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT like(1, 2)",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "like",
+   "narg": 3,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT like(1, 2, 3)",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 4
+  },
+  {
+   "area": "function",
+   "name": "likelihood",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unprobed",
+   "probe": ""
+  },
+  {
+   "area": "function",
+   "name": "likely",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT likely(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "ln",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT ln(1)",
+   "sqlite3": [
+    "0.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "log",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT log(1)",
+   "sqlite3": [
+    "0.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "log",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT log(1, 2)",
+   "sqlite3": [],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "log10",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT log10(1)",
+   "sqlite3": [
+    "0.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "log2",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT log2(1)",
+   "sqlite3": [
+    "0.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "lower",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT lower(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "lsmode",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "ltrim",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT ltrim(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "ltrim",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT ltrim(1, 2)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "match",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "matchinfo",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "matchinfo",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "max",
+   "narg": -3,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT max(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 46
+  },
+  {
+   "area": "function",
+   "name": "max",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT max(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 24
+  },
+  {
+   "area": "function",
+   "name": "median",
+   "narg": 1,
+   "kind": "window",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "min",
+   "narg": -3,
+   "kind": "scalar",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT min(a, b, c) FROM tt",
+   "sqlite3": [
+    "1",
+    "-2.5"
+   ],
+   "flow": [
+    "1",
+    "-2.5"
+   ],
+   "probes_run": 46
+  },
+  {
+   "area": "function",
+   "name": "min",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT min(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 24
+  },
+  {
+   "area": "function",
+   "name": "mod",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT mod(1, 2)",
+   "sqlite3": [
+    "1.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "nth_value",
+   "narg": 2,
+   "kind": "window",
+   "category": "core",
+   "status": "unprobed",
+   "probe": ""
+  },
+  {
+   "area": "function",
+   "name": "ntile",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT ntile(a) OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "1"
+   ],
+   "flow": [
+    "1",
+    "1"
+   ],
+   "probes_run": 8
+  },
+  {
+   "area": "function",
+   "name": "nullif",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT nullif(1, 2)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "octet_length",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT octet_length(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "offsets",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "optimize",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "percent_rank",
+   "narg": 0,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT percent_rank() OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "0.0",
+    "0.5"
+   ],
+   "flow": [
+    "0.0",
+    "0.5"
+   ],
+   "probes_run": 1
+  },
+  {
+   "area": "function",
+   "name": "percentile",
+   "narg": 2,
+   "kind": "window",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "percentile_cont",
+   "narg": 2,
+   "kind": "window",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "percentile_disc",
+   "narg": 2,
+   "kind": "window",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "pi",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT pi()",
+   "sqlite3": [
+    "3.14159265358979"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 2
+  },
+  {
+   "area": "function",
+   "name": "pow",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT pow(1, 2)",
+   "sqlite3": [
+    "1.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "power",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT power(1, 2)",
+   "sqlite3": [
+    "1.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "printf",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT printf(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "quote",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT quote(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "radians",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT radians(1)",
+   "sqlite3": [
+    "0.0174532925199433"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "random",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "nondeterministic",
+   "status": "supported",
+   "probe": "SELECT random()",
+   "sqlite3": [
+    "-7116866864250595764"
+   ],
+   "flow": [
+    "1139805226911644679"
+   ],
+   "probes_run": 2,
+   "reason": "random output"
+  },
+  {
+   "area": "function",
+   "name": "randomblob",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "nondeterministic",
+   "status": "unsupported",
+   "probe": "SELECT randomblob(1)",
+   "sqlite3": [
+    "\ufffd"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16,
+   "reason": "random output"
+  },
+  {
+   "area": "function",
+   "name": "rank",
+   "narg": 0,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT rank() OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "1",
+    "2"
+   ],
+   "probes_run": 1
+  },
+  {
+   "area": "function",
+   "name": "readfile",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "regexp",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "regexpi",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "replace",
+   "narg": 3,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT replace(1, 2, 3)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 8
+  },
+  {
+   "area": "function",
+   "name": "round",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT round(1)",
+   "sqlite3": [
+    "1.0"
+   ],
+   "flow": [
+    "1.0"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "round",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT round(1, 2)",
+   "sqlite3": [
+    "1.0"
+   ],
+   "flow": [
+    "1.0"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "row_number",
+   "narg": 0,
+   "kind": "window",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT row_number() OVER (ORDER BY a) FROM tt",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "1",
+    "2"
+   ],
+   "probes_run": 1
+  },
+  {
+   "area": "function",
+   "name": "rtreecheck",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "rtreedepth",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "rtreenode",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "rtrim",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT rtrim(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "rtrim",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT rtrim(1, 2)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "sha1",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sha1_query",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sha1b",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sha3",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sha3",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sha3_agg",
+   "narg": 1,
+   "kind": "aggregate",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sha3_agg",
+   "narg": 2,
+   "kind": "aggregate",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sha3_query",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sha3_query",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "shell_add_schema",
+   "narg": 3,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "shell_module_schema",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "shell_putsnl",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sign",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT sign(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "sin",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT sin(1)",
+   "sqlite3": [
+    "0.841470984807897"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "sinh",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT sinh(1)",
+   "sqlite3": [
+    "1.1752011936438"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "snippet",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sqlar_compress",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sqlar_uncompress",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "sqlite_compileoption_get",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT sqlite_compileoption_get(1)",
+   "sqlite3": [
+    "BUG_COMPATIBLE_20160819"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "sqlite_compileoption_used",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT sqlite_compileoption_used(1)",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "sqlite_log",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT sqlite_log(1, 2)",
+   "sqlite3": [],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "sqlite_source_id",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "intentional",
+   "status": "unsupported",
+   "probe": "SELECT sqlite_source_id()",
+   "sqlite3": [
+    "2025-06-12 13:14:41 f0ca7bba1c5e232e5d279fad6338121ab55af0c8c68c84cdfb18ba5114dcaapl"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 2,
+   "reason": "reports the library source id"
+  },
+  {
+   "area": "function",
+   "name": "sqlite_version",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "intentional",
+   "status": "supported",
+   "probe": "SELECT sqlite_version()",
+   "sqlite3": [
+    "3.51.0"
+   ],
+   "flow": [
+    "3.51.0"
+   ],
+   "probes_run": 2,
+   "reason": "reports the library version string"
+  },
+  {
+   "area": "function",
+   "name": "sqrt",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT sqrt(1)",
+   "sqlite3": [
+    "1.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "stmtrand",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "stmtrand",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "strftime",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT strftime(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "string_agg",
+   "narg": 2,
+   "kind": "window",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT string_agg(1, 2)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 21
+  },
+  {
+   "area": "function",
+   "name": "strtod",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "substr",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT substr(1, 2)",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "substr",
+   "narg": 3,
+   "kind": "scalar",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT substr(a, b, c) FROM tt",
+   "sqlite3": [
+    "3"
+   ],
+   "flow": [],
+   "probes_run": 8
+  },
+  {
+   "area": "function",
+   "name": "substring",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT substring(1, 2)",
+   "sqlite3": [],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "substring",
+   "narg": 3,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT substring(1, 2, 3)",
+   "sqlite3": [],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 8
+  },
+  {
+   "area": "function",
+   "name": "subtype",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT subtype(1)",
+   "sqlite3": [
+    "0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "sum",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT sum('2024-03-05 06:07:08')",
+   "sqlite3": [
+    "2024.0"
+   ],
+   "flow": [
+    "0.0"
+   ],
+   "probes_run": 24
+  },
+  {
+   "area": "function",
+   "name": "tan",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT tan(1)",
+   "sqlite3": [
+    "1.5574077246549"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "tanh",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT tanh(1)",
+   "sqlite3": [
+    "0.761594155955765"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "time",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT time(1)",
+   "sqlite3": [
+    "12:00:00"
+   ],
+   "flow": [
+    "12:00:00"
+   ],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "timediff",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT timediff(1, 2)",
+   "sqlite3": [
+    "-0000-00-01 00:00:00.000"
+   ],
+   "flow": [
+    "-0000-00-01 00:00:00.000"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "total",
+   "narg": 1,
+   "kind": "window",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT total(1)",
+   "sqlite3": [
+    "1.0"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 24
+  },
+  {
+   "area": "function",
+   "name": "total_changes",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT total_changes()",
+   "sqlite3": [
+    "3"
+   ],
+   "flow": [
+    "3"
+   ],
+   "probes_run": 2
+  },
+  {
+   "area": "function",
+   "name": "trim",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT trim(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "trim",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT trim(1, 2)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "trunc",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT trunc(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "typeof",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT typeof(1)",
+   "sqlite3": [
+    "integer"
+   ],
+   "flow": [
+    "integer"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "unhex",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT unhex(1)",
+   "sqlite3": [],
+   "flow": [],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "unhex",
+   "narg": 2,
+   "kind": "scalar",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT unhex('abc', 'b')",
+   "sqlite3": [],
+   "flow": [
+    "\ufffd"
+   ],
+   "probes_run": 14
+  },
+  {
+   "area": "function",
+   "name": "unicode",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT unicode(1)",
+   "sqlite3": [
+    "49"
+   ],
+   "flow": [
+    "49"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "unistr",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT unistr(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "unistr_quote",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT unistr_quote(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "unixepoch",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT unixepoch(1)",
+   "sqlite3": [
+    "-210866673600"
+   ],
+   "flow": [
+    "-210866673600"
+   ],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "unknown",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT unknown(1)",
+   "sqlite3": [],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 38
+  },
+  {
+   "area": "function",
+   "name": "unlikely",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT unlikely(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "upper",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT upper(1)",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "1"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "usleep",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "uuid",
+   "narg": 0,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "uuid_blob",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "uuid_str",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "writefile",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "zeroblob",
+   "narg": 1,
+   "kind": "scalar",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT zeroblob(1)",
+   "sqlite3": [],
+   "flow": [
+    "ERR unsupported function"
+   ],
+   "probes_run": 16
+  },
+  {
+   "area": "function",
+   "name": "zipfile",
+   "narg": -1,
+   "kind": "aggregate",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "function",
+   "name": "zipfile_cds",
+   "narg": -1,
+   "kind": "scalar",
+   "category": "shell-extension",
+   "status": "unprobed",
+   "probe": "",
+   "reason_unprobed": "sqlite3 CLI extension, not run"
+  },
+  {
+   "area": "keyword",
+   "name": "ABORT",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT OR ABORT INTO t VALUES(1,'q',1.0)"
+  },
+  {
+   "area": "keyword",
+   "name": "ACTION",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ch(x REFERENCES t(a) ON DELETE NO ACTION)"
+  },
+  {
+   "area": "keyword",
+   "name": "ADD",
+   "category": "core",
+   "status": "supported",
+   "probe": "ALTER TABLE t ADD COLUMN d"
+  },
+  {
+   "area": "keyword",
+   "name": "AFTER",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW BEGIN SELECT 1; END"
+  },
+  {
+   "area": "keyword",
+   "name": "ALL",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t UNION ALL SELECT x FROM u"
+  },
+  {
+   "area": "keyword",
+   "name": "ALTER",
+   "category": "core",
+   "status": "supported",
+   "probe": "ALTER TABLE t RENAME TO t2"
+  },
+  {
+   "area": "keyword",
+   "name": "ALWAYS",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "CREATE TABLE g(a, b GENERATED ALWAYS AS (a+1))",
+   "failing": "CREATE TABLE g(a, b GENERATED ALWAYS AS (a+1))",
+   "sqlite3": [],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "ANALYZE",
+   "category": "core",
+   "status": "supported",
+   "probe": "ANALYZE"
+  },
+  {
+   "area": "keyword",
+   "name": "AND",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT 1 AND 0"
+  },
+  {
+   "area": "keyword",
+   "name": "AS",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a AS z FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "ASC",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t ORDER BY a ASC"
+  },
+  {
+   "area": "keyword",
+   "name": "ATTACH",
+   "category": "core",
+   "status": "supported",
+   "probe": "ATTACH ':memory:' AS m"
+  },
+  {
+   "area": "keyword",
+   "name": "AUTOINCREMENT",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ai(a INTEGER PRIMARY KEY AUTOINCREMENT)"
+  },
+  {
+   "area": "keyword",
+   "name": "BEFORE",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TRIGGER g BEFORE DELETE ON t FOR EACH ROW BEGIN SELECT 1; END"
+  },
+  {
+   "area": "keyword",
+   "name": "BEGIN",
+   "category": "core",
+   "status": "supported",
+   "probe": "BEGIN; COMMIT"
+  },
+  {
+   "area": "keyword",
+   "name": "BETWEEN",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t WHERE a BETWEEN 1 AND 2"
+  },
+  {
+   "area": "keyword",
+   "name": "BY",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t ORDER BY a"
+  },
+  {
+   "area": "keyword",
+   "name": "CASCADE",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ch(x REFERENCES t(a) ON DELETE CASCADE)"
+  },
+  {
+   "area": "keyword",
+   "name": "CASE",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT CASE a WHEN 1 THEN 'one' ELSE 'other' END FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "CAST",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT CAST(b AS INTEGER) FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "CHECK",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ck(a CHECK(a>0))"
+  },
+  {
+   "area": "keyword",
+   "name": "COLLATE",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT b FROM t ORDER BY b COLLATE NOCASE"
+  },
+  {
+   "area": "keyword",
+   "name": "COLUMN",
+   "category": "core",
+   "status": "supported",
+   "probe": "ALTER TABLE t RENAME COLUMN b TO bb"
+  },
+  {
+   "area": "keyword",
+   "name": "COMMIT",
+   "category": "core",
+   "status": "supported",
+   "probe": "BEGIN; COMMIT"
+  },
+  {
+   "area": "keyword",
+   "name": "CONFLICT",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT INTO t VALUES(1,'q',1.0) ON CONFLICT(a) DO NOTHING"
+  },
+  {
+   "area": "keyword",
+   "name": "CONSTRAINT",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE cn(a, CONSTRAINT pk PRIMARY KEY(a))"
+  },
+  {
+   "area": "keyword",
+   "name": "CREATE",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE cr(a)"
+  },
+  {
+   "area": "keyword",
+   "name": "CROSS",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t CROSS JOIN u"
+  },
+  {
+   "area": "keyword",
+   "name": "CURRENT",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "CURRENT_DATE",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT length(CURRENT_DATE)",
+   "failing": "SELECT length(CURRENT_DATE)",
+   "sqlite3": [
+    "10"
+   ],
+   "flow": [
+    "ERR no such column"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "CURRENT_TIME",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT length(CURRENT_TIME)",
+   "failing": "SELECT length(CURRENT_TIME)",
+   "sqlite3": [
+    "8"
+   ],
+   "flow": [
+    "ERR no such column"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "CURRENT_TIMESTAMP",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT length(CURRENT_TIMESTAMP)",
+   "failing": "SELECT length(CURRENT_TIMESTAMP)",
+   "sqlite3": [
+    "19"
+   ],
+   "flow": [
+    "ERR no such column"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "DATABASE",
+   "category": "core",
+   "status": "supported",
+   "probe": "ATTACH DATABASE ':memory:' AS m"
+  },
+  {
+   "area": "keyword",
+   "name": "DEFAULT",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE d(a DEFAULT 5); INSERT INTO d DEFAULT VALUES; SELECT a FROM d"
+  },
+  {
+   "area": "keyword",
+   "name": "DEFERRABLE",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ch(x REFERENCES t(a) DEFERRABLE INITIALLY DEFERRED)"
+  },
+  {
+   "area": "keyword",
+   "name": "DEFERRED",
+   "category": "core",
+   "status": "supported",
+   "probe": "BEGIN DEFERRED; COMMIT"
+  },
+  {
+   "area": "keyword",
+   "name": "DELETE",
+   "category": "core",
+   "status": "supported",
+   "probe": "DELETE FROM t WHERE a=1"
+  },
+  {
+   "area": "keyword",
+   "name": "DESC",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t ORDER BY a DESC"
+  },
+  {
+   "area": "keyword",
+   "name": "DETACH",
+   "category": "core",
+   "status": "supported",
+   "probe": "ATTACH ':memory:' AS m; DETACH m"
+  },
+  {
+   "area": "keyword",
+   "name": "DISTINCT",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT DISTINCT b FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "DO",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT INTO t VALUES(1,'q',1.0) ON CONFLICT DO NOTHING"
+  },
+  {
+   "area": "keyword",
+   "name": "DROP",
+   "category": "core",
+   "status": "supported",
+   "probe": "DROP TABLE u"
+  },
+  {
+   "area": "keyword",
+   "name": "EACH",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW BEGIN SELECT 1; END"
+  },
+  {
+   "area": "keyword",
+   "name": "ELSE",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT CASE WHEN 1=2 THEN 1 ELSE 2 END"
+  },
+  {
+   "area": "keyword",
+   "name": "END",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT CASE WHEN 1 THEN 1 END"
+  },
+  {
+   "area": "keyword",
+   "name": "ESCAPE",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT 'a%' LIKE 'a\\%' ESCAPE '\\'",
+   "failing": "SELECT 'a%' LIKE 'a\\%' ESCAPE '\\'",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "0"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "EXCEPT",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t EXCEPT SELECT x FROM u"
+  },
+  {
+   "area": "keyword",
+   "name": "EXCLUDE",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t",
+   "failing": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t",
+   "sqlite3": [
+    "2",
+    "4"
+   ],
+   "flow": []
+  },
+  {
+   "area": "keyword",
+   "name": "EXCLUSIVE",
+   "category": "core",
+   "status": "supported",
+   "probe": "BEGIN EXCLUSIVE; COMMIT"
+  },
+  {
+   "area": "keyword",
+   "name": "EXISTS",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT EXISTS(SELECT 1 FROM t)"
+  },
+  {
+   "area": "keyword",
+   "name": "EXPLAIN",
+   "category": "core",
+   "status": "supported",
+   "probe": "EXPLAIN QUERY PLAN SELECT * FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "FAIL",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT OR FAIL INTO t VALUES(1,'q',1.0)"
+  },
+  {
+   "area": "keyword",
+   "name": "FILTER",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT count(*) FILTER (WHERE a>1) FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "FIRST",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT a FROM t ORDER BY c NULLS FIRST",
+   "failing": "SELECT a FROM t ORDER BY c NULLS FIRST",
+   "sqlite3": [
+    "3",
+    "1"
+   ],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "FOLLOWING",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "FOR",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW BEGIN SELECT 1; END"
+  },
+  {
+   "area": "keyword",
+   "name": "FOREIGN",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ch(x, FOREIGN KEY(x) REFERENCES t(a))"
+  },
+  {
+   "area": "keyword",
+   "name": "FROM",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "FULL",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t FULL JOIN u ON a=x"
+  },
+  {
+   "area": "keyword",
+   "name": "GENERATED",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "CREATE TABLE g(a, b GENERATED ALWAYS AS (a*2) STORED)",
+   "failing": "CREATE TABLE g(a, b GENERATED ALWAYS AS (a*2) STORED)",
+   "sqlite3": [],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "GLOB",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT b FROM t WHERE b GLOB 'x*'"
+  },
+  {
+   "area": "keyword",
+   "name": "GROUP",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT b, count(*) FROM t GROUP BY b"
+  },
+  {
+   "area": "keyword",
+   "name": "GROUPS",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT sum(a) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+   "failing": "SELECT sum(a) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+   "sqlite3": [
+    "1",
+    "3"
+   ],
+   "flow": []
+  },
+  {
+   "area": "keyword",
+   "name": "HAVING",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT b FROM t GROUP BY b HAVING count(*)>0"
+  },
+  {
+   "area": "keyword",
+   "name": "IF",
+   "category": "core",
+   "status": "supported",
+   "probe": "DROP TABLE IF EXISTS nosuch"
+  },
+  {
+   "area": "keyword",
+   "name": "IGNORE",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT OR IGNORE INTO t VALUES(1,'q',1.0)"
+  },
+  {
+   "area": "keyword",
+   "name": "IMMEDIATE",
+   "category": "core",
+   "status": "supported",
+   "probe": "BEGIN IMMEDIATE; COMMIT"
+  },
+  {
+   "area": "keyword",
+   "name": "IN",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t WHERE a IN (1,2)"
+  },
+  {
+   "area": "keyword",
+   "name": "INDEX",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE INDEX i ON t(c)"
+  },
+  {
+   "area": "keyword",
+   "name": "INDEXED",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t INDEXED BY ix WHERE b='x'"
+  },
+  {
+   "area": "keyword",
+   "name": "INITIALLY",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ch(x REFERENCES t(a) DEFERRABLE INITIALLY IMMEDIATE)"
+  },
+  {
+   "area": "keyword",
+   "name": "INNER",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t INNER JOIN u ON a=x"
+  },
+  {
+   "area": "keyword",
+   "name": "INSERT",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT INTO t VALUES(7,'q',1.0)"
+  },
+  {
+   "area": "keyword",
+   "name": "INSTEAD",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE VIEW v AS SELECT a FROM t; CREATE TRIGGER g INSTEAD OF DELETE ON v BEGIN SELECT 1; END"
+  },
+  {
+   "area": "keyword",
+   "name": "INTERSECT",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t INTERSECT SELECT x FROM u"
+  },
+  {
+   "area": "keyword",
+   "name": "INTO",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT INTO t VALUES(7,'q',1.0)"
+  },
+  {
+   "area": "keyword",
+   "name": "IS",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t WHERE c IS NULL"
+  },
+  {
+   "area": "keyword",
+   "name": "ISNULL",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT a FROM t WHERE c ISNULL",
+   "failing": "SELECT a FROM t WHERE c ISNULL",
+   "sqlite3": [
+    "3"
+   ],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "JOIN",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t JOIN u ON a=x"
+  },
+  {
+   "area": "keyword",
+   "name": "KEY",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE k(a PRIMARY KEY)"
+  },
+  {
+   "area": "keyword",
+   "name": "LAST",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT a FROM t ORDER BY c NULLS LAST",
+   "failing": "SELECT a FROM t ORDER BY c NULLS LAST",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "LEFT",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t LEFT JOIN u ON a=x"
+  },
+  {
+   "area": "keyword",
+   "name": "LIKE",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT b FROM t WHERE b LIKE 'x%'"
+  },
+  {
+   "area": "keyword",
+   "name": "LIMIT",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t LIMIT 1"
+  },
+  {
+   "area": "keyword",
+   "name": "MATCH",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ch(x REFERENCES t(a) MATCH SIMPLE)"
+  },
+  {
+   "area": "keyword",
+   "name": "MATERIALIZED",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "WITH w AS MATERIALIZED (SELECT a FROM t) SELECT * FROM w",
+   "failing": "WITH w AS MATERIALIZED (SELECT a FROM t) SELECT * FROM w",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "NATURAL",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT * FROM t NATURAL JOIN t3",
+   "failing": "SELECT * FROM t NATURAL JOIN t3",
+   "sqlite3": [],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "NO",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "WITH w AS NOT MATERIALIZED (SELECT a FROM t) SELECT * FROM w",
+   "failing": "WITH w AS NOT MATERIALIZED (SELECT a FROM t) SELECT * FROM w",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "NOT",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT NOT 1"
+  },
+  {
+   "area": "keyword",
+   "name": "NOTHING",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT INTO t VALUES(1,'q',1.0) ON CONFLICT DO NOTHING"
+  },
+  {
+   "area": "keyword",
+   "name": "NOTNULL",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT a FROM t WHERE c NOTNULL",
+   "failing": "SELECT a FROM t WHERE c NOTNULL",
+   "sqlite3": [
+    "1",
+    "2"
+   ],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "NULL",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT NULL"
+  },
+  {
+   "area": "keyword",
+   "name": "NULLS",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT a FROM t ORDER BY c NULLS FIRST",
+   "failing": "SELECT a FROM t ORDER BY c NULLS FIRST",
+   "sqlite3": [
+    "3",
+    "1"
+   ],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "OF",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TRIGGER g AFTER UPDATE OF b ON t FOR EACH ROW BEGIN SELECT 1; END"
+  },
+  {
+   "area": "keyword",
+   "name": "OFFSET",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t LIMIT 1 OFFSET 1"
+  },
+  {
+   "area": "keyword",
+   "name": "ON",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t JOIN u ON a=x"
+  },
+  {
+   "area": "keyword",
+   "name": "OR",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT 1 OR 0"
+  },
+  {
+   "area": "keyword",
+   "name": "ORDER",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t ORDER BY a"
+  },
+  {
+   "area": "keyword",
+   "name": "OTHERS",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS) FROM t",
+   "failing": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS) FROM t",
+   "sqlite3": [
+    "3",
+    "6"
+   ],
+   "flow": []
+  },
+  {
+   "area": "keyword",
+   "name": "OUTER",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t LEFT OUTER JOIN u ON a=x"
+  },
+  {
+   "area": "keyword",
+   "name": "OVER",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT row_number() OVER (ORDER BY a) FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "PARTITION",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT row_number() OVER (PARTITION BY b ORDER BY a) FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "PLAN",
+   "category": "core",
+   "status": "supported",
+   "probe": "EXPLAIN QUERY PLAN SELECT * FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "PRAGMA",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA user_version"
+  },
+  {
+   "area": "keyword",
+   "name": "PRECEDING",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "PRIMARY",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE k(a, PRIMARY KEY(a))"
+  },
+  {
+   "area": "keyword",
+   "name": "QUERY",
+   "category": "core",
+   "status": "supported",
+   "probe": "EXPLAIN QUERY PLAN SELECT * FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "RAISE",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TRIGGER g BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT,'no'); END; INSERT INTO t VALUES(8,'q',1.0)"
+  },
+  {
+   "area": "keyword",
+   "name": "RANGE",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT sum(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "RECURSIVE",
+   "category": "core",
+   "status": "supported",
+   "probe": "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT n FROM r"
+  },
+  {
+   "area": "keyword",
+   "name": "REFERENCES",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ch(x REFERENCES t(a) )"
+  },
+  {
+   "area": "keyword",
+   "name": "REGEXP",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT 'abc' REGEXP 'a.c'",
+   "failing": "SELECT 'abc' REGEXP 'a.c'",
+   "sqlite3": [
+    "1"
+   ],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "REINDEX",
+   "category": "core",
+   "status": "supported",
+   "probe": "REINDEX"
+  },
+  {
+   "area": "keyword",
+   "name": "RELEASE",
+   "category": "core",
+   "status": "supported",
+   "probe": "SAVEPOINT s; RELEASE s"
+  },
+  {
+   "area": "keyword",
+   "name": "RENAME",
+   "category": "core",
+   "status": "supported",
+   "probe": "ALTER TABLE t RENAME TO t2"
+  },
+  {
+   "area": "keyword",
+   "name": "REPLACE",
+   "category": "core",
+   "status": "supported",
+   "probe": "REPLACE INTO t VALUES(1,'q',1.0)"
+  },
+  {
+   "area": "keyword",
+   "name": "RESTRICT",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ch(x REFERENCES t(a) ON DELETE RESTRICT)"
+  },
+  {
+   "area": "keyword",
+   "name": "RETURNING",
+   "category": "core",
+   "status": "supported",
+   "probe": "DELETE FROM t WHERE a=1 RETURNING a"
+  },
+  {
+   "area": "keyword",
+   "name": "RIGHT",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t RIGHT JOIN u ON a=x"
+  },
+  {
+   "area": "keyword",
+   "name": "ROLLBACK",
+   "category": "core",
+   "status": "supported",
+   "probe": "BEGIN; ROLLBACK"
+  },
+  {
+   "area": "keyword",
+   "name": "ROW",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT (1,2)=(1,2)"
+  },
+  {
+   "area": "keyword",
+   "name": "ROWS",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "SAVEPOINT",
+   "category": "core",
+   "status": "supported",
+   "probe": "SAVEPOINT s; RELEASE s"
+  },
+  {
+   "area": "keyword",
+   "name": "SELECT",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT 1"
+  },
+  {
+   "area": "keyword",
+   "name": "SET",
+   "category": "core",
+   "status": "supported",
+   "probe": "UPDATE t SET b='q'"
+  },
+  {
+   "area": "keyword",
+   "name": "TABLE",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE tb(a)"
+  },
+  {
+   "area": "keyword",
+   "name": "TEMP",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TEMP TABLE tp(a)"
+  },
+  {
+   "area": "keyword",
+   "name": "TEMPORARY",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TEMPORARY TABLE tp(a)"
+  },
+  {
+   "area": "keyword",
+   "name": "THEN",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT CASE WHEN 1 THEN 2 END"
+  },
+  {
+   "area": "keyword",
+   "name": "TIES",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) FROM t",
+   "failing": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) FROM t",
+   "sqlite3": [
+    "3",
+    "6"
+   ],
+   "flow": []
+  },
+  {
+   "area": "keyword",
+   "name": "TO",
+   "category": "core",
+   "status": "supported",
+   "probe": "ALTER TABLE t RENAME TO t2"
+  },
+  {
+   "area": "keyword",
+   "name": "TRANSACTION",
+   "category": "core",
+   "status": "supported",
+   "probe": "BEGIN TRANSACTION; COMMIT TRANSACTION"
+  },
+  {
+   "area": "keyword",
+   "name": "TRIGGER",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW BEGIN SELECT 1; END"
+  },
+  {
+   "area": "keyword",
+   "name": "UNBOUNDED",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT sum(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "UNION",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t UNION SELECT x FROM u"
+  },
+  {
+   "area": "keyword",
+   "name": "UNIQUE",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE UNIQUE INDEX ux ON t(b)"
+  },
+  {
+   "area": "keyword",
+   "name": "UPDATE",
+   "category": "core",
+   "status": "supported",
+   "probe": "UPDATE t SET b='q'"
+  },
+  {
+   "area": "keyword",
+   "name": "USING",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "SELECT * FROM t JOIN t3 USING(a)",
+   "failing": "SELECT * FROM t JOIN t3 USING(a)",
+   "sqlite3": [],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "VACUUM",
+   "category": "core",
+   "status": "supported",
+   "probe": "VACUUM"
+  },
+  {
+   "area": "keyword",
+   "name": "VALUES",
+   "category": "core",
+   "status": "supported",
+   "probe": "VALUES(1),(2)"
+  },
+  {
+   "area": "keyword",
+   "name": "VIEW",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE VIEW v AS SELECT a FROM t"
+  },
+  {
+   "area": "keyword",
+   "name": "VIRTUAL",
+   "category": "core",
+   "status": "unsupported",
+   "probe": "CREATE VIRTUAL TABLE vt USING rtree(id, lo, hi)",
+   "failing": "CREATE VIRTUAL TABLE vt USING rtree(id, lo, hi)",
+   "sqlite3": [],
+   "flow": [
+    "ERR parse error"
+   ]
+  },
+  {
+   "area": "keyword",
+   "name": "WHEN",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT CASE WHEN 1 THEN 2 END"
+  },
+  {
+   "area": "keyword",
+   "name": "WHERE",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t WHERE a=1"
+  },
+  {
+   "area": "keyword",
+   "name": "WINDOW",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a)"
+  },
+  {
+   "area": "keyword",
+   "name": "WITH",
+   "category": "core",
+   "status": "supported",
+   "probe": "WITH w AS (SELECT 1) SELECT * FROM w"
+  },
+  {
+   "area": "keyword",
+   "name": "WITHOUT",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE wo(a PRIMARY KEY) WITHOUT ROWID"
+  },
+  {
+   "area": "error_order",
+   "name": "unknown table and unknown column",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT nosuchcol FROM nosuchtab"
+  },
+  {
+   "area": "error_order",
+   "name": "unknown column in INSERT list",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT INTO t(nosuch) VALUES(1)"
+  },
+  {
+   "area": "error_order",
+   "name": "too many values",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT INTO t VALUES(5,'q',1.0,9)"
+  },
+  {
+   "area": "error_order",
+   "name": "too few values",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT INTO t VALUES(5)"
+  },
+  {
+   "area": "error_order",
+   "name": "syntax error after FROM",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t WHERE"
+  },
+  {
+   "area": "error_order",
+   "name": "UPDATE unknown table and column",
+   "category": "core",
+   "status": "supported",
+   "probe": "UPDATE nosuch SET a=1 WHERE bogus=1"
+  },
+  {
+   "area": "error_order",
+   "name": "table exists",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE t(a)"
+  },
+  {
+   "area": "error_order",
+   "name": "duplicate column in CREATE",
+   "category": "core",
+   "status": "divergent",
+   "probe": "CREATE TABLE d(a, a)",
+   "failing": "CREATE TABLE d(a, a)",
+   "sqlite3": [
+    "ERR parse error"
+   ],
+   "flow": []
+  },
+  {
+   "area": "error_order",
+   "name": "scalar subquery with two columns",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t WHERE a = (SELECT 1,2)"
+  },
+  {
+   "area": "error_order",
+   "name": "compound column count",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT 1 UNION SELECT 1,2"
+  },
+  {
+   "area": "error_order",
+   "name": "ORDER BY term out of range",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t ORDER BY 5"
+  },
+  {
+   "area": "error_order",
+   "name": "aggregate in WHERE",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t WHERE sum(a)>1"
+  },
+  {
+   "area": "error_order",
+   "name": "function arity",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT abs()"
+  },
+  {
+   "area": "error_order",
+   "name": "unknown function",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT nosuchfn(1)"
+  },
+  {
+   "area": "error_order",
+   "name": "unknown function in untouched trigger",
+   "category": "core",
+   "status": "divergent",
+   "probe": "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT nosuchfn(); END; INSERT INTO t VALUES(5,'q',1.0); SELECT count(*) FROM t",
+   "failing": "INSERT INTO t VALUES(5,'q',1.0)",
+   "sqlite3": [
+    "ERR unsupported function"
+   ],
+   "flow": []
+  },
+  {
+   "area": "error_order",
+   "name": "view over a missing table",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE VIEW v AS SELECT * FROM nosuch; SELECT * FROM v"
+  },
+  {
+   "area": "error_order",
+   "name": "drop missing table",
+   "category": "core",
+   "status": "supported",
+   "probe": "DROP TABLE nosuch; DROP TABLE IF EXISTS nosuch"
+  },
+  {
+   "area": "error_order",
+   "name": "alter missing table",
+   "category": "core",
+   "status": "supported",
+   "probe": "ALTER TABLE nosuch RENAME TO x"
+  },
+  {
+   "area": "error_order",
+   "name": "index on missing table",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE INDEX i ON nosuch(a)"
+  },
+  {
+   "area": "error_order",
+   "name": "index on missing column",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE INDEX i ON t(nosuch)"
+  },
+  {
+   "area": "error_order",
+   "name": "USING a missing column",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT * FROM t JOIN t t2 USING(zzz)"
+  },
+  {
+   "area": "error_order",
+   "name": "LIMIT with text",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT a FROM t LIMIT 'x'"
+  },
+  {
+   "area": "error_order",
+   "name": "NOT NULL violation",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT INTO t(a) VALUES(7)"
+  },
+  {
+   "area": "error_order",
+   "name": "multi-row insert fails in the middle",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT INTO t VALUES(10,'q',1.0),(1,'dup',1.0),(11,'q',1.0); SELECT count(*) FROM t"
+  },
+  {
+   "area": "error_order",
+   "name": "error inside a transaction keeps it open",
+   "category": "core",
+   "status": "supported",
+   "probe": "BEGIN; INSERT INTO t VALUES(1,'dup',1.0); INSERT INTO t VALUES(20,'ok',1.0); COMMIT; SELECT count(*) FROM t"
+  },
+  {
+   "area": "error_order",
+   "name": "OR FAIL keeps earlier rows",
+   "category": "core",
+   "status": "supported",
+   "probe": "INSERT OR FAIL INTO t VALUES(30,'a',1.0),(1,'dup',1.0),(31,'b',1.0); SELECT count(*) FROM t"
+  },
+  {
+   "area": "error_order",
+   "name": "RAISE(ABORT) rolls back the statement",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TRIGGER g BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT,'no'); END; INSERT INTO t VALUES(40,'q',1.0); SELECT count(*) FROM t"
+  },
+  {
+   "area": "error_order",
+   "name": "syntax error in a later statement",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT 1; SELEC 2; SELECT 3"
+  },
+  {
+   "area": "error_order",
+   "name": "unknown pragma",
+   "category": "core",
+   "status": "supported",
+   "probe": "PRAGMA nosuchpragma"
+  },
+  {
+   "area": "error_order",
+   "name": "commit without transaction",
+   "category": "core",
+   "status": "supported",
+   "probe": "COMMIT"
+  },
+  {
+   "area": "error_order",
+   "name": "rollback without transaction",
+   "category": "core",
+   "status": "supported",
+   "probe": "ROLLBACK"
+  },
+  {
+   "area": "error_order",
+   "name": "nested BEGIN",
+   "category": "core",
+   "status": "supported",
+   "probe": "BEGIN; BEGIN; COMMIT"
+  },
+  {
+   "area": "error_order",
+   "name": "release unknown savepoint",
+   "category": "core",
+   "status": "supported",
+   "probe": "RELEASE nosuch"
+  },
+  {
+   "area": "error_order",
+   "name": "rename column that is missing",
+   "category": "core",
+   "status": "supported",
+   "probe": "ALTER TABLE t RENAME COLUMN nosuch TO z"
+  },
+  {
+   "area": "error_order",
+   "name": "drop column that is indexed or keyed",
+   "category": "core",
+   "status": "supported",
+   "probe": "ALTER TABLE t DROP COLUMN a"
+  },
+  {
+   "area": "error_order",
+   "name": "CHECK violation on UPDATE",
+   "category": "core",
+   "status": "supported",
+   "probe": "CREATE TABLE ck(a CHECK(a>0)); INSERT INTO ck VALUES(1); UPDATE ck SET a=-1"
+  },
+  {
+   "area": "error_order",
+   "name": "integer overflow in arithmetic",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT 9223372036854775807 + 1",
+   "failing": "SELECT 9223372036854775807 + 1",
+   "sqlite3": [
+    "9.22337203685478e+18"
+   ],
+   "flow": [
+    "-9223372036854775808"
+   ]
+  },
+  {
+   "area": "error_order",
+   "name": "division by zero",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT 1/0"
+  },
+  {
+   "area": "error_order",
+   "name": "abs of the smallest integer",
+   "category": "core",
+   "status": "divergent",
+   "probe": "SELECT abs(-9223372036854775808)",
+   "failing": "SELECT abs(-9223372036854775808)",
+   "sqlite3": [
+    "ERR parse error"
+   ],
+   "flow": [
+    "-9223372036854775808"
+   ]
+  },
+  {
+   "area": "error_order",
+   "name": "unrecognized token",
+   "category": "core",
+   "status": "supported",
+   "probe": "SELECT #"
+  }
+ ]
+}
