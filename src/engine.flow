@@ -3886,7 +3886,7 @@ function sql_remove_coldef(db: ptr<Database>, sql: string, sql_len: i32, colname
 # it before the column-list close paren. Returns a heap NUL-terminated copy;
 # *olen = length, or -1 when no column list exists (a CTAS table: its text
 # has no parens to append into — callers fall back to a full re-render).
-function sql_append_coldef(db: ptr<Database>, sql: string, sql_len: i32, cd: ColDef, olen: ptr<i32>) -> ptr<u8> {
+function sql_append_coldef(db: ptr<Database>, sql: string, sql_len: i32, cd: ColDef, raw: ptr<u8>, raw_len: i32, olen: ptr<i32>) -> ptr<u8> {
     if sql == null or sql_len < 1 {
         olen[0] = 0 - 1
         return null
@@ -3955,7 +3955,13 @@ function sql_append_coldef(db: ptr<Database>, sql: string, sql_len: i32, cd: Col
         olen[0] = 0 - 1
         return null
     }
-    let out_len: i32 = sql_len + cpos
+    # raw column text (a column with REFERENCES): sqlite appends the source
+    # text of the definition as it was written
+    let mut addlen: i32 = cpos
+    if raw != null {
+        addlen = 2 + raw_len
+    }
+    let out_len: i32 = sql_len + addlen
     let mut out: ptr<u8> = malloc((out_len + 1) as i64) as ptr<u8>
     let mut o: i32 = 0
     let mut k: i32 = 0
@@ -3964,11 +3970,23 @@ function sql_append_coldef(db: ptr<Database>, sql: string, sql_len: i32, cd: Col
         o = o + 1
         k = k + 1
     }
-    let mut c2: i32 = 0
-    while c2 < cpos {
-        out[o] = col[c2]
-        o = o + 1
-        c2 = c2 + 1
+    if raw != null {
+        out[o] = 44
+        out[o + 1] = 32
+        o = o + 2
+        let mut rk: i32 = 0
+        while rk < raw_len {
+            out[o] = raw[rk]
+            o = o + 1
+            rk = rk + 1
+        }
+    } else {
+        let mut c2: i32 = 0
+        while c2 < cpos {
+            out[o] = col[c2]
+            o = o + 1
+            c2 = c2 + 1
+        }
     }
     while close < sql_len {
         out[o] = sql[close]
@@ -4339,9 +4357,30 @@ function alter_add_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i32 
         db_set_err(db, "Cannot add a column with non-constant default")
         return 1
     }
+    # with foreign keys on, a REFERENCES column cannot take a non-NULL
+    # default into rows that exist (they would reference nothing)
+    if a[0].fk_count > 0 and db[0].foreign_keys == 1 and a[0].col.has_default == 1 and db[0].tables[ti].row_count > 0 {
+        let mut dnull: i32 = 0
+        if buf_eq_str_ci(a[0].col.dflt.b, "NULL") == 1 {
+            dnull = 1
+        }
+        if dnull == 0 {
+            db_set_err(db, "Cannot add a REFERENCES column with non-NULL default value")
+            return 1
+        }
+    }
     coldefarr_grow(&db[0].tables[ti].cols, &db[0].tables[ti].col_cap, ncols + 1)
     db[0].tables[ti].cols[ncols] = a[0].col
     db[0].tables[ti].col_count = ncols + 1
+    if a[0].fk_count > 0 {
+        let fkn: i32 = db[0].tables[ti].fk_count
+        fkarr_grow(&db[0].tables[ti].fks, &db[0].tables[ti].fk_cap, fkn + 1)
+        let mut fdef: FkDef = a[0].fks[0]
+        fdef.cnames[0] = a[0].col.name
+        fdef.cidx[0] = ncols
+        db[0].tables[ti].fks[fkn] = fdef
+        db[0].tables[ti].fk_count = fkn + 1
+    }
     if buf_len(a[0].chk.b) > 0 {
         namearr_grow(&db[0].tables[ti].checks, &db[0].tables[ti].checks_cap, db[0].tables[ti].check_count + 1)
         db[0].tables[ti].checks[db[0].tables[ti].check_count] = a[0].chk
@@ -4373,7 +4412,7 @@ function alter_add_column(db: ptr<Database>, ti: i32, a: ptr<AlterStmt>) -> i32 
     # keep the stored CREATE text in sync: append the new column to the
     # column list (CTAS text has no list — re-render from the schema)
     let mut sln: i32 = 0
-    let mut nsqn: ptr<u8> = sql_append_coldef(db, db[0].tables[ti].sql, db[0].tables[ti].sql_len, a[0].col, &sln)
+    let mut nsqn: ptr<u8> = sql_append_coldef(db, db[0].tables[ti].sql, db[0].tables[ti].sql_len, a[0].col, a[0].coltext, a[0].coltext_len, &sln)
     if sln < 0 {
         nsqn = render_create_table_sql(db, ti, &sln)
     }
@@ -4850,7 +4889,7 @@ function exec_drop(db: ptr<Database>, d: ptr<DropStmt>) -> i32 {
             ds.delete.schema = db[0].tables[ti].schema
             let mut drb: ResultBuf = rbuf_new()
             let mut dnr: i32 = 0
-            db[0].trig_off = 1
+            db[0].trig_off = ti + 1
             db[0].trig_depth = db[0].trig_depth + 1
             let drc: i32 = exec_delete(db, &dp, &ds.delete, &drb, &dnr, 1)
             db[0].trig_depth = db[0].trig_depth - 1
@@ -6459,8 +6498,9 @@ function fk_drain(db: ptr<Database>) -> i32 {
 #   CASCADE               -> child rows are deleted (ON DELETE) or their FK
 #                            columns set to the new parent key (ON UPDATE)
 #   SET NULL / SET DEFAULT-> child FK columns are nulled / set to defaults
-# Actions always apply immediately even for DEFERRABLE FKs (SQLite); they
-# never fire triggers and never count toward changes().
+# Actions always apply immediately even for DEFERRABLE FKs (SQLite). The rows
+# they change run the child table's triggers and count toward total_changes()
+# but not changes().
 # ============================================================================
 
 # 1 if some parent row in table pti (other than the row with rowid
@@ -6529,6 +6569,59 @@ function fk_persist_child(db: ptr<Database>, cti: i32, oldrow: Row, newrow: Row)
     return 0
 }
 
+# Write upd over child row crow (row index r of table cti) as a foreign key
+# action does: the child's BEFORE and AFTER UPDATE triggers fire for the
+# foreign key's columns, and the change counts toward total_changes() only.
+# RAISE(IGNORE) in a BEFORE trigger leaves the row alone. Returns 0, or 1 with
+# db.err set.
+function fk_apply_child_change(db: ptr<Database>, cti: i32, r: i32, crow: Row, upd: Row, f: FkDef) -> i32 {
+    let mut cols: ptr<NameBuf> = null
+    let mut ccap: i32 = 0
+    if db[0].trigger_count > 0 {
+        namearr_grow(&cols, &ccap, f.ncols + 1)
+        let mut c: i32 = 0
+        while c < f.ncols {
+            buf_copy(cols[c].b, 127, db[0].tables[cti].cols[f.cidx[c]].name.b, 128)
+            c = c + 1
+        }
+        let brc: i32 = fire_triggers(db, cti, TRG_EV_UPDATE, TRG_BEFORE, 1, upd, 1, crow, cols, f.ncols)
+        if brc == RAISE_IGNORE {
+            mem_free(cols as ptr<void>)
+            return 0
+        }
+        if brc != 0 {
+            mem_free(cols as ptr<void>)
+            return 1
+        }
+    }
+    let mut ri: i32 = r
+    if db[0].tables[cti].wr == 0 {
+        ri = row_idx_by_rowid(db, cti, crow.rowid)
+        if ri < 0 {
+            if cols != null {
+                mem_free(cols as ptr<void>)
+            }
+            return 0
+        }
+    }
+    if fk_persist_child(db, cti, crow, upd) != 0 {
+        if cols != null {
+            mem_free(cols as ptr<void>)
+        }
+        return 1
+    }
+    db[0].tables[cti].rows[ri] = upd
+    db[0].total_changes = db[0].total_changes + 1
+    if cols != null {
+        let arc: i32 = fire_triggers(db, cti, TRG_EV_UPDATE, TRG_AFTER, 1, upd, 1, crow, cols, f.ncols)
+        mem_free(cols as ptr<void>)
+        if arc != 0 and arc != RAISE_IGNORE {
+            return 1
+        }
+    }
+    return 0
+}
+
 # apply ON DELETE/ON UPDATE actions for parent row `prow` (old key) of table
 # pti. For an UPDATE, `newrow` carries the new referenced-key values and
 # CASCADE sets child FK columns to them; for a DELETE, newrow.ncols is 0 and
@@ -6582,10 +6675,12 @@ function fk_stmt_check(db: ptr<Database>) -> i32 {
 }
 
 function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is_update: i32, del_ctis: ptr<ptr<i32> >, del_ctis_cap: ptr<i32>, del_rids: ptr<ptr<i64> >, del_rids_cap: ptr<i32>, ndel: ptr<i32>) -> i32 {
-    let mut cti: i32 = 0
-    while cti < db[0].table_count {
-        let mut k: i32 = 0
-        while k < db[0].tables[cti].fk_count {
+    # newest foreign key first, the order sqlite runs the actions in (a later
+    # CREATE TABLE puts its constraints at the head of the parent's list)
+    let mut cti: i32 = db[0].table_count - 1
+    while cti >= 0 {
+        let mut k: i32 = db[0].tables[cti].fk_count - 1
+        while k >= 0 {
             let mut f: FkDef = db[0].tables[cti].fks[k]
             if buf_eq_ci(f.parent.b, db[0].tables[pti].name.b) == 1 {
                 let rpti: i32 = fk_resolve_parent(db, cti, k)
@@ -6595,7 +6690,7 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
                     return 1
                 }
                 if rpti != pti {
-                    k = k + 1
+                    k = k - 1
                     continue
                 }
                 f = db[0].tables[cti].fks[k]
@@ -6620,7 +6715,7 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
                         pc = pc + 1
                     }
                     if same == 1 {
-                        k = k + 1
+                        k = k - 1
                         continue
                     }
                 }
@@ -6665,11 +6760,9 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
                                     upd.cells[f.cidx[ci2]] = newrow.cells[f.pidx[ci2]]
                                     ci2 = ci2 + 1
                                 }
-                                if fk_persist_child(db, cti, crow, upd) != 0 {
-                                    row_free(&upd)
+                                if fk_apply_child_change(db, cti, r, crow, upd, f) != 0 {
                                     return 1
                                 }
-                                db[0].tables[cti].rows[r] = upd
                                 # the child's new values may violate its OWN
                                 # immediate FKs: re-check them now
                                 let mut kk: i32 = 0
@@ -6698,11 +6791,9 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
                                 upd.cells[f.cidx[ci2]] = v_null()
                                 ci2 = ci2 + 1
                             }
-                            if fk_persist_child(db, cti, crow, upd) != 0 {
-                                row_free(&upd)
+                            if fk_apply_child_change(db, cti, r, crow, upd, f) != 0 {
                                 return 1
                             }
-                            db[0].tables[cti].rows[r] = upd
                         } elif action == FK_ACT_SET_DEFAULT {
                             # the default values must reference an EXISTING
                             # parent key (other than the row being deleted /
@@ -6719,135 +6810,168 @@ function fk_parent_apply(db: ptr<Database>, pti: i32, prow: Row, newrow: Row, is
                                 row_free(&upd)
                                 return 1
                             }
-                            if fk_persist_child(db, cti, crow, upd) != 0 {
-                                row_free(&upd)
+                            if fk_apply_child_change(db, cti, r, crow, upd, f) != 0 {
                                 return 1
                             }
-                            db[0].tables[cti].rows[r] = upd
                         }
                     }
                     r = r + 1
                 }
             }
-            k = k + 1
+            k = k - 1
         }
-        cti = cti + 1
+        cti = cti - 1
     }
     return 0
 }
 
 # remove a queued cascade-delete target (table cti, rowid rid) from memory
-# and disk. Iterative WORKLIST: circular FK graphs (a <-> b ON DELETE
-# CASCADE) must not recurse — the old recursive form grew the stack without
-# bound on a cycle and segfaulted. Each (table, rowid) is processed at most
-# once; grandchild cascades discovered while removing a row are appended to
-# the worklist. `skip_ti`/`skip_rids` name the statement's DIRECT delete
-# rows (table skip_ti, rowids skip_rids[0..nskip)): those are already gone
-# from the b-tree (the caller deleted them) and are cleaned from memory by
-# the caller's own pass, so the worklist must not touch them again. No
-# triggers, no changes().
+# and disk, together with the rows its own foreign keys cascade to.
+# `skip_ti`/`skip_rids` name the statement's DIRECT delete rows (table
+# skip_ti, rowids skip_rids[0..nskip)): those are already gone from the
+# b-tree (the caller deleted them) and are cleaned from memory by the
+# caller's own pass, so the cascade must not touch them again. The removed
+# rows run the child table's delete triggers and count toward
+# total_changes() but not changes().
 function fk_cascade_remove(db: ptr<Database>, cti: i32, rid: i64, skip_ti: i32, skip_rids: ptr<i64>, nskip: i32) -> i32 {
-    let mut wcap: i32 = 16
-    let mut wc: ptr<i32> = i32arr_alloc(wcap)
-    let mut wr: ptr<i64> = i64arr_alloc(wcap)
-    let mut wn: i32 = 0
-    wc[0] = cti
-    wr[0] = rid
-    wn = 1
-    let mut head: i32 = 0
-    while head < wn {
-        let t2: i32 = wc[head]
-        let r2: i64 = wr[head]
-        head = head + 1
-        # the statement's own direct-delete rows are skipped: the caller
-        # already removed them from the b-tree and frees them from memory
-        if skip_ti >= 0 and t2 == skip_ti {
-            let mut sk: i32 = 0
-            let mut is_direct: i32 = 0
-            while sk < nskip {
-                if skip_rids[sk] == r2 {
-                    is_direct = 1
-                }
-                sk = sk + 1
+    return fk_cascade_rec(db, cti, rid, skip_ti, skip_rids, nskip, 0)
+}
+
+# One cascade-deleted row, then (inside it, as sqlite runs the sub-programs)
+# the rows its own foreign keys cascade to. The row leaves the b-tree before
+# its children are visited, so a cycle of cascades ends when it meets a row
+# that is already gone. The child table's BEFORE DELETE triggers fire before
+# the delete and its AFTER DELETE triggers after the cascade below it.
+function fk_cascade_rec(db: ptr<Database>, t2: i32, r2: i64, skip_ti: i32, skip_rids: ptr<i64>, nskip: i32, depth: i32) -> i32 {
+    if depth > 5000 {
+        db_set_err(db, "foreign key cascade is too deep")
+        return 1
+    }
+    # the statement's own direct-delete rows are skipped: the caller
+    # already removed them from the b-tree and frees them from memory
+    if skip_ti >= 0 and t2 == skip_ti {
+        let mut sk: i32 = 0
+        while sk < nskip {
+            if skip_rids[sk] == r2 {
+                return 0
             }
-            if is_direct == 1 {
-                continue
-            }
+            sk = sk + 1
         }
-        # find the row by rowid; already removed -> nothing to do
-        let mut idx: i32 = 0 - 1
-        let mut i: i32 = 0
-        while i < db[0].tables[t2].row_count {
-            if db[0].tables[t2].rows[i].rowid == r2 {
-                idx = i
-            }
-            i = i + 1
+    }
+    # find the row by rowid; already removed -> nothing to do
+    let mut idx: i32 = 0 - 1
+    let mut i: i32 = 0
+    while i < db[0].tables[t2].row_count {
+        if db[0].tables[t2].rows[i].rowid == r2 {
+            idx = i
         }
-        if idx < 0 {
-            continue
+        i = i + 1
+    }
+    if idx < 0 {
+        return 0
+    }
+    let row: Row = db[0].tables[t2].rows[idx]
+    let btrc: i32 = fire_triggers(db, t2, TRG_EV_DELETE, TRG_BEFORE, 0, row, 1, row, null, 0)
+    if btrc == RAISE_IGNORE {
+        return 0
+    }
+    if btrc != 0 {
+        return 1
+    }
+    # a BEFORE trigger may have removed or moved the row
+    idx = 0 - 1
+    i = 0
+    while i < db[0].tables[t2].row_count {
+        if db[0].tables[t2].rows[i].rowid == r2 {
+            idx = i
         }
-        let row: Row = db[0].tables[t2].rows[idx]
-        # grandchild cascades append to the worklist; deferred NO ACTION /
-        # RESTRICT children register for the boundary/COMMIT check
-        let mut dcs: ptr<i32> = null
-        let mut dcs_cap: i32 = 0
-        let mut drs: ptr<i64> = null
-        let mut drs_cap: i32 = 0
-        let mut nd: i32 = 0
-        let zr: Row = Row { cells: null, cap: 0, rowid: 0 }
-        if fk_parent_apply(db, t2, row, zr, 0, &dcs, &dcs_cap, &drs, &drs_cap, &nd) != 0 {
-            mem_free(wc as ptr<void>)
-            mem_free(wr as ptr<void>)
-            if dcs != null {
-                mem_free(dcs as ptr<void>)
-            }
-            if drs != null {
-                mem_free(drs as ptr<void>)
-            }
-            return 1
-        }
-        let mut q: i32 = 0
-        while q < nd {
-            i32arr_grow(&wc, &wcap, wn + 1)
-            i64arr_grow(&wr, &wcap, wn + 1)
-            wc[wn] = dcs[q]
-            wr[wn] = drs[q]
-            wn = wn + 1
-            q = q + 1
-        }
+        i = i + 1
+    }
+    if idx < 0 {
+        return 0
+    }
+    # grandchild cascades are collected; deferred NO ACTION / RESTRICT
+    # children register for the boundary/COMMIT check
+    let mut dcs: ptr<i32> = null
+    let mut dcs_cap: i32 = 0
+    let mut drs: ptr<i64> = null
+    let mut drs_cap: i32 = 0
+    let mut nd: i32 = 0
+    let zr: Row = Row { cells: null, cap: 0, rowid: 0 }
+    if fk_parent_apply(db, t2, row, zr, 0, &dcs, &dcs_cap, &drs, &drs_cap, &nd) != 0 {
         if dcs != null {
             mem_free(dcs as ptr<void>)
         }
         if drs != null {
             mem_free(drs as ptr<void>)
         }
-        if db_delete_row(db, t2, row) != 0 {
-            db_set_err(db, "delete failed")
-            mem_free(wc as ptr<void>)
-            mem_free(wr as ptr<void>)
-            return 1
-        }
-        # maintain every index on the table
-        let mut ki: i32 = 0
-        while ki < db[0].index_count {
-            if buf_eq_ci(db[0].indexes[ki].table.b, db[0].tables[t2].name.b) == 1 {
-                idx_maintain_delete(db, ki, row)
-            }
-            ki = ki + 1
-        }
-        # remove from memory (shift down)
-        let mut j2: i32 = idx
-        while j2 < db[0].tables[t2].row_count - 1 {
-            db[0].tables[t2].rows[j2] = db[0].tables[t2].rows[j2 + 1]
-            j2 = j2 + 1
-        }
-        db[0].tables[t2].row_count = db[0].tables[t2].row_count - 1
-        db[0].tables[t2].rows[db[0].tables[t2].row_count] = Row { cells: null, cap: 0, rowid: 0 }
-        row_free(&row)
+        return 1
     }
-    mem_free(wc as ptr<void>)
-    mem_free(wr as ptr<void>)
-    return 0
+    # the actions above can add and remove rows of this table
+    idx = 0 - 1
+    i = 0
+    while i < db[0].tables[t2].row_count {
+        if db[0].tables[t2].rows[i].rowid == r2 {
+            idx = i
+        }
+        i = i + 1
+    }
+    if idx < 0 {
+        if dcs != null {
+            mem_free(dcs as ptr<void>)
+        }
+        if drs != null {
+            mem_free(drs as ptr<void>)
+        }
+        return 0
+    }
+    if db_delete_row(db, t2, row) != 0 {
+        db_set_err(db, "delete failed")
+        if dcs != null {
+            mem_free(dcs as ptr<void>)
+        }
+        if drs != null {
+            mem_free(drs as ptr<void>)
+        }
+        return 1
+    }
+    db[0].total_changes = db[0].total_changes + 1
+    # maintain every index on the table
+    let mut ki: i32 = 0
+    while ki < db[0].index_count {
+        if buf_eq_ci(db[0].indexes[ki].table.b, db[0].tables[t2].name.b) == 1 {
+            idx_maintain_delete(db, ki, row)
+        }
+        ki = ki + 1
+    }
+    # remove from memory (shift down)
+    let mut j2: i32 = idx
+    while j2 < db[0].tables[t2].row_count - 1 {
+        db[0].tables[t2].rows[j2] = db[0].tables[t2].rows[j2 + 1]
+        j2 = j2 + 1
+    }
+    db[0].tables[t2].row_count = db[0].tables[t2].row_count - 1
+    db[0].tables[t2].rows[db[0].tables[t2].row_count] = Row { cells: null, cap: 0, rowid: 0 }
+    let mut q: i32 = 0
+    let mut rc: i32 = 0
+    while q < nd and rc == 0 {
+        rc = fk_cascade_rec(db, dcs[q], drs[q], skip_ti, skip_rids, nskip, depth + 1)
+        q = q + 1
+    }
+    if dcs != null {
+        mem_free(dcs as ptr<void>)
+    }
+    if drs != null {
+        mem_free(drs as ptr<void>)
+    }
+    if rc == 0 {
+        let atrc: i32 = fire_triggers(db, t2, TRG_EV_DELETE, TRG_AFTER, 0, row, 1, row, null, 0)
+        if atrc != 0 and atrc != RAISE_IGNORE {
+            rc = 1
+        }
+    }
+    row_free(&row)
+    return rc
 }
 
 # Parent-side ON DELETE actions for a row that OR REPLACE (or an UPDATE that
@@ -7040,7 +7164,7 @@ function ainc_prime_triggers(db: ptr<Database>, ti: i32, event: i32, upd_cols: p
 # rows hold. An UPDATE only looks at constraints whose child columns it sets
 # (and at self-references). The implicit DELETE of DROP TABLE skips this.
 function fk_child_prepare(db: ptr<Database>, ti: i32, is_update: i32, upd_cols: ptr<NameBuf>, upd_n: i32) -> i32 {
-    if db[0].foreign_keys == 0 or db[0].trig_off == 1 {
+    if db[0].foreign_keys == 0 or db[0].trig_off != 0 {
         return 0
     }
     let mut k: i32 = 0
@@ -8203,12 +8327,9 @@ function update_store_row(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>,
         row_free(&newrow)
         return btrc
     }
-    # FOREIGN KEY child-side check and parent-side ON UPDATE actions
+    # FOREIGN KEY child-side check (the parent-side ON UPDATE actions run when
+    # the row is written, just before its AFTER UPDATE triggers)
     if fk_update_child_check(db, ti, newrow, map, u[0].col_count) != 0 {
-        row_free(&newrow)
-        return erc
-    }
-    if fk_update_parent_actions(db, ti, row, newrow) != 0 {
         row_free(&newrow)
         return erc
     }
@@ -8373,6 +8494,11 @@ function update_persist_range(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateSt
                 }
             }
             ki = ki + 1
+        }
+        # FOREIGN KEY: parent-side ON UPDATE actions, then the AFTER UPDATE
+        # triggers (sqlite's order for each row)
+        if fk_update_parent_actions(db, ti, oldrows[i], row) != 0 {
+            return upd_err_rc(u)
         }
         # AFTER UPDATE triggers (row rewritten; OLD is the pre-update row)
         let atrc: i32 = fire_triggers(db, ti, TRG_EV_UPDATE, TRG_AFTER, 1, row, 1, oldrows[i], u[0].colnames, u[0].col_count)
@@ -8834,6 +8960,36 @@ function exec_update_inner(db: ptr<Database>, p: ptr<Parser>, u: ptr<UpdateStmt>
     return 0
 }
 
+# One deleted row's parent-side foreign key actions, run when the row has left
+# the b-tree and before its AFTER DELETE triggers (sqlite's order). Cascades
+# are removed now, depth first. del_rids lists the statement's deleted rows so
+# far, which a cascade leaves alone. Rows of the same table can go, so the
+# caller finds its place in the table again afterwards.
+function fk_delete_row_actions(db: ptr<Database>, ti: i32, row: Row, del_rids: ptr<i64>, ndel: i32) -> i32 {
+    if db[0].foreign_keys == 0 {
+        return 0
+    }
+    let mut dcs: ptr<i32> = null
+    let mut dcs_cap: i32 = 0
+    let mut drs: ptr<i64> = null
+    let mut drs_cap: i32 = 0
+    let mut nd: i32 = 0
+    let zr: Row = Row { cells: null, cap: 0, rowid: 0 }
+    let mut rc: i32 = fk_parent_apply(db, ti, row, zr, 0, &dcs, &dcs_cap, &drs, &drs_cap, &nd)
+    let mut q: i32 = 0
+    while rc == 0 and q < nd {
+        rc = fk_cascade_remove(db, dcs[q], drs[q], ti, del_rids, ndel)
+        q = q + 1
+    }
+    if dcs != null {
+        mem_free(dcs as ptr<void>)
+    }
+    if drs != null {
+        mem_free(drs as ptr<void>)
+    }
+    return rc
+}
+
 # DELETE FROM table [WHERE expr]
 function exec_delete_inner(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>, res: ptr<ResultBuf>, nres: ptr<i32>, mode: i32) -> i32 {
     let ti: i32 = find_table_sc(db, d[0].table.b, d[0].schema)
@@ -8939,11 +9095,29 @@ function exec_delete_inner(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>
         let mut sel: ptr<i32> = null
         let mut sel_cap: i32 = 0
         let _: i32 = ret_select(p, d[0].ret, ckeys, ncand, &sel, &sel_cap)
-        # write the selected rows in scan order (triggers fire here)
+        # write the selected rows in scan order (triggers fire here). A
+        # cascade into this table can remove a later candidate, and rows
+        # shift: find each candidate again by rowid.
+        let mut candr: ptr<i64> = null
+        if db[0].tables[ti].wr == 0 {
+            candr = i64arr_alloc(ncand + 1)
+            let mut cj: i32 = 0
+            while cj < ncand {
+                candr[cj] = db[0].tables[ti].rows[cand[cj]].rowid
+                cj = cj + 1
+            }
+        }
         let mut ci: i32 = 0
         while ci < ncand {
             if sel[ci] == 1 {
-                let ridx: i32 = cand[ci]
+                let mut ridx: i32 = cand[ci]
+                if candr != null {
+                    ridx = row_idx_by_rowid(db, ti, candr[ci])
+                    if ridx < 0 {
+                        ci = ci + 1
+                        continue
+                    }
+                }
                 let row: Row = db[0].tables[ti].rows[ridx]
                 # BEFORE DELETE triggers; RAISE(IGNORE) keeps the row
                 let btrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_BEFORE, 0, row, 1, row, null, 0)
@@ -8972,6 +9146,15 @@ function exec_delete_inner(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>
                     }
                     ki = ki + 1
                 }
+                i32arr_grow(&del, &del_cap, ndel + 1)
+                i64arr_grow(&del_rids, &del_rids_cap, ndel + 1)
+                del[ndel] = ridx
+                del_rids[ndel] = row.rowid
+                ndel = ndel + 1
+                # foreign key actions on the children, then the AFTER triggers
+                if fk_delete_row_actions(db, ti, row, del_rids, ndel) != 0 {
+                    return 1
+                }
                 let atrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_AFTER, 0, row, 1, row, null, 0)
                 if atrc != 0 and atrc != RAISE_IGNORE {
                     mem_free(del as ptr<void>)
@@ -8980,18 +9163,16 @@ function exec_delete_inner(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>
                     }
                     return atrc
                 }
-                i32arr_grow(&del, &del_cap, ndel + 1)
-                i64arr_grow(&del_rids, &del_rids_cap, ndel + 1)
-                del[ndel] = ridx
-                del_rids[ndel] = row.rowid
                 # RETURNING reflects the OLD (pre-delete) row values
                 ret_collect(db, p, ti, d[0].ret, row, &rrows, &rrows_cap, &rkeys, &rkeys_cap, &nrret)
-                ndel = ndel + 1
             }
             ci = ci + 1
         }
         mem_free(sel as ptr<void>)
         mem_free(cand as ptr<void>)
+        if candr != null {
+            mem_free(candr as ptr<void>)
+        }
         if ckeys != null {
             rowarr_free(ckeys, ncand)
         }
@@ -9035,8 +9216,25 @@ function exec_delete_inner(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>
                 }
                 ki = ki + 1
             }
-            # AFTER DELETE triggers (row is off the b-tree; in-memory removal and
-            # cell freeing happen below — firing here keeps row order)
+            i32arr_grow(&del, &del_cap, ndel + 1)
+            i64arr_grow(&del_rids, &del_rids_cap, ndel + 1)
+            del[ndel] = r
+            del_rids[ndel] = row.rowid
+            ndel = ndel + 1
+            # foreign key actions on the children, then the AFTER DELETE
+            # triggers (the row is off the b-tree; in-memory removal and cell
+            # freeing happen below, firing here keeps row order)
+            if fk_delete_row_actions(db, ti, row, del_rids, ndel) != 0 {
+                return 1
+            }
+            if db[0].tables[ti].wr == 0 {
+                # a cascade into this table can remove rows ahead of or
+                # behind this one: find the place in the scan again
+                r = row_idx_by_rowid(db, ti, row.rowid)
+                if r < 0 {
+                    r = db[0].tables[ti].row_count
+                }
+            }
             let atrc: i32 = fire_triggers(db, ti, TRG_EV_DELETE, TRG_AFTER, 0, row, 1, row, null, 0)
             if atrc != 0 and atrc != RAISE_IGNORE {
                 mem_free(del as ptr<void>)
@@ -9045,82 +9243,9 @@ function exec_delete_inner(db: ptr<Database>, p: ptr<Parser>, d: ptr<DeleteStmt>
                 }
                 return atrc
             }
-            i32arr_grow(&del, &del_cap, ndel + 1)
-            i64arr_grow(&del_rids, &del_rids_cap, ndel + 1)
-            del[ndel] = r
-            del_rids[ndel] = row.rowid
-            ndel = ndel + 1
             r = r + 1
         }
         corr_pop(p)
-    }
-    # FOREIGN KEY: parent-side ON DELETE actions for every deleted row (the
-    # rows are still in memory here — the del[] pass below removes them).
-    # Other-table CASCADE targets are removed immediately; same-table
-    # (self-referencing) targets are queued and removed after del[] so the
-    # indices stay valid.
-    if db[0].foreign_keys == 1 and ndel > 0 {
-        let mut dcs: ptr<i32> = null
-        let mut dcs_cap: i32 = 0
-        let mut drs: ptr<i64> = null
-        let mut drs_cap: i32 = 0
-        let mut nd: i32 = 0
-        let zr: Row = Row { cells: null, cap: 0, rowid: 0 }
-        let mut fki: i32 = 0
-        while fki < ndel {
-            let prow: Row = db[0].tables[ti].rows[del[fki]]
-            if fk_parent_apply(db, ti, prow, zr, 0, &dcs, &dcs_cap, &drs, &drs_cap, &nd) != 0 {
-                if dcs != null {
-                    mem_free(dcs as ptr<void>)
-                }
-                if drs != null {
-                    mem_free(drs as ptr<void>)
-                }
-                return 1
-            }
-            fki = fki + 1
-        }
-        # apply cross-table cascade deletes now (same-table ones after del[]).
-        # Both passes share one worklist per target and skip the statement's
-        # own direct-delete rows (del_rids) — those are already gone from the
-        # b-tree and the del[] memory pass below frees them.
-        let mut qi: i32 = 0
-        while qi < nd {
-            if dcs[qi] != ti {
-                if fk_cascade_remove(db, dcs[qi], drs[qi], ti, del_rids, ndel) != 0 {
-                    mem_free(dcs as ptr<void>)
-                    mem_free(drs as ptr<void>)
-                    return 1
-                }
-            }
-            qi = qi + 1
-        }
-        # same-table cascade targets: a target already in del[] is removed by
-        # the del[] pass below — skip it (its rowid is gone from the b-tree
-        # already); the rest are removed now by rowid lookup
-        let mut qi2: i32 = 0
-        while qi2 < nd {
-            if dcs[qi2] == ti {
-                let mut already: i32 = 0
-                let mut aj: i32 = 0
-                while aj < ndel {
-                    if del_rids[aj] == drs[qi2] {
-                        already = 1
-                    }
-                    aj = aj + 1
-                }
-                if already == 0 {
-                    if fk_cascade_remove(db, ti, drs[qi2], ti, del_rids, ndel) != 0 {
-                        mem_free(dcs as ptr<void>)
-                        mem_free(drs as ptr<void>)
-                        return 1
-                    }
-                }
-            }
-            qi2 = qi2 + 1
-        }
-        mem_free(dcs as ptr<void>)
-        mem_free(drs as ptr<void>)
     }
     # remove the direct rows from memory. ROWID tables: match by rowid,
     # because same-table cascades may have shifted the array and the
@@ -17507,7 +17632,7 @@ function validate_trigger_stmt(p: ptr<Parser>, db: ptr<Database>, s: ptr<Stmt>) 
 # (ok), RAISE_IGNORE (a BEFORE trigger asked to skip the row), or an error rc
 # (1 = abort, 2 = FAIL, 3 = ROLLBACK).
 function fire_triggers(db: ptr<Database>, ti: i32, event: i32, timing: i32, has_new: i32, newrow: Row, has_old: i32, oldrow: Row, upd_cols: ptr<NameBuf>, upd_n: i32) -> i32 {
-    if db[0].trigger_count == 0 or db[0].trig_off == 1 {
+    if db[0].trigger_count == 0 or db[0].trig_off == ti + 1 {
         return 0
     }
     let mut g: i32 = db[0].trigger_count - 1
@@ -19418,6 +19543,12 @@ export function stmt_free(s: ptr<Stmt>) {
     s[0].create.fks = null
     s[0].create.fk_cap = 0
     s[0].create.fk_count = 0
+    mem_free(s[0].alter.fks as ptr<void>)
+    s[0].alter.fks = null
+    s[0].alter.fk_cap = 0
+    s[0].alter.fk_count = 0
+    mem_free(s[0].alter.coltext as ptr<void>)
+    s[0].alter.coltext = null
     mem_free(s[0].create.checks as ptr<void>)
     s[0].create.checks = null
     s[0].create.checks_cap = 0
@@ -19607,7 +19738,8 @@ export function zero_stmt() -> Stmt {
                 name: NameBuf { b: [] }, tname: NameBuf { b: [] }, aff: 0, coll: 1, pk: 0, notnull: 0,
                 pk_rowid: 0, unique: 0, has_default: 0, dflt_lit: 0, dflt: NameBuf { b: [] }
             },
-            chk: NameBuf { b: [] }
+            chk: NameBuf { b: [] },
+            fks: null, fk_cap: 0, fk_count: 0, coltext: null, coltext_len: 0
         },
         trigger: TriggerStmt {
             name: NameBuf { b: [] }, schema: SCHEMA_MAIN, table: NameBuf { b: [] },

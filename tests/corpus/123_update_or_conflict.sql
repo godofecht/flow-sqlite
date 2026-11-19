@@ -1,0 +1,51 @@
+-- 123_update_or_conflict.sql (issue #3): UPDATE OR REPLACE / IGNORE / ABORT /
+-- FAIL / ROLLBACK. IGNORE skips a row that would break a UNIQUE or NOT NULL
+-- constraint, REPLACE deletes the row it collides with (and uses a NOT NULL
+-- column's DEFAULT), FAIL keeps the rows changed before the failure, ROLLBACK
+-- ends the transaction. A plain UPDATE that fails undoes the whole statement.
+CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b INT NOT NULL DEFAULT 5);
+INSERT INTO t VALUES (1,'x',1),(2,'y',2),(3,'z',3);
+UPDATE OR IGNORE t SET a = 'x' WHERE id = 2;
+SELECT * FROM t ORDER BY id;
+UPDATE OR REPLACE t SET a = 'x' WHERE id = 2;
+SELECT * FROM t ORDER BY id;
+UPDATE OR ABORT t SET a = 'z' WHERE id = 1;
+SELECT * FROM t ORDER BY id;
+UPDATE OR FAIL t SET a = 'q', id = 3 WHERE id IN (1,2);
+SELECT * FROM t ORDER BY id;
+UPDATE OR ROLLBACK t SET b = NULL;
+SELECT * FROM t ORDER BY id;
+UPDATE OR IGNORE t SET b = NULL;
+SELECT * FROM t ORDER BY id;
+UPDATE OR REPLACE t SET b = NULL;
+SELECT * FROM t ORDER BY id;
+UPDATE OR REPLACE t SET id = 3 WHERE id = 1;
+SELECT * FROM t ORDER BY id;
+INSERT INTO t VALUES (10,'k',10),(11,'l',11),(12,'m',12);
+UPDATE OR IGNORE t SET id = 12, a = 'zz' WHERE id = 10;
+SELECT * FROM t ORDER BY id;
+UPDATE OR IGNORE t SET a = 'l' WHERE id IN (10,12);
+SELECT * FROM t ORDER BY id;
+BEGIN;
+UPDATE OR ROLLBACK t SET a = 'l' WHERE id = 12;
+SELECT * FROM t ORDER BY id;
+COMMIT;
+UPDATE OR REPLACE t SET a = 'k' WHERE id = 12 RETURNING *;
+UPDATE OR FAIL t SET a = 'x2' WHERE id >= 10;
+SELECT * FROM t ORDER BY id;
+UPDATE OR FAIL t SET a = 'dup' WHERE id >= 10;
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;
+CREATE TABLE t(id INTEGER PRIMARY KEY, a INT NOT NULL);
+CREATE TABLE log(x);
+CREATE TRIGGER tu AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (new.id); END;
+INSERT INTO t VALUES (1,1),(2,2),(3,3);
+UPDATE t SET a = CASE WHEN id = 3 THEN NULL ELSE a + 10 END;
+SELECT * FROM t;
+SELECT * FROM log;
+BEGIN;
+UPDATE t SET a = CASE WHEN id = 3 THEN NULL ELSE a + 10 END;
+SELECT * FROM t;
+SELECT * FROM log;
+COMMIT;
+SELECT * FROM t;

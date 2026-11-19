@@ -257,8 +257,9 @@ export struct Database {
     fk_st_ti: ptr<i32>,
     fk_st_k: ptr<i32>,
     fk_st_rid: ptr<i64>,
-    trig_off: i32,      # 1 while DROP TABLE runs its implicit DELETE: foreign
-                        # key actions apply, triggers do not fire
+    trig_off: i32,      # 1 + the table index while DROP TABLE runs its implicit
+                        # DELETE: foreign key actions apply and the triggers of
+                        # the dropped table do not fire
     load_implicit: i32, # 1 while a schema load registers a table's constraint
                         # indexes (their catalog rows supply the root pages)
     ainc_n: i32,

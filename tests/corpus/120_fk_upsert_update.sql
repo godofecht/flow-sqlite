@@ -1,0 +1,37 @@
+-- 120_fk_upsert_update.sql (issue #3): ON CONFLICT DO UPDATE is an UPDATE of
+-- the conflicting row. When it sets a parent key the ON UPDATE action runs
+-- (CASCADE, SET NULL, RESTRICT, NO ACTION); when it sets a child column the
+-- new value must reference an existing parent; setting the INTEGER PRIMARY
+-- KEY moves the row.
+PRAGMA foreign_keys = ON;
+CREATE TABLE p(id INTEGER PRIMARY KEY, code TEXT UNIQUE, v INT);
+CREATE TABLE cc(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE TABLE cn(id INTEGER PRIMARY KEY, pc TEXT REFERENCES p(code) ON DELETE SET NULL ON UPDATE SET NULL);
+CREATE TABLE cr(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON UPDATE RESTRICT);
+CREATE TABLE ca(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id));
+INSERT INTO p VALUES (1,'a',1),(2,'b',2),(3,'c',3);
+INSERT INTO cc VALUES (1,1),(2,2),(3,3);
+INSERT INTO cn VALUES (1,'a'),(2,'b');
+INSERT INTO cr VALUES (1,3);
+INSERT INTO ca VALUES (1,2);
+-- DO UPDATE changing the parent key
+INSERT INTO p VALUES (1,'x',9) ON CONFLICT(id) DO UPDATE SET id = 10;
+SELECT * FROM p ORDER BY id;
+SELECT * FROM cc ORDER BY id;
+INSERT INTO p VALUES (5,'a',9) ON CONFLICT(code) DO UPDATE SET code = 'a2';
+SELECT * FROM p ORDER BY id;
+SELECT * FROM cn ORDER BY id;
+-- RESTRICT
+INSERT INTO p VALUES (3,'q',9) ON CONFLICT(id) DO UPDATE SET id = 30;
+SELECT * FROM p ORDER BY id;
+SELECT * FROM cr;
+-- NO ACTION (checked at statement end)
+INSERT INTO p VALUES (2,'q',9) ON CONFLICT(id) DO UPDATE SET id = 20;
+SELECT * FROM p ORDER BY id;
+SELECT * FROM cc ORDER BY id;
+SELECT * FROM ca;
+-- DO UPDATE on a child that points nowhere
+INSERT INTO ca VALUES (1,2) ON CONFLICT(id) DO UPDATE SET pid = 777;
+SELECT * FROM ca;
+INSERT INTO ca VALUES (1,2) ON CONFLICT(id) DO UPDATE SET pid = 3;
+SELECT * FROM ca;
