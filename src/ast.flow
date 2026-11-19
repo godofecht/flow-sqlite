@@ -612,6 +612,7 @@ export struct RetClause {
 }
 
 export struct UpdateStmt {
+    or_clause: i32,     # OR_NONE / OR_REPLACE / OR_IGNORE / OR_ABORT / OR_FAIL / OR_ROLLBACK
     table: NameBuf,
     schema: i32,        # SCHEMA_ANY / SCHEMA_MAIN / SCHEMA_TEMP
     col_count: i32,
@@ -742,5 +743,10 @@ export struct AlterStmt {
     new_name: NameBuf,   # RENAME TO target, or the new name for RENAME COLUMN
     old_col: NameBuf,    # RENAME COLUMN / DROP COLUMN source column
     col: ColDef,         # ADD COLUMN definition
-    chk: NameBuf         # ADD COLUMN's CHECK expression (raw SQL), if any
+    chk: NameBuf,        # ADD COLUMN's CHECK expression (raw SQL), if any
+    fks: ptr<FkDef>,     # ADD COLUMN ... REFERENCES: the constraint (fk_count 1)
+    fk_cap: i32,
+    fk_count: i32,
+    coltext: ptr<u8>,    # source text of that column definition, as sqlite stores it
+    coltext_len: i32
 }

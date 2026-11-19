@@ -3242,6 +3242,24 @@ function blob_literal_value(p: ptr<Parser>, t: ptr<Token>) -> Value {
 function parse_update(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
     p_advance(p)   # UPDATE
     s[0].kind = ST_UPDATE
+    # UPDATE OR <REPLACE|IGNORE|ABORT|FAIL|ROLLBACK> table SET ...
+    if p_accept_kw(p, "OR") == 1 {
+        if p_kw(p, "REPLACE") == 1 {
+            s[0].update.or_clause = OR_REPLACE
+        } elif p_kw(p, "IGNORE") == 1 {
+            s[0].update.or_clause = OR_IGNORE
+        } elif p_kw(p, "ABORT") == 1 {
+            s[0].update.or_clause = OR_ABORT
+        } elif p_kw(p, "FAIL") == 1 {
+            s[0].update.or_clause = OR_FAIL
+        } elif p_kw(p, "ROLLBACK") == 1 {
+            s[0].update.or_clause = OR_ROLLBACK
+        } else {
+            p_set_err(p, "expected REPLACE, IGNORE, ABORT, FAIL, or ROLLBACK")
+            return 0
+        }
+        p_advance(p)
+    }
     let mut usch: i32 = SCHEMA_ANY
     if p_read_tblname(p, s[0].update.table.b, 127, &usch, s[0].sname.b) == 0 {
         return 0
@@ -5208,6 +5226,7 @@ function parse_alter(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
 # minus the constraints SQLite forbids on added columns (PRIMARY KEY, UNIQUE,
 # AUTOINCREMENT). CHECK is allowed and stored as a table-level check.
 function parse_add_column(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
+    let col_tok: i32 = p[0].pos
     let mut cd: ColDef = ColDef {
         name: NameBuf { b: [] }, tname: NameBuf { b: [] }, aff: AFF_NONE, coll: 1, pk: 0, notnull: 0,
         pk_rowid: 0, unique: 0, has_default: 0, dflt_lit: 0, dflt: NameBuf { b: [] }
@@ -5263,9 +5282,9 @@ function parse_add_column(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
                 return 0
             }
         } elif p_kw(p, "REFERENCES") == 1 {
-            # parsed into s.create.fks (discarded for ALTER — the ADD COLUMN
-            # executor has its own path; the clause is accepted so the syntax
-            # round-trips, matching pre-milestone-39 behavior)
+            # the clause is parsed into s.create.fks and handed to the ALTER
+            # statement below
+            p_advance(p)
             let mut cc: ptr<NameBuf> = null
             let mut cccap2: i32 = 0
             namearr_grow(&cc, &cccap2, 1)
@@ -5299,6 +5318,17 @@ function parse_add_column(p: ptr<Parser>, s: ptr<Stmt>) -> i32 {
         }
     }
     s[0].alter.col = cd
+    # a column with a REFERENCES clause is stored as written, from its name
+    # to the end of the statement, and the constraint goes to the table
+    if s[0].create.fk_count > 0 {
+        s[0].alter.fks = s[0].create.fks
+        s[0].alter.fk_cap = s[0].create.fk_cap
+        s[0].alter.fk_count = s[0].create.fk_count
+        s[0].create.fks = null
+        s[0].create.fk_cap = 0
+        s[0].create.fk_count = 0
+        s[0].alter.coltext = p_capture_sql(p, col_tok, p[0].pos, &s[0].alter.coltext_len)
+    }
     return 1
 }
 
