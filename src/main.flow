@@ -7,6 +7,7 @@
 import sqlite.dbtypes { Database, ResultBuf, rbuf_new, rbuf_free }
 import sqlite.engine { db_open, db_close, db_exec, db_query_i64, db_query_str, db_run }
 import sqlite.value { Value, fmt_i64, str_eq, buf_copy, buf_len, TYPE_TEXT }
+import sqlite.tokenizer { Token, tokenize, TK_EOF, TK_BAD }
 
 extern {
     function printf(fmt: string, val: i64) -> i32
@@ -3476,6 +3477,31 @@ function main() -> i32 {
     pass = pass + run_check_ok(dbp, "DROP TABLE wr3;", "wr cleanup 4")
     total = total + 1
     pass = pass + run_check_ok(dbp, "DROP TABLE wr4;", "wr cleanup 5")
+
+    # ---- tokenizer: a full token array must report overflow ----
+    # eight tokens in an eight-slot array leave no room for TK_EOF. tokenize
+    # used to return 8 with no terminator, and db_run_loop then read slot 8.
+    let mut tk: array<Token, 9> = []
+    tk[8].kind = TK_BAD
+    let tk_full: i32 = tokenize("1 2 3 4 5 6 7 8", tk, 8)
+    if tk_full < 0 and tk[8].kind == TK_BAD {
+        pass = pass + 1
+    } else {
+        header("  FAIL tokenize: full array must return a negative code")
+    }
+    total = total + 1
+    let tk_fit: i32 = tokenize("1 2 3 4 5 6 7 8", tk, 9)
+    if tk_fit == 9 and tk[8].kind == TK_EOF {
+        pass = pass + 1
+    } else {
+        header("  FAIL tokenize: TK_EOF must close the stream")
+    }
+    total = total + 1
+    # 64 and 128 tokens are the parser's first two array sizes
+    pass = pass + run_check(dbp, "SELECT 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1", 32, "statement of exactly 64 tokens")
+    total = total + 1
+    pass = pass + run_check(dbp, "SELECT 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1", 64, "statement of exactly 128 tokens")
+    total = total + 1
 
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")

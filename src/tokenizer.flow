@@ -90,8 +90,8 @@ function copy_raw_up(p: ptr<u8>, start: i32, len: i32, t: ptr<Token>) {
     t[0].up[cap] = 0
 }
 
-# Tokenize sql into toks (max max_toks). Returns token count, or a negative
-# error code. A TK_EOF token is always appended.
+# Tokenize sql into toks (max max_toks). Returns the token count including the
+# closing TK_EOF, or a negative code when toks is too small to hold them all.
 export function tokenize(sql: string, toks: ptr<Token>, max_toks: i32) -> i32 {
     let p: ptr<u8> = sql
     let mut i: i32 = 0
@@ -130,19 +130,20 @@ export function tokenize(sql: string, toks: ptr<Token>, max_toks: i32) -> i32 {
             }
         }
         let c: i32 = p[i] as i32
-        if c == 0 {
-            if n < max_toks {
-                let mut t: Token = empty_token()
-                t.kind = TK_EOF
-                t.start = i
-                t.len = 0
-                toks[n] = t
-                n = n + 1
-            }
-            return n
-        }
+        # every token, TK_EOF included, needs a slot. A statement whose token
+        # count equals max_toks has no room for TK_EOF, and returning without
+        # one lets the parser walk past the end of the array.
         if n >= max_toks {
             return 0 - 1
+        }
+        if c == 0 {
+            let mut t: Token = empty_token()
+            t.kind = TK_EOF
+            t.start = i
+            t.len = 0
+            toks[n] = t
+            n = n + 1
+            return n
         }
         if is_word_start(c) == 1 {
             let mut len: i32 = 0
