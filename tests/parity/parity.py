@@ -194,7 +194,7 @@ def run_sqlite(sql, workdir, nrec):
     """Run the script in sqlite3. Returns one text chunk per record: the rows
     from stdout followed by that record's error lines from stderr."""
     db = os.path.join(workdir, "oracle.db")
-    p = subprocess.run([SQLITE3, "-header", db], input=sql.encode(), capture_output=True, timeout=FLOW_TIMEOUT)
+    p = subprocess.run([SQLITE3, "-escape", "off", "-header", db], input=sql.encode(), capture_output=True, timeout=FLOW_TIMEOUT)
     out = p.stdout.decode(errors="replace").replace("\r\n", "\n")
     chunks = split_chunks(out, nrec)
     errs = {}

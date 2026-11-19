@@ -1,7 +1,7 @@
 {
  "schema_version": 1,
  "generated_by": "python3 tests/parity/parity.py",
- "flow_sqlite_commit": "f9118ea1ca70d1accaea5202a836a62f45762865",
+ "flow_sqlite_commit": "28d5d8e74702a7f685a6a5fa501b7090ec2efc6c",
  "reference": {
   "engine": "sqlite3 CLI",
   "version": "3.51.0 2025-06-12 13:14:41 f0ca7bba1c5e232e5d279fad6338121ab55af0c8c68c84cdfb18ba5114dcaapl (64-bit)",
