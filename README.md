@@ -58,7 +58,11 @@ FLOW_HOST=python flow run src/main.flow
 FLOW_HOST=python flow run src/repl.flow
 python3 tests/difftest.py
 python3 tests/bench_cli.py
+python3 tests/parity/parity.py          # regenerate compat/parity_dashboard.{md,json}
+python3 tests/parity/parity.py --check  # fail if a record that matched before no longer matches
 ```
+
+`tests/parity/parity.py` fetches a pinned slice of the upstream sqllogictest corpus into `.upstream/`, runs it through flow-sqlite and sqlite3, and writes the parity dashboard in `compat/`. The pass rate there is generated from the run.
 
 The REPL persists to `repl.db`. `tests/difftest.py` builds the tested checkout hermetically and compares every corpus script with `sqlite3`. `tests/verify_clean.sh` verifies a tag/branch/commit from a clean checkout.
 
