@@ -17,8 +17,14 @@ extern {
     function flw_localtime_r(t: ptr<i64>, tm: ptr<u8>) -> ptr<u8>
     function flw_strftime(out: ptr<u8>, max: i64, fmt: string, tm: ptr<u8>) -> i64
     function malloc(size: i64) -> ptr<void>
+    # libm reached through shims (flw_math1 / flw_math2, defined below)
+    function flw_math1(op: i32, x: f64) -> f64
+    function flw_math2(op: i32, x: f64, y: f64) -> f64
 }
 
+@cEmbed("#include <math.h>")
+@cEmbed("static inline double flw_math1(int32_t op, double x) { switch (op) { case 0: return acos(x); case 1: return acosh(x); case 2: return asin(x); case 3: return asinh(x); case 4: return atan(x); case 5: return atanh(x); case 6: return ceil(x); case 7: return cos(x); case 8: return cosh(x); case 9: return exp(x); case 10: return floor(x); case 11: return log(x); case 12: return log10(x); case 13: return log2(x); case 14: return sin(x); case 15: return sinh(x); case 16: return sqrt(x); case 17: return tan(x); case 18: return tanh(x); case 19: return trunc(x); } return 0.0; }")
+@cEmbed("static inline double flw_math2(int32_t op, double x, double y) { switch (op) { case 0: return atan2(x, y); case 1: return fmod(x, y); case 2: return pow(x, y); } return 0.0; }")
 @cEmbed("#include <time.h>")
 @cEmbed("static inline int64_t flw_unix_time(int64_t* p) { return (int64_t)time((time_t*)p); }")
 @cEmbed("static inline uint8_t* flw_localtime_r(int64_t* t, uint8_t* tm) { return (uint8_t*)localtime_r((const time_t*)t, (struct tm*)tm); }")
@@ -737,25 +743,52 @@ export function fmt_i64(dst: ptr<u8>, cap: i32, x: i64) -> i32 {
 # the result has no '.', 'e' or 'E' (so 42.0 displays "42.0", 0.3333... keeps
 # 15 significant digits)
 export function fmt_f64(dst: ptr<u8>, cap: i32, x: f64) -> i32 {
-    snprintf(dst, cap as i64, "%.15g", x)
+    # sqlite prints infinities as Inf / -Inf and never prints a negative zero
+    if x > 1.7976931348623157e308 {
+        return buf_set_str(dst, cap - 1, "Inf")
+    }
+    if x < 0.0 - 1.7976931348623157e308 {
+        return buf_set_str(dst, cap - 1, "-Inf")
+    }
+    let mut y: f64 = x
+    if y == 0.0 {
+        y = 0.0
+    }
+    snprintf(dst, cap as i64, "%.15g", y)
     let n: i32 = buf_len(dst)
-    let mut has_dot: i32 = 0
+    # sqlite keeps a ".0" in the mantissa: 42 -> 42.0 and 1e+15 -> 1.0e+15
+    let mut dot: i32 = 0 - 1
+    let mut epos: i32 = 0 - 1
     let mut i: i32 = 0
     while i < n {
         let c: i32 = dst[i] as i32
-        if c == 46 or c == 101 or c == 69 {   # '.' 'e' 'E'
-            has_dot = 1
+        if c == 46 {
+            dot = i
+        }
+        if c == 101 or c == 69 {
+            epos = i
             break
         }
         i = i + 1
     }
-    if has_dot == 0 and n + 2 < cap {
+    if dot >= 0 or n + 2 >= cap {
+        return n
+    }
+    if epos < 0 {
         dst[n] = 46       # '.'
         dst[n + 1] = 48   # '0'
         dst[n + 2] = 0
         return n + 2
     }
-    return n
+    # shift the exponent right by two and insert ".0" before it
+    let mut k: i32 = n
+    while k >= epos {
+        dst[k + 2] = dst[k]
+        k = k - 1
+    }
+    dst[epos] = 46
+    dst[epos + 1] = 48
+    return n + 2
 }
 
 # write the display form of a value into a buffer; returns length
@@ -1987,6 +2020,36 @@ export const FN_SCALAR_CHANGES: i32 = 133
 export const FN_SCALAR_TOTAL_CHANGES: i32 = 134
 export const FN_SCALAR_TIMEDIFF: i32 = 135
 export const FN_SCALAR_UNHEX: i32 = 136
+export const FN_SCALAR_ACOS: i32 = 137
+export const FN_SCALAR_ACOSH: i32 = 138
+export const FN_SCALAR_ASIN: i32 = 139
+export const FN_SCALAR_ASINH: i32 = 140
+export const FN_SCALAR_ATAN: i32 = 141
+export const FN_SCALAR_ATAN2: i32 = 142
+export const FN_SCALAR_ATANH: i32 = 143
+export const FN_SCALAR_CEIL: i32 = 144
+export const FN_SCALAR_CEILING: i32 = 145
+export const FN_SCALAR_COS: i32 = 146
+export const FN_SCALAR_COSH: i32 = 147
+export const FN_SCALAR_DEGREES: i32 = 148
+export const FN_SCALAR_EXP: i32 = 149
+export const FN_SCALAR_FLOOR: i32 = 150
+export const FN_SCALAR_LN: i32 = 151
+export const FN_SCALAR_LOG: i32 = 152
+export const FN_SCALAR_LOG10: i32 = 153
+export const FN_SCALAR_LOG2: i32 = 154
+export const FN_SCALAR_MOD: i32 = 155
+export const FN_SCALAR_PI: i32 = 156
+export const FN_SCALAR_POW: i32 = 157
+export const FN_SCALAR_POWER: i32 = 158
+export const FN_SCALAR_RADIANS: i32 = 159
+export const FN_SCALAR_SIGN: i32 = 160
+export const FN_SCALAR_SIN: i32 = 161
+export const FN_SCALAR_SINH: i32 = 162
+export const FN_SCALAR_SQRT: i32 = 163
+export const FN_SCALAR_TAN: i32 = 164
+export const FN_SCALAR_TANH: i32 = 165
+export const FN_SCALAR_TRUNC: i32 = 166
 
 # coerce a value to a number for numeric function args (substr/round/instr's
 # position args): text parses as int or real, non-numeric text is 0
@@ -2002,6 +2065,224 @@ function v_to_num(v: Value) -> Value {
         return v_real(parse_f64_span(pv, 0, v.tlen))
     }
     return text_num_prefix(pv, v.tlen, 0)
+}
+
+
+# ---- math functions (sqlite3 math.c) ----------------------------------------
+# Each argument goes through sqlite3_value_numeric_type: INTEGER and REAL pass,
+# text that reads as a whole number (surrounding blanks allowed) is converted,
+# everything else (NULL, BLOB, other text) makes the result NULL. Results are
+# REAL; a NaN result is NULL; ceil/floor/trunc keep an INTEGER argument as is.
+function v_is_blank(c: i32) -> i32 {
+    if c == 32 or (c >= 9 and c <= 13) {
+        return 1
+    }
+    return 0
+}
+
+# integer text that overflows i64 reads as REAL; lim is the digit string of
+# the largest magnitude that still fits (9223372036854775807 or ...808)
+function v_digits_fit(p: ptr<u8>, s: i32, n: i32, neg: i32) -> i32 {
+    let mut i: i32 = s
+    if p[i] == 45 or p[i] == 43 {
+        i = i + 1
+    }
+    while i < s + n and p[i] == 48 {
+        i = i + 1
+    }
+    let nd: i32 = s + n - i
+    if nd < 19 {
+        return 1
+    }
+    if nd > 19 {
+        return 0
+    }
+    let mut lim: string = "9223372036854775807"
+    if neg == 1 {
+        lim = "9223372036854775808"
+    }
+    let lp: ptr<u8> = lim
+    let mut k: i32 = 0
+    while k < 19 {
+        let d: i32 = p[i + k] as i32
+        let l: i32 = lp[k] as i32
+        if d < l {
+            return 1
+        }
+        if d > l {
+            return 0
+        }
+        k = k + 1
+    }
+    return 1
+}
+
+function v_numeric_type(v: Value) -> Value {
+    if v.t == TYPE_INTEGER or v.t == TYPE_REAL {
+        return v
+    }
+    if v.t != TYPE_TEXT {
+        return v_null()
+    }
+    let p: ptr<u8> = v.txt
+    let mut s: i32 = 0
+    let mut e: i32 = v.tlen
+    while s < e and v_is_blank(p[s] as i32) == 1 {
+        s = s + 1
+    }
+    while e > s and v_is_blank(p[e - 1] as i32) == 1 {
+        e = e - 1
+    }
+    let n: i32 = e - s
+    if n <= 0 {
+        return v_null()
+    }
+    if span_is_int(p, s, n) == 1 {
+        let mut neg: i32 = 0
+        if p[s] == 45 {
+            neg = 1
+        }
+        if v_digits_fit(p, s, n, neg) == 1 {
+            return v_int(parse_i64_span(p, s, n))
+        }
+        return v_real(parse_f64_span(p, s, n))
+    }
+    if span_is_num_text(p, s, n) == 1 {
+        return v_real(parse_f64_span(p, s, n))
+    }
+    return v_null()
+}
+
+function v_num_f64(n: Value) -> f64 {
+    if n.t == TYPE_INTEGER {
+        return n.i as f64
+    }
+    return n.r
+}
+
+function v_math_result(r: f64) -> Value {
+    if r != r {
+        return v_null()
+    }
+    return v_real(r)
+}
+
+export function v_math_apply(fnc: i32, a: Value, b: Value, nargs: i32) -> Value {
+    if fnc == FN_SCALAR_PI {
+        return v_real(3.141592653589793)
+    }
+    let na: Value = v_numeric_type(a)
+    if na.t == TYPE_NULL {
+        return v_null()
+    }
+    let x: f64 = v_num_f64(na)
+    if fnc == FN_SCALAR_ATAN2 or fnc == FN_SCALAR_MOD or fnc == FN_SCALAR_POW
+        or fnc == FN_SCALAR_POWER or (fnc == FN_SCALAR_LOG and nargs >= 2) {
+        let nb: Value = v_numeric_type(b)
+        if nb.t == TYPE_NULL {
+            return v_null()
+        }
+        let y: f64 = v_num_f64(nb)
+        if fnc == FN_SCALAR_ATAN2 {
+            return v_math_result(flw_math2(0, x, y))
+        }
+        if fnc == FN_SCALAR_MOD {
+            return v_math_result(flw_math2(1, x, y))
+        }
+        if fnc == FN_SCALAR_LOG {
+            # log(B, X): base first. A base at or below 1 or a non-positive X is NULL.
+            if x <= 1.0 or y <= 0.0 {
+                return v_null()
+            }
+            if x == 2.0 {
+                return v_math_result(flw_math1(13, y))
+            }
+            if x == 10.0 {
+                return v_math_result(flw_math1(12, y))
+            }
+            return v_math_result(flw_math1(11, y) / flw_math1(11, x))
+        }
+        return v_math_result(flw_math2(2, x, y))
+    }
+    if fnc == FN_SCALAR_CEIL or fnc == FN_SCALAR_CEILING {
+        if na.t == TYPE_INTEGER {
+            return na
+        }
+        return v_math_result(flw_math1(6, x))
+    }
+    if fnc == FN_SCALAR_FLOOR {
+        if na.t == TYPE_INTEGER {
+            return na
+        }
+        return v_math_result(flw_math1(10, x))
+    }
+    if fnc == FN_SCALAR_TRUNC {
+        if na.t == TYPE_INTEGER {
+            return na
+        }
+        return v_math_result(flw_math1(19, x))
+    }
+    if fnc == FN_SCALAR_SIGN {
+        if x < 0.0 {
+            return v_int(0 - 1)
+        }
+        if x > 0.0 {
+            return v_int(1)
+        }
+        return v_int(0)
+    }
+    if fnc == FN_SCALAR_DEGREES {
+        return v_math_result(x * (180.0 / 3.141592653589793))
+    }
+    if fnc == FN_SCALAR_RADIANS {
+        return v_math_result(x * (3.141592653589793 / 180.0))
+    }
+    if fnc == FN_SCALAR_LN or fnc == FN_SCALAR_LOG or fnc == FN_SCALAR_LOG10 or fnc == FN_SCALAR_LOG2 {
+        if x <= 0.0 {
+            return v_null()
+        }
+        if fnc == FN_SCALAR_LN {
+            return v_math_result(flw_math1(11, x))
+        }
+        if fnc == FN_SCALAR_LOG2 {
+            return v_math_result(flw_math1(13, x))
+        }
+        return v_math_result(flw_math1(12, x))
+    }
+    let mut op: i32 = 0 - 1
+    if fnc == FN_SCALAR_ACOS {
+        op = 0
+    } elif fnc == FN_SCALAR_ACOSH {
+        op = 1
+    } elif fnc == FN_SCALAR_ASIN {
+        op = 2
+    } elif fnc == FN_SCALAR_ASINH {
+        op = 3
+    } elif fnc == FN_SCALAR_ATAN {
+        op = 4
+    } elif fnc == FN_SCALAR_ATANH {
+        op = 5
+    } elif fnc == FN_SCALAR_COS {
+        op = 7
+    } elif fnc == FN_SCALAR_COSH {
+        op = 8
+    } elif fnc == FN_SCALAR_EXP {
+        op = 9
+    } elif fnc == FN_SCALAR_SIN {
+        op = 14
+    } elif fnc == FN_SCALAR_SINH {
+        op = 15
+    } elif fnc == FN_SCALAR_SQRT {
+        op = 16
+    } elif fnc == FN_SCALAR_TAN {
+        op = 17
+    } elif fnc == FN_SCALAR_TANH {
+        op = 18
+    }
+    if op < 0 {
+        return v_null()
+    }
+    return v_math_result(flw_math1(op, x))
 }
 
 # apply scalar function fnc to args a/b/c (nargs used by coalesce). a is always
@@ -2095,6 +2376,9 @@ export function v_scalar_apply(fnc: i32, a: Value, b: Value, c: Value, nargs: i3
     }
     if fnc == FN_SCALAR_UNICODE {
         return v_scalar_unicode(a)
+    }
+    if fnc >= FN_SCALAR_ACOS and fnc <= FN_SCALAR_TRUNC {
+        return v_math_apply(fnc, a, b, nargs)
     }
     if fnc == FN_SCALAR_SQLITE_VERSION {
         let mut vbuf: array<u8, 16> = []
