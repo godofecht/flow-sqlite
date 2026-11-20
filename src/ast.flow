@@ -235,6 +235,37 @@ export const FN_SQLITE_COMPILEOPTION_GET: i32 = 180
 export const FN_SQLITE_COMPILEOPTION_USED: i32 = 181
 export const FN_SQLITE_LOG: i32 = 182
 export const FN_UNKNOWN: i32 = 183
+# math functions (sqlite3 math.c set); dispatched by v_math_apply in value.flow
+export const FN_ACOS: i32 = 137
+export const FN_ACOSH: i32 = 138
+export const FN_ASIN: i32 = 139
+export const FN_ASINH: i32 = 140
+export const FN_ATAN: i32 = 141
+export const FN_ATAN2: i32 = 142
+export const FN_ATANH: i32 = 143
+export const FN_CEIL: i32 = 144
+export const FN_CEILING: i32 = 145
+export const FN_COS: i32 = 146
+export const FN_COSH: i32 = 147
+export const FN_DEGREES: i32 = 148
+export const FN_EXP: i32 = 149
+export const FN_FLOOR: i32 = 150
+export const FN_LN: i32 = 151
+export const FN_LOG: i32 = 152
+export const FN_LOG10: i32 = 153
+export const FN_LOG2: i32 = 154
+export const FN_MOD: i32 = 155
+export const FN_PI: i32 = 156
+export const FN_POW: i32 = 157
+export const FN_POWER: i32 = 158
+export const FN_RADIANS: i32 = 159
+export const FN_SIGN: i32 = 160
+export const FN_SIN: i32 = 161
+export const FN_SINH: i32 = 162
+export const FN_SQRT: i32 = 163
+export const FN_TAN: i32 = 164
+export const FN_TANH: i32 = 165
+export const FN_TRUNC: i32 = 166
 
 # ---- trigger timing / event / RAISE codes ----
 export const TRG_BEFORE: i32 = 1
