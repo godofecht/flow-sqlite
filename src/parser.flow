@@ -48,6 +48,7 @@ import sqlite.ast {
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
     FN_RTRIM, FN_HEX, FN_UNHEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    FN_ACOS, FN_ACOSH, FN_ASIN, FN_ASINH, FN_ATAN, FN_ATAN2, FN_ATANH, FN_CEIL, FN_CEILING, FN_COS, FN_COSH, FN_DEGREES, FN_EXP, FN_FLOOR, FN_LN, FN_LOG, FN_LOG10, FN_LOG2, FN_MOD, FN_PI, FN_POW, FN_POWER, FN_RADIANS, FN_SIGN, FN_SIN, FN_SINH, FN_SQRT, FN_TAN, FN_TANH, FN_TRUNC,
     FN_DATE, FN_TIME, FN_DATETIME, FN_JULIANDAY, FN_UNIXEPOCH, FN_STRFTIME, FN_TIMEDIFF,
     FN_PRINTF, FN_FORMAT, FN_QUOTE, FN_CHAR, FN_UNICODE, FN_RANDOM,
     FN_SQLITE_VERSION, FN_LAST_INSERT_ROWID, FN_CHANGES, FN_TOTAL_CHANGES,
@@ -1897,6 +1898,96 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     if str_eq(fname, "NONE") == 1 and p_kw(p, "TOTAL_CHANGES") {
         fname = "TOTAL_CHANGES"
     }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ACOS") {
+        fname = "ACOS"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ACOSH") {
+        fname = "ACOSH"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ASIN") {
+        fname = "ASIN"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ASINH") {
+        fname = "ASINH"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ATAN") {
+        fname = "ATAN"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ATAN2") {
+        fname = "ATAN2"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ATANH") {
+        fname = "ATANH"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "CEIL") {
+        fname = "CEIL"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "CEILING") {
+        fname = "CEILING"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "COS") {
+        fname = "COS"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "COSH") {
+        fname = "COSH"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "DEGREES") {
+        fname = "DEGREES"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "EXP") {
+        fname = "EXP"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "FLOOR") {
+        fname = "FLOOR"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LN") {
+        fname = "LN"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LOG") {
+        fname = "LOG"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LOG10") {
+        fname = "LOG10"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LOG2") {
+        fname = "LOG2"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "MOD") {
+        fname = "MOD"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "PI") {
+        fname = "PI"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "POW") {
+        fname = "POW"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "POWER") {
+        fname = "POWER"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "RADIANS") {
+        fname = "RADIANS"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SIGN") {
+        fname = "SIGN"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SIN") {
+        fname = "SIN"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SINH") {
+        fname = "SINH"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SQRT") {
+        fname = "SQRT"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "TAN") {
+        fname = "TAN"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "TANH") {
+        fname = "TANH"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "TRUNC") {
+        fname = "TRUNC"
+    }
     if str_eq(fname, "NONE") == 1 and p_kw(p, "GROUP_CONCAT") {
         fname = "GROUP_CONCAT"
     }
@@ -2066,6 +2157,96 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     }
     if str_eq(fname, "RAISE") {
         fnc = FN_RAISE
+    }
+    if str_eq(fname, "ACOS") {
+        fnc = FN_ACOS
+    }
+    if str_eq(fname, "ACOSH") {
+        fnc = FN_ACOSH
+    }
+    if str_eq(fname, "ASIN") {
+        fnc = FN_ASIN
+    }
+    if str_eq(fname, "ASINH") {
+        fnc = FN_ASINH
+    }
+    if str_eq(fname, "ATAN") {
+        fnc = FN_ATAN
+    }
+    if str_eq(fname, "ATAN2") {
+        fnc = FN_ATAN2
+    }
+    if str_eq(fname, "ATANH") {
+        fnc = FN_ATANH
+    }
+    if str_eq(fname, "CEIL") {
+        fnc = FN_CEIL
+    }
+    if str_eq(fname, "CEILING") {
+        fnc = FN_CEILING
+    }
+    if str_eq(fname, "COS") {
+        fnc = FN_COS
+    }
+    if str_eq(fname, "COSH") {
+        fnc = FN_COSH
+    }
+    if str_eq(fname, "DEGREES") {
+        fnc = FN_DEGREES
+    }
+    if str_eq(fname, "EXP") {
+        fnc = FN_EXP
+    }
+    if str_eq(fname, "FLOOR") {
+        fnc = FN_FLOOR
+    }
+    if str_eq(fname, "LN") {
+        fnc = FN_LN
+    }
+    if str_eq(fname, "LOG") {
+        fnc = FN_LOG
+    }
+    if str_eq(fname, "LOG10") {
+        fnc = FN_LOG10
+    }
+    if str_eq(fname, "LOG2") {
+        fnc = FN_LOG2
+    }
+    if str_eq(fname, "MOD") {
+        fnc = FN_MOD
+    }
+    if str_eq(fname, "PI") {
+        fnc = FN_PI
+    }
+    if str_eq(fname, "POW") {
+        fnc = FN_POW
+    }
+    if str_eq(fname, "POWER") {
+        fnc = FN_POWER
+    }
+    if str_eq(fname, "RADIANS") {
+        fnc = FN_RADIANS
+    }
+    if str_eq(fname, "SIGN") {
+        fnc = FN_SIGN
+    }
+    if str_eq(fname, "SIN") {
+        fnc = FN_SIN
+    }
+    if str_eq(fname, "SINH") {
+        fnc = FN_SINH
+    }
+    if str_eq(fname, "SQRT") {
+        fnc = FN_SQRT
+    }
+    if str_eq(fname, "TAN") {
+        fnc = FN_TAN
+    }
+    if str_eq(fname, "TANH") {
+        fnc = FN_TANH
+    }
+    if str_eq(fname, "TRUNC") {
+        fnc = FN_TRUNC
     }
     if str_eq(fname, "ROW_NUMBER") {
         fnc = FN_ROW_NUMBER
@@ -2336,6 +2517,28 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
         armin = 2
         armax = 2
     }
+    if fnc >= FN_ACOS and fnc <= FN_TRUNC {
+        armin = 1
+        armax = 1
+        if fnc == FN_ATAN2 or fnc == FN_MOD or fnc == FN_POW or fnc == FN_POWER {
+            armin = 2
+            armax = 2
+        }
+        if fnc == FN_LOG {
+            armax = 2
+        }
+        if fnc == FN_PI {
+            armin = 0
+            armax = 0
+        }
+    }
+    # f(*) is only valid for count(); on a scalar function sqlite reports the
+    # arity error
+    if fnc >= 100 and fnc < 200 and p[0].arena[node].right >= 0 and
+       p[0].arena[p[0].arena[node].right].kind == EX_STAR {
+        p_set_err(p, p_err_two(p_err_two("wrong number of arguments to function ", fname_lower(fnc)), "()"))
+        return 0
+    }
     if armin >= 0 and (nargs < armin or (armax >= 0 and nargs > armax)) {
         p_set_err(p, p_err_two(p_err_two("wrong number of arguments to function ", fname_lower(fnc)), "()"))
         return 0
@@ -2343,6 +2546,12 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     if p_accept_op(p, ")") == 0 {
         p_set_err(p, "expected )")
         return 0
+    }
+    # pi() takes no arguments and never changes: fold it to a literal
+    if fnc == FN_PI {
+        p[0].arena[node].kind = EX_LITERAL
+        p[0].arena[node].lit = v_real(3.141592653589793)
+        return node
     }
     # FILTER (WHERE expr) — allowed on aggregate functions, with or without an
     # OVER clause; rejected on window-only and non-aggregate functions. The
@@ -2602,6 +2811,96 @@ export function fname_lower(fnc: i32) -> string {
     }
     if fnc == FN_TOTAL_CHANGES {
         return "total_changes"
+    }
+    if fnc == FN_ACOS {
+        return "acos"
+    }
+    if fnc == FN_ACOSH {
+        return "acosh"
+    }
+    if fnc == FN_ASIN {
+        return "asin"
+    }
+    if fnc == FN_ASINH {
+        return "asinh"
+    }
+    if fnc == FN_ATAN {
+        return "atan"
+    }
+    if fnc == FN_ATAN2 {
+        return "atan2"
+    }
+    if fnc == FN_ATANH {
+        return "atanh"
+    }
+    if fnc == FN_CEIL {
+        return "ceil"
+    }
+    if fnc == FN_CEILING {
+        return "ceiling"
+    }
+    if fnc == FN_COS {
+        return "cos"
+    }
+    if fnc == FN_COSH {
+        return "cosh"
+    }
+    if fnc == FN_DEGREES {
+        return "degrees"
+    }
+    if fnc == FN_EXP {
+        return "exp"
+    }
+    if fnc == FN_FLOOR {
+        return "floor"
+    }
+    if fnc == FN_LN {
+        return "ln"
+    }
+    if fnc == FN_LOG {
+        return "log"
+    }
+    if fnc == FN_LOG10 {
+        return "log10"
+    }
+    if fnc == FN_LOG2 {
+        return "log2"
+    }
+    if fnc == FN_MOD {
+        return "mod"
+    }
+    if fnc == FN_PI {
+        return "pi"
+    }
+    if fnc == FN_POW {
+        return "pow"
+    }
+    if fnc == FN_POWER {
+        return "power"
+    }
+    if fnc == FN_RADIANS {
+        return "radians"
+    }
+    if fnc == FN_SIGN {
+        return "sign"
+    }
+    if fnc == FN_SIN {
+        return "sin"
+    }
+    if fnc == FN_SINH {
+        return "sinh"
+    }
+    if fnc == FN_SQRT {
+        return "sqrt"
+    }
+    if fnc == FN_TAN {
+        return "tan"
+    }
+    if fnc == FN_TANH {
+        return "tanh"
+    }
+    if fnc == FN_TRUNC {
+        return "trunc"
     }
     return "function"
 }
