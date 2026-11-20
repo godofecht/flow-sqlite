@@ -2264,6 +2264,13 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
         }
     }
     # (zero-argument calls: the closing paren is consumed below)
+    # count() with no argument counts rows, like count(*)
+    if fnc == FN_COUNT and nargs == 0 {
+        let cstar: i32 = p_new_expr(p)
+        p[0].arena[cstar].kind = EX_STAR
+        p[0].arena[node].right = cstar
+        nargs = 1
+    }
     # MIN/MAX with 2+ args are the scalar min()/max() functions
     if (fnc == FN_MIN or fnc == FN_MAX) and nargs >= 2 {
         if fnc == FN_MIN {

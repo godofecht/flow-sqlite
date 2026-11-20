@@ -8,7 +8,7 @@
 import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_eq_ci, buf_eq_str_ci,
     buf_set_str, buf_len, buf_copy, apply_affinity, aff_dominate, col_affinity, v_compare,
-    v_compare_coll, v_truth, v_format, v_format_alloc, v_like, v_glob, v_cast,    v_scalar_apply, v_scalar_apply_more, v_scalar_concat, v_rand_next, fmt_i64,
+    v_compare_coll, v_truth, v_format, v_format_alloc, v_like, v_glob, v_cast,    v_scalar_apply, v_scalar_apply_more, v_scalar_concat, v_int_of, v_rand_next, fmt_i64,
     parse_i64_span,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, TYPE_BLOB, AFF_NONE,
     AFF_INTEGER, AFF_REAL, AFF_TEXT, COLL_BINARY, COLL_NOCASE, COLL_RTRIM
@@ -10452,6 +10452,8 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel
     let is_distinct: i32 = e.op
     let mut vals: ptr<Value> = null
     let mut vals_cap: i32 = 0
+    let mut seps: ptr<Value> = null
+    let mut seps_cap: i32 = 0
     let mut nvals: i32 = 0
     let mut i: i32 = 0
     while i < nsel {
@@ -10484,6 +10486,12 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel
         }
         valarr_grow(&vals, &vals_cap, nvals + 1)
         vals[nvals] = v
+        # group_concat(X, SEP): each value is joined to the previous one by
+        # the separator of its own row
+        if fnc == FN_GROUP_CONCAT and e.col >= 0 {
+            valarr_grow(&seps, &seps_cap, nvals + 1)
+            seps[nvals] = eval_expr(p, src_rows[sel_idx[start + i]], e.col)
+        }
         nvals = nvals + 1
         i = i + 1
     }
@@ -10493,19 +10501,9 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel
         return v_int(c)
     }
     if fnc == FN_GROUP_CONCAT {
-        # separator: evaluated against the group's first row (SQLite's
-        # groupConcatStep consumes the separator per row, but a non-constant
-        # separator is pathological; this matches the common literal case)
-        let mut sep: Value = v_null()
-        if e.col >= 0 {
-            sep = eval_expr(p, src_rows[sel_idx[start]], e.col)
-        } else {
-            # group_concat(X) defaults to ',' like SQLite
-            let mut scomma: array<u8, 2> = []
-            scomma[0] = 44
-            sep = v_text(scomma, 0, 1)
-        }
-        return eval_agg_concat_vals(db, p, sep, vals, nvals)
+        let r: Value = eval_agg_concat_vals(db, p, seps, vals, nvals)
+        mem_free(seps as ptr<void>)
+        return r
     }
     if fnc == FN_MIN or fnc == FN_MAX {
         let mut best: Value = v_null()
@@ -10580,50 +10578,66 @@ function eval_agg_one(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, sel
 # GROUP_CONCAT finalize over the collected (non-NULL, FILTER/DISTINCT-
 # filtered) values: join with the separator (default ','), rendering numbers
 # like the CLI. An empty input produces NULL, not an empty string.
-function eval_agg_concat_vals(db: ptr<Database>, p: ptr<Parser>, sep: Value, vals: ptr<Value>, nvals: i32) -> Value {
-    if sep.t != TYPE_TEXT and sep.t != TYPE_BLOB {
-        let mut sbuf: array<u8, 64> = []
-        let sn: i32 = v_format(sep, sbuf, 63)
-        sep = v_text(sbuf, 0, sn)
+function eval_agg_concat_vals(db: ptr<Database>, p: ptr<Parser>, seps: ptr<Value>, vals: ptr<Value>, nvals: i32) -> Value {
+    if nvals == 0 {
+        mem_free(vals as ptr<void>)
+        return v_null()
     }
-    let mut out: array<u8, 1024> = []
-    let mut op: i32 = 0
+    # the text of every value and separator, then one exact-size copy
+    let mut vp: ptr<ptr<u8> > = malloc((nvals as i64) * 8) as ptr<ptr<u8> >
+    let mut vl: ptr<i32> = malloc((nvals as i64) * 4) as ptr<i32>
+    let mut sp: ptr<ptr<u8> > = malloc((nvals as i64) * 8) as ptr<ptr<u8> >
+    let mut sl: ptr<i32> = malloc((nvals as i64) * 4) as ptr<i32>
+    let mut total: i64 = 0
     let mut k: i32 = 0
     while k < nvals {
-        if k > 0 and op < 1020 {
-            let mut j: i32 = 0
-            while j < sep.tlen and op < 1020 {
-                out[op] = sep.txt[j]
-                op = op + 1
-                j = j + 1
+        vp[k] = v_format_alloc(vals[k], &vl[k])
+        total = total + (vl[k] as i64)
+        sp[k] = null
+        sl[k] = 0
+        if k > 0 {
+            if seps == null {
+                let cm: ptr<u8> = malloc(2) as ptr<u8>
+                cm[0] = 44
+                cm[1] = 0
+                sp[k] = cm
+                sl[k] = 1
+            } elif seps[k].t != TYPE_NULL {
+                sp[k] = v_format_alloc(seps[k], &sl[k])
             }
-        }
-        let v: Value = vals[k]
-        if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
-            let mut j2: i32 = 0
-            while j2 < v.tlen and op < 1020 {
-                out[op] = v.txt[j2]
-                op = op + 1
-                j2 = j2 + 1
-            }
-        } else {
-            let mut nbuf: array<u8, 64> = []
-            let nn: i32 = v_format(v, nbuf, 63)
-            let mut j3: i32 = 0
-            while j3 < nn and op < 1020 {
-                out[op] = nbuf[j3]
-                op = op + 1
-                j3 = j3 + 1
-            }
+            total = total + (sl[k] as i64)
         }
         k = k + 1
     }
-    mem_free(vals as ptr<void>)
-    if nvals == 0 {
-        return v_null()
+    let mut out: ptr<u8> = malloc(total + 1) as ptr<u8>
+    let mut op: i32 = 0
+    k = 0
+    while k < nvals {
+        let mut j: i32 = 0
+        while j < sl[k] {
+            out[op] = sp[k][j]
+            op = op + 1
+            j = j + 1
+        }
+        let mut j2: i32 = 0
+        while j2 < vl[k] {
+            out[op] = vp[k][j2]
+            op = op + 1
+            j2 = j2 + 1
+        }
+        mem_free(vp[k] as ptr<void>)
+        mem_free(sp[k] as ptr<void>)
+        k = k + 1
     }
     out[op] = 0
-    return v_text(out, 0, op)
+    let rv: Value = v_text(out, 0, op)
+    mem_free(out as ptr<void>)
+    mem_free(vp as ptr<void>)
+    mem_free(vl as ptr<void>)
+    mem_free(sp as ptr<void>)
+    mem_free(sl as ptr<void>)
+    mem_free(vals as ptr<void>)
+    return rv
 }
 
 # ============================================================================
@@ -11152,6 +11166,97 @@ function v_as_f64(v: Value) -> f64 {
 # rows (COUNT(*) counts every row, COUNT(arg) skips NULLs), the others ignore
 # NULLs and an empty frame yields NULL. Mirrors the group aggregate semantics
 # (SUM/AVG via to_sum_number, int->real carry).
+# group_concat(X [, SEP]) over a window frame: the non-NULL values of the frame
+# in order, each joined to the previous one by the separator of its own row
+# (default ','; a NULL separator is empty), like sqlite3's inverse-capable
+# implementation. An empty frame, or one with only NULLs, gives NULL.
+function win_group_concat(p: ptr<Parser>, ctx: WinRowCtx, sc: ptr<WinSpecCache>, arg: i32, sepe: i32, filter: i32, fs: i32, fe: i32) -> Value {
+    let cap: i32 = fe - fs + 1
+    if cap <= 0 {
+        return v_null()
+    }
+    let mut pieces: ptr<ptr<u8> > = malloc(((cap as i64) * 2 + 1) * 8) as ptr<ptr<u8> >
+    let mut plens: ptr<i32> = malloc(((cap as i64) * 2 + 1) * 4) as ptr<i32>
+    let mut np: i32 = 0
+    let mut total: i32 = 0
+    let mut si: i32 = fs
+    while si <= fe {
+        let orig: i32 = sc[0].spos[si]
+        if filter >= 0 {
+            if v_truth(win_eval(p, ctx, orig, filter)) == 0 {
+                si = si + 1
+                continue
+            }
+        }
+        let av: Value = win_eval(p, ctx, orig, arg)
+        if av.t == TYPE_NULL {
+            si = si + 1
+            continue
+        }
+        if np > 0 {
+            if sepe >= 0 {
+                let sv: Value = win_eval(p, ctx, orig, sepe)
+                if sv.t != TYPE_NULL {
+                    let mut sl: i32 = 0
+                    let sb: ptr<u8> = v_format_alloc(sv, &sl)
+                    pieces[np] = sb
+                    plens[np] = sl
+                    total = total + sl
+                    np = np + 1
+                    let mut pl: i32 = 0
+                    let pb: ptr<u8> = v_format_alloc(av, &pl)
+                    pieces[np] = pb
+                    plens[np] = pl
+                    total = total + pl
+                    np = np + 1
+                    si = si + 1
+                    continue
+                }
+                # NULL separator: nothing between the values
+            } else {
+                let cb: ptr<u8> = malloc(2) as ptr<u8>
+                cb[0] = 44
+                cb[1] = 0
+                pieces[np] = cb
+                plens[np] = 1
+                total = total + 1
+                np = np + 1
+            }
+        }
+        let mut vl: i32 = 0
+        let vb: ptr<u8> = v_format_alloc(av, &vl)
+        pieces[np] = vb
+        plens[np] = vl
+        total = total + vl
+        np = np + 1
+        si = si + 1
+    }
+    if np == 0 {
+        mem_free(pieces as ptr<void>)
+        mem_free(plens as ptr<void>)
+        return v_null()
+    }
+    let mut out: ptr<u8> = malloc((total as i64) + 1) as ptr<u8>
+    let mut op: i32 = 0
+    let mut k: i32 = 0
+    while k < np {
+        let mut j: i32 = 0
+        while j < plens[k] {
+            out[op] = pieces[k][j]
+            op = op + 1
+            j = j + 1
+        }
+        mem_free(pieces[k] as ptr<void>)
+        k = k + 1
+    }
+    out[op] = 0
+    let rv: Value = v_text(out, 0, op)
+    mem_free(out as ptr<void>)
+    mem_free(pieces as ptr<void>)
+    mem_free(plens as ptr<void>)
+    return rv
+}
+
 function win_agg_frame(p: ptr<Parser>, ctx: WinRowCtx, sc: ptr<WinSpecCache>, arg: i32, fnc: i32, is_star: i32, filter: i32, fs: i32, fe: i32) -> Value {
     let mut all_int: i32 = 1
     let mut isum: i64 = 0
@@ -11398,8 +11503,11 @@ function win_compute(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, ctx: Wi
                         val = v_real((sc.rstart[sj] - sc.pstart[sj]) as f64 / ((nsz2 - 1) as f64))
                     }
                 } elif en.fnc == FN_NTILE {
-                    let nv: Value = win_eval(p, ctx, orig, arg)
-                    if nv.t != TYPE_INTEGER or nv.i <= 0 {
+                    # the argument is read once per partition, from its first row
+                    let nv: Value = win_eval(p, ctx, sc.spos[sc.pstart[sj]], arg)
+                    # read like sqlite3_value_int64: '2' and 2.5 give 2, NULL and text give 0
+                    let nti: i64 = v_int_of(nv)
+                    if nti <= 0 {
                         db_set_err(db, "argument of ntile must be a positive integer")
                         mem_free(partv as ptr<void>)
                         mem_free(ordv as ptr<void>)
@@ -11412,7 +11520,7 @@ function win_compute(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, ctx: Wi
                         }
                         return 1
                     }
-                    let n: i64 = nv.i
+                    let n: i64 = nti
                     let psz3: i64 = sc.psz[sj] as i64
                     let base: i64 = psz3 / n
                     let rem: i64 = psz3 % n
@@ -11497,7 +11605,11 @@ function win_compute(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, ctx: Wi
                             }
                         }
                     } else {
-                        val = win_agg_frame(p, ctx, &sc, arg, en.fnc, is_star, en.filter_expr, fs, fe)
+                        if en.fnc == FN_GROUP_CONCAT {
+                            val = win_group_concat(p, ctx, &sc, arg, en.col, en.filter_expr, fs, fe)
+                        } else {
+                            val = win_agg_frame(p, ctx, &sc, arg, en.fnc, is_star, en.filter_expr, fs, fe)
+                        }
                     }
                 }
                 vals[slot * nrows + orig] = val

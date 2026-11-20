@@ -17,6 +17,7 @@ extern {
     function flw_localtime_r(t: ptr<i64>, tm: ptr<u8>) -> ptr<u8>
     function flw_strftime(out: ptr<u8>, max: i64, fmt: string, tm: ptr<u8>) -> i64
     function malloc(size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
 }
 
 @cEmbed("#include <time.h>")
@@ -1264,6 +1265,23 @@ export function v_cast(v: Value, aff: i32) -> Value {
 # default build). All return NULL for NULL input except where noted.
 # ============================================================================
 
+# length(X): characters for text (up to the first NUL), bytes for a blob,
+# the length of the text form for numbers
+export function v_scalar_length(v: Value) -> Value {
+    if v.t == TYPE_TEXT {
+        let mut chars: i64 = 0
+        let mut i: i32 = 0
+        while i < v.tlen and v.txt[i] != 0 {
+            if (v.txt[i] as i32 & 192) != 128 {
+                chars = chars + 1
+            }
+            i = i + 1
+        }
+        return v_int(chars)
+    }
+    return v_scalar_len(v)
+}
+
 export function v_scalar_len(v: Value) -> Value {
     if v.t == TYPE_NULL {
         return v_null()
@@ -1487,6 +1505,19 @@ export function v_scalar_substr(v: Value, y: i64, z: i64, has_z: i32) -> Value {
     }
     let mut n: i32 = 0
     let mut buf: ptr<u8> = v_text_of_alloc(v, &n)
+    # text counts characters, a blob counts bytes
+    let chars: i32 = if_text_mode(v)
+    let mut len: i64 = n as i64
+    if chars == 1 {
+        len = 0
+        let mut c0: i32 = 0
+        while c0 < n {
+            if (buf[c0] as i32 & 192) != 128 {
+                len = len + 1
+            }
+            c0 = c0 + 1
+        }
+    }
     let mut p1: i64 = y
     let mut p2: i64 = 0
     if has_z == 1 {
@@ -1495,7 +1526,7 @@ export function v_scalar_substr(v: Value, y: i64, z: i64, has_z: i32) -> Value {
         p2 = 1000000000
     }
     if p1 < 0 {
-        p1 = p1 + (n as i64)
+        p1 = p1 + len
         if p1 < 0 {
             if p2 < 0 {
                 p2 = 0
@@ -1523,20 +1554,64 @@ export function v_scalar_substr(v: Value, y: i64, z: i64, has_z: i32) -> Value {
     if p2 < 0 {
         p2 = 0
     }
-    if p1 >= (n as i64) {
-        return v_text(buf, 0, 0)
+    if p1 >= len {
+        p2 = 0
+        p1 = len
     }
-    if p2 > (n as i64) - p1 {
-        p2 = (n as i64) - p1
+    if p2 > len - p1 {
+        p2 = len - p1
     }
-    let mut out: ptr<u8> = v_txt_alloc(p2 as i32)
+    # character offsets to byte offsets
+    let mut bs: i64 = p1
+    let mut be: i64 = p1 + p2
+    if chars == 1 {
+        let mut ci: i64 = 0
+        let mut bi: i64 = 0
+        bs = n as i64
+        be = n as i64
+        let mut sdone: i32 = 0
+        while bi < (n as i64) {
+            if (buf[bi as i32] as i32 & 192) != 128 {
+                if ci == p1 and sdone == 0 {
+                    bs = bi
+                    sdone = 1
+                }
+                if ci == p1 + p2 {
+                    be = bi
+                    break
+                }
+                ci = ci + 1
+            }
+            bi = bi + 1
+        }
+    }
+    let cnt: i32 = (be - bs) as i32
+    let mut out: ptr<u8> = v_txt_alloc(cnt)
     let mut k: i32 = 0
-    while (k as i64) < p2 {
-        out[k] = buf[(p1 as i64 + k) as i32]
+    while k < cnt {
+        out[k] = buf[(bs + (k as i64)) as i32]
         k = k + 1
     }
     out[k] = 0
-    return v_text(out, 0, k)
+    let mut rv: Value = v_text(out, 0, k)
+    if v.t == TYPE_BLOB {
+        rv = v_blob(out, 0, k)
+    }
+    free(buf as ptr<void>)
+    free(out as ptr<void>)
+    # an empty blob result is NULL (sqlite3_result_blob with no bytes)
+    if v.t == TYPE_BLOB and k == 0 {
+        return v_null()
+    }
+    return rv
+}
+
+# substr counts characters unless the argument is a blob
+function if_text_mode(v: Value) -> i32 {
+    if v.t == TYPE_BLOB {
+        return 0
+    }
+    return 1
 }
 
 # instr(haystack, needle): 1-based byte index, 0 if not found, 1 for '' needle
@@ -1563,7 +1638,19 @@ export function v_scalar_instr(h: Value, n: Value) -> Value {
             k = k + 1
         }
         if eq == 1 {
-            return v_int((i + 1) as i64)
+            # byte offset to character offset unless both are blobs
+            let mut pos: i32 = i + 1
+            if not (h.t == TYPE_BLOB and n.t == TYPE_BLOB) {
+                pos = 1
+                let mut q: i32 = 0
+                while q < i {
+                    if (hb[q] as i32 & 192) != 128 {
+                        pos = pos + 1
+                    }
+                    q = q + 1
+                }
+            }
+            return v_int(pos as i64)
         }
         i = i + 1
     }
@@ -1731,69 +1818,118 @@ export function v_scalar_hex(v: Value) -> Value {
 # single character from sep allowed between digits (SQLite's unhexFunc).
 # NULL for a NULL/odd-length/invalid argument.
 export function v_scalar_unhex(v: Value, sep: Value, has_sep: i32) -> Value {
-    if v.t == TYPE_NULL {
+    # sqlite unhexFunc: a NULL argument gives NULL. Characters of the second
+    # argument may sit between byte pairs and are skipped there; a character
+    # that is neither a hex digit nor in that set, an unpaired digit, or a
+    # skipped character inside a pair gives NULL.
+    if v.t == TYPE_NULL or (has_sep == 1 and sep.t == TYPE_NULL) {
         return v_null()
     }
     let mut n: i32 = 0
-    let mut buf: ptr<u8> = v_text_of_alloc(v, &n)
-    let mut hexv: i32 = 0
-    let mut dig: array<u8, 256> = []
-    let mut di: i32 = 0
-    while di < 256 {
-        dig[di] = 0
-        di = di + 1
+    let hz: ptr<u8> = v_text_of_alloc(v, &n)
+    let mut np: i32 = 0
+    let mut zp: ptr<u8> = null
+    if has_sep == 1 {
+        zp = v_text_of_alloc(sep, &np)
     }
-    let mut ch: i32 = 48
-    while ch <= 57 {
-        dig[ch] = (ch - 48) as u8
-        ch = ch + 1
-    }
-    ch = 97
-    while ch <= 102 {
-        dig[ch] = (ch - 87) as u8
-        ch = ch + 1
-    }
-    ch = 65
-    while ch <= 70 {
-        dig[ch] = (ch - 55) as u8
-        ch = ch + 1
-    }
-    let mut out: ptr<u8> = v_txt_alloc((n / 2) + 2)
+    let mut out: ptr<u8> = v_txt_alloc((n / 2) + 1)
     let mut oi: i32 = 0
     let mut i: i32 = 0
     while i < n {
-        let c: i32 = buf[i] as i32
-        let issep: i32 = 0
-        if has_sep == 1 and sep.t == TYPE_TEXT {
-            let mut si: i32 = 0
-            while si < sep.tlen {
-                if c == (sep.txt[si] as i32) {
-                    issep = 1
-                }
-                si = si + 1
+        let c: i32 = hz[i] as i32
+        if v_hexv(c) < 0 {
+            # not a digit: must be one of the skipped characters (whole UTF-8
+            # sequences are compared)
+            let mut cl: i32 = 1
+            if c >= 240 {
+                cl = 4
+            } elif c >= 224 {
+                cl = 3
+            } elif c >= 192 {
+                cl = 2
             }
-        }
-        if issep == 0 {
-            if not (c >= 48 and c <= 57) and not (c >= 97 and c <= 102) and not (c >= 65 and c <= 70) {
+            if i + cl > n {
+                cl = n - i
+            }
+            let mut found: i32 = 0
+            let mut s: i32 = 0
+            while s < np and found == 0 {
+                let sc: i32 = zp[s] as i32
+                let mut sl: i32 = 1
+                if sc >= 240 {
+                    sl = 4
+                } elif sc >= 224 {
+                    sl = 3
+                } elif sc >= 192 {
+                    sl = 2
+                }
+                if s + sl > np {
+                    sl = np - s
+                }
+                if sl == cl {
+                    let mut same: i32 = 1
+                    let mut k: i32 = 0
+                    while k < cl {
+                        if hz[i + k] != zp[s + k] {
+                            same = 0
+                        }
+                        k = k + 1
+                    }
+                    if same == 1 {
+                        found = 1
+                    }
+                }
+                s = s + sl
+            }
+            if found == 0 {
+                free(hz as ptr<void>)
+                free(out as ptr<void>)
+                if zp != null {
+                    free(zp as ptr<void>)
+                }
                 return v_null()
             }
-            if hexv == 0 {
-                let hi: i32 = dig[c] as i32
-                hexv = 1
-                out[oi] = (hi << 4) as u8
-            } else {
-                out[oi] = (out[oi] as i32 | (dig[c] as i32)) as u8
-                oi = oi + 1
-                hexv = 0
+            i = i + cl
+        } else {
+            let hi: i32 = v_hexv(c)
+            let mut lo: i32 = 0 - 1
+            if i + 1 < n {
+                lo = v_hexv(hz[i + 1] as i32)
             }
+            if lo < 0 {
+                free(hz as ptr<void>)
+                free(out as ptr<void>)
+                if zp != null {
+                    free(zp as ptr<void>)
+                }
+                return v_null()
+            }
+            out[oi] = ((hi << 4) | lo) as u8
+            oi = oi + 1
+            i = i + 2
         }
-        i = i + 1
     }
-    if hexv == 1 {
-        # odd number of hex digits
-        return v_null()
+    let rv: Value = v_blob(out, 0, oi)
+    free(hz as ptr<void>)
+    free(out as ptr<void>)
+    if zp != null {
+        free(zp as ptr<void>)
     }
-    return v_blob(out, 0, oi)
+    return rv
+}
+
+# hex digit value of an ASCII character, or -1
+function v_hexv(c: i32) -> i32 {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 97 and c <= 102 {
+        return c - 87
+    }
+    if c >= 65 and c <= 70 {
+        return c - 55
+    }
+    return 0 - 1
 }
 
 # scalar min/max(a, b): NULL if any arg is NULL, else the min/max by value order
@@ -1801,6 +1937,8 @@ export function v_scalar_minmax(a: Value, b: Value, is_max: i32) -> Value {
     if a.t == TYPE_NULL or b.t == TYPE_NULL {
         return v_null()
     }
+    # sqlite keeps the first argument on a tie for max() and takes the later
+    # one for min() (min(3, 3.0) is 3.0)
     let cmp: i32 = v_compare(a, b)
     if is_max == 1 {
         if cmp >= 0 {
@@ -1808,7 +1946,7 @@ export function v_scalar_minmax(a: Value, b: Value, is_max: i32) -> Value {
         }
         return b
     }
-    if cmp <= 0 {
+    if cmp < 0 {
         return a
     }
     return b
@@ -1875,7 +2013,7 @@ export function v_scalar_minmax_more(a: Value, b: Value, c: Value, nargs: i32, x
             return v_null()
         }
         let mut cm2: i32 = v_compare(acc, b)
-        if (is_max == 1 and cm2 < 0) or (is_max == 0 and cm2 > 0) {
+        if (is_max == 1 and cm2 < 0) or (is_max == 0 and cm2 >= 0) {
             acc = b
         }
     }
@@ -1884,7 +2022,7 @@ export function v_scalar_minmax_more(a: Value, b: Value, c: Value, nargs: i32, x
             return v_null()
         }
         let mut cm3: i32 = v_compare(acc, c)
-        if (is_max == 1 and cm3 < 0) or (is_max == 0 and cm3 > 0) {
+        if (is_max == 1 and cm3 < 0) or (is_max == 0 and cm3 >= 0) {
             acc = c
         }
     }
@@ -1894,7 +2032,7 @@ export function v_scalar_minmax_more(a: Value, b: Value, c: Value, nargs: i32, x
             return v_null()
         }
         let mut cmx: i32 = v_compare(acc, xv[i])
-        if (is_max == 1 and cmx < 0) or (is_max == 0 and cmx > 0) {
+        if (is_max == 1 and cmx < 0) or (is_max == 0 and cmx >= 0) {
             acc = xv[i]
         }
         i = i + 1
@@ -2004,12 +2142,39 @@ function v_to_num(v: Value) -> Value {
     return text_num_prefix(pv, v.tlen, 0)
 }
 
+# sqlite3_value_int64: integers as they are, a REAL truncated toward zero and
+# clamped, text and blobs read by their numeric prefix, NULL as 0
+export function v_int_of(v: Value) -> i64 {
+    if v.t == TYPE_INTEGER {
+        return v.i
+    }
+    let mut x: f64 = 0.0
+    if v.t == TYPE_REAL {
+        x = v.r
+    } elif v.t == TYPE_TEXT or v.t == TYPE_BLOB {
+        let nv: Value = v_to_num(v)
+        if nv.t == TYPE_INTEGER {
+            return nv.i
+        }
+        x = nv.r
+    } else {
+        return 0
+    }
+    if x >= 9223372036854775807.0 {
+        return 9223372036854775807
+    }
+    if x <= 0.0 - 9223372036854775808.0 {
+        return 0 - 9223372036854775807 - 1
+    }
+    return x as i64
+}
+
 # apply scalar function fnc to args a/b/c (nargs used by coalesce). a is always
 # the first argument; unset args are v_null(). Returns NULL for NULL input per
 # SQLite (except coalesce/ifnull/min/max, which handle NULLs explicitly).
 export function v_scalar_apply(fnc: i32, a: Value, b: Value, c: Value, nargs: i32) -> Value {
     if fnc == FN_SCALAR_LENGTH {
-        return v_scalar_len(a)
+        return v_scalar_length(a)
     }
     if fnc == FN_SCALAR_UPPER {
         return v_scalar_fold(a, 1)
@@ -2041,12 +2206,15 @@ export function v_scalar_apply(fnc: i32, a: Value, b: Value, c: Value, nargs: i3
         return v_scalar_typeof(a)
     }
     if fnc == FN_SCALAR_SUBSTR {
-        let yv: Value = v_to_num(b)
-        if nargs >= 3 {
-            let zv: Value = v_to_num(c)
-            return v_scalar_substr(a, yv.i, zv.i, 1)
+        # a NULL position or length gives NULL; the others are read like
+        # sqlite3_value_int64 (a REAL is truncated)
+        if b.t == TYPE_NULL or (nargs >= 3 and c.t == TYPE_NULL) {
+            return v_null()
         }
-        return v_scalar_substr(a, yv.i, 0, 0)
+        if nargs >= 3 {
+            return v_scalar_substr(a, v_int_of(b), v_int_of(c), 1)
+        }
+        return v_scalar_substr(a, v_int_of(b), 0, 0)
     }
     if fnc == FN_SCALAR_INSTR {
         return v_scalar_instr(a, b)
@@ -3546,14 +3714,15 @@ export function v_date_scalar(fnc: i32, a: Value, b: Value, c: Value, nargs: i32
         if nargs == 0 {
             return v_null()
         }
-        if a.t != TYPE_TEXT {
+        if a.t == TYPE_NULL {
             return v_null()
         }
+        let fmt: Value = v_as_text(a)
         let mut d: DT = dt_zero()
         if dt_init(&d, b, c, v_null(), nargs - 1) != 0 {
             return v_null()
         }
-        return dt_strftime(&d, a.txt, a.tlen)
+        return dt_strftime(&d, fmt.txt, fmt.tlen)
     }
     let mut d: DT = dt_zero()
     if dt_init(&d, a, b, c, nargs) != 0 {
@@ -3879,10 +4048,24 @@ function pf_put_float(ob: ptr<OutBuf>, r: f64, cv: i32, prec: i32, width: i32, z
     }
 }
 
-function pf_printf_core(fmtv: Value, a: Value, b: Value, nargs: i32, xv: ptr<Value>, nx: i32) -> Value {
-    if fmtv.t != TYPE_TEXT {
+# the text form of a non-NULL value: numbers print like the CLI, blobs keep
+# their bytes (sqlite3_value_text)
+function v_as_text(v: Value) -> Value {
+    if v.t == TYPE_TEXT or v.t == TYPE_NULL {
+        return v
+    }
+    let mut n: i32 = 0
+    let b: ptr<u8> = v_text_of_alloc(v, &n)
+    let rv: Value = v_text(b, 0, n)
+    free(b as ptr<void>)
+    return rv
+}
+
+function pf_printf_core(fmt0: Value, a: Value, b: Value, nargs: i32, xv: ptr<Value>, nx: i32) -> Value {
+    if fmt0.t == TYPE_NULL {
         return v_null()
     }
+    let fmtv: Value = v_as_text(fmt0)
     let mut ob: OutBuf = OutBuf { p: null, op: 0, cap: 0 }
     let mut i: i32 = 0
     let zlen: i32 = fmtv.tlen
