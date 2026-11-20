@@ -8,7 +8,7 @@
 import sqlite.value {
     Value, v_null, v_int, v_real, v_text, buf_eq_ci, buf_eq_str_ci,
     buf_set_str, buf_len, buf_copy, apply_affinity, aff_dominate, col_affinity, v_compare,
-    v_compare_coll, v_truth, v_format, v_format_alloc, v_like, v_glob, v_cast,    v_scalar_apply, v_scalar_apply_more, v_scalar_concat, v_int_of, v_rand_next, fmt_i64,
+    v_compare_coll, v_truth, v_format, v_format_alloc, v_like, v_glob, v_cast,    v_scalar_apply, v_scalar_apply_more, v_scalar_concat, v_fn_err_take, v_fn_err_msg, v_to_num_pub, v_int_of, v_rand_next, fmt_i64,
     parse_i64_span,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL, TYPE_TEXT, TYPE_BLOB, AFF_NONE,
     AFF_INTEGER, AFF_REAL, AFF_TEXT, COLL_BINARY, COLL_NOCASE, COLL_RTRIM
@@ -9870,20 +9870,10 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
         let n: Value = to_number(v)
         if e.op == 1 {
             # NOT (SQLite): NULL -> NULL, 0 -> 1, non-zero -> 0
-            if n.t == TYPE_NULL {
+            if v.t == TYPE_NULL {
                 return v_null()
             }
-            let mut nz: i64 = 1
-            if n.t == TYPE_INTEGER {
-                if n.i == 0 {
-                    nz = 0
-                }
-            } elif n.t == TYPE_REAL {
-                if n.r == 0.0 {
-                    nz = 0
-                }
-            }
-            if nz == 1 {
+            if v_truth(v) == 1 {
                 return v_int(0)
             }
             return v_int(1)
@@ -9976,6 +9966,11 @@ function eval_expr(p: ptr<Parser>, row: Row, idx: i32) -> Value {
         let fres: Value = v_scalar_apply_more(e.fnc, a, b, c, nargs, xv, nx)
         if xv != null {
             mem_free(xv as ptr<void>)
+        }
+        let ferr: i32 = v_fn_err_take()
+        if ferr != 0 {
+            db_set_err(dbx, v_fn_err_msg(ferr))
+            return v_null()
         }
         return fres
     }
@@ -10407,7 +10402,30 @@ function eval_expr_group(p: ptr<Parser>, db: ptr<Database>, src_rows: ptr<Row>, 
             c = eval_expr_group(p, db, src_rows, rows, start, nrows, e.left)
             nargs = 3
         }
-        return v_scalar_apply(e.fnc, a, b, c, nargs)
+        # extra arguments (4+) hang off the EX_ROW chain in e.more
+        let mut gxv: ptr<Value> = null
+        let mut gnx: i32 = 0
+        if e.more >= 0 {
+            gnx = p[0].arena[e.more].col
+            gxv = valarr_alloc(gnx)
+            let mut gcn: i32 = e.more
+            let mut gxi: i32 = 0
+            while gcn >= 0 {
+                gxv[gxi] = eval_expr_group(p, db, src_rows, rows, start, nrows, p[0].arena[gcn].left)
+                gxi = gxi + 1
+                gcn = p[0].arena[gcn].right
+            }
+        }
+        let gres: Value = v_scalar_apply_more(e.fnc, a, b, c, nargs, gxv, gnx)
+        if gxv != null {
+            mem_free(gxv as ptr<void>)
+        }
+        let gerr: i32 = v_fn_err_take()
+        if gerr != 0 {
+            db_set_err(db, v_fn_err_msg(gerr))
+            return v_null()
+        }
+        return gres
     }
     if e.kind == EX_CAST {
         return v_cast(eval_expr_group(p, db, src_rows, rows, start, nrows, e.right), e.op)
@@ -11536,25 +11554,23 @@ function win_compute(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, ctx: Wi
                     val = v_int(bucket)
                 } elif en.fnc == FN_LAG or en.fnc == FN_LEAD {
                     let mut offs: i64 = 1
+                    let mut offbad: i32 = 0
                     if en.col >= 0 {
-                        let ov: Value = win_eval(p, ctx, orig, en.col)
-                        if ov.t != TYPE_INTEGER and ov.t != TYPE_REAL {
-                            db_set_err(db, "non-integer offset")
-                            mem_free(partv as ptr<void>)
-                            mem_free(ordv as ptr<void>)
-                            win_sc_free(&sc)
-                            mem_free(vals as ptr<void>)
-                            mem_free(slotarr as ptr<void>)
-                            if order_out[0] != null {
-                                mem_free(order_out[0] as ptr<void>)
-                                order_out[0] = null
-                            }
-                            return 1
-                        }
-                        if ov.t == TYPE_INTEGER {
-                            offs = ov.i
+                        # sqlite reads the offset like sqlite3_value_int64 for text
+                        # and blobs ('2' is 2, 'abc' is 0); NULL or a REAL that is
+                        # not a whole number counts as out of range (the default)
+                        let ov0: Value = win_eval(p, ctx, orig, en.col)
+                        if ov0.t == TYPE_NULL {
+                            offbad = 1
                         } else {
-                            offs = ov.r as i64
+                            let ov: Value = v_to_num_pub(ov0)
+                            if ov.t == TYPE_INTEGER {
+                                offs = ov.i
+                            } elif ov.r == (ov.r as i64) as f64 {
+                                offs = ov.r as i64
+                            } else {
+                                offbad = 1
+                            }
                         }
                     }
                     let mut target: i64 = 0
@@ -11563,7 +11579,7 @@ function win_compute(p: ptr<Parser>, db: ptr<Database>, sel: SelectStmt, ctx: Wi
                     } else {
                         target = (sj as i64) + offs
                     }
-                    if target < (sc.pstart[sj] as i64) or target > (sc.pend[sj] as i64) {
+                    if offbad == 1 or target < (sc.pstart[sj] as i64) or target > (sc.pend[sj] as i64) {
                         if en.left >= 0 {
                             val = win_eval(p, ctx, orig, en.left)
                         } else {

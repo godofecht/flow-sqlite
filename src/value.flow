@@ -18,8 +18,19 @@ extern {
     function flw_strftime(out: ptr<u8>, max: i64, fmt: string, tm: ptr<u8>) -> i64
     function malloc(size: i64) -> ptr<void>
     function free(p: ptr<void>) -> void
+    # scalar function error flag (C static, see below)
+    function flw_fnerr_set(code: i32) -> void
+    function flw_fnerr_take() -> i32
+    # libm reached through shims (flw_math1 / flw_math2, defined below)
+    function flw_math1(op: i32, x: f64) -> f64
+    function flw_math2(op: i32, x: f64, y: f64) -> f64
 }
-
+@cEmbed("static int32_t flw_fnerr_v = 0;")
+@cEmbed("static inline void flw_fnerr_set(int32_t c) { flw_fnerr_v = c; }")
+@cEmbed("static inline int32_t flw_fnerr_take(void) { int32_t c = flw_fnerr_v; flw_fnerr_v = 0; return c; }")
+@cEmbed("#include <math.h>")
+@cEmbed("static inline double flw_math1(int32_t op, double x) { switch (op) { case 0: return acos(x); case 1: return acosh(x); case 2: return asin(x); case 3: return asinh(x); case 4: return atan(x); case 5: return atanh(x); case 6: return ceil(x); case 7: return cos(x); case 8: return cosh(x); case 9: return exp(x); case 10: return floor(x); case 11: return log(x); case 12: return log10(x); case 13: return log2(x); case 14: return sin(x); case 15: return sinh(x); case 16: return sqrt(x); case 17: return tan(x); case 18: return tanh(x); case 19: return trunc(x); } return 0.0; }")
+@cEmbed("static inline double flw_math2(int32_t op, double x, double y) { switch (op) { case 0: return atan2(x, y); case 1: return fmod(x, y); case 2: return pow(x, y); } return 0.0; }")
 @cEmbed("#include <time.h>")
 @cEmbed("static inline int64_t flw_unix_time(int64_t* p) { return (int64_t)time((time_t*)p); }")
 @cEmbed("static inline uint8_t* flw_localtime_r(int64_t* t, uint8_t* tm) { return (uint8_t*)localtime_r((const time_t*)t, (struct tm*)tm); }")
@@ -676,21 +687,20 @@ export function v_truth(v: Value) -> i32 {
         }
         return 1
     }
-    if v.t == TYPE_TEXT {
-        let p: ptr<u8> = v.txt
-        if span_is_int(p, 0, v.tlen) == 1 {
-            if parse_i64_span(p, 0, v.tlen) == 0 {
+    if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
+        # sqlite3VdbeBooleanValue: the numeric prefix of the text (or of the
+        # blob read as text) decides. '3x' is true, 'a' and 'AB' are false.
+        let nv: Value = text_num_prefix(v.txt, v.tlen, 0)
+        if nv.t == TYPE_REAL {
+            if nv.r == 0.0 {
                 return 0
             }
             return 1
         }
-        if span_is_num_text(p, 0, v.tlen) == 1 {
-            if parse_f64_span(p, 0, v.tlen) == 0.0 {
-                return 0
-            }
-            return 1
+        if nv.i == 0 {
+            return 0
         }
-        return 0
+        return 1
     }
     return 1
 }
@@ -738,25 +748,52 @@ export function fmt_i64(dst: ptr<u8>, cap: i32, x: i64) -> i32 {
 # the result has no '.', 'e' or 'E' (so 42.0 displays "42.0", 0.3333... keeps
 # 15 significant digits)
 export function fmt_f64(dst: ptr<u8>, cap: i32, x: f64) -> i32 {
-    snprintf(dst, cap as i64, "%.15g", x)
+    # sqlite prints infinities as Inf / -Inf and never prints a negative zero
+    if x > 1.7976931348623157e308 {
+        return buf_set_str(dst, cap - 1, "Inf")
+    }
+    if x < 0.0 - 1.7976931348623157e308 {
+        return buf_set_str(dst, cap - 1, "-Inf")
+    }
+    let mut y: f64 = x
+    if y == 0.0 {
+        y = 0.0
+    }
+    snprintf(dst, cap as i64, "%.15g", y)
     let n: i32 = buf_len(dst)
-    let mut has_dot: i32 = 0
+    # sqlite keeps a ".0" in the mantissa: 42 -> 42.0 and 1e+15 -> 1.0e+15
+    let mut dot: i32 = 0 - 1
+    let mut epos: i32 = 0 - 1
     let mut i: i32 = 0
     while i < n {
         let c: i32 = dst[i] as i32
-        if c == 46 or c == 101 or c == 69 {   # '.' 'e' 'E'
-            has_dot = 1
+        if c == 46 {
+            dot = i
+        }
+        if c == 101 or c == 69 {
+            epos = i
             break
         }
         i = i + 1
     }
-    if has_dot == 0 and n + 2 < cap {
+    if dot >= 0 or n + 2 >= cap {
+        return n
+    }
+    if epos < 0 {
         dst[n] = 46       # '.'
         dst[n + 1] = 48   # '0'
         dst[n + 2] = 0
         return n + 2
     }
-    return n
+    # shift the exponent right by two and insert ".0" before it
+    let mut k: i32 = n
+    while k >= epos {
+        dst[k + 2] = dst[k]
+        k = k - 1
+    }
+    dst[epos] = 46
+    dst[epos + 1] = 48
+    return n + 2
 }
 
 # write the display form of a value into a buffer; returns length
@@ -987,11 +1024,13 @@ export function v_like(a: Value, b: Value, esc: i32) -> Value {
     if a.t == TYPE_NULL or b.t == TYPE_NULL {
         return v_null()
     }
-    let mut ab: array<u8, 64> = []
-    let mut bb: array<u8, 64> = []
-    let al: i32 = v_text_repr(a, ab)
-    let bl: i32 = v_text_repr(b, bb)
+    let mut al: i32 = 0
+    let mut bl: i32 = 0
+    let ab: ptr<u8> = v_text_of_alloc(a, &al)
+    let bb: ptr<u8> = v_text_of_alloc(b, &bl)
     let m: i32 = pattern_match(bb, bl, ab, al, 0, esc)
+    free(ab as ptr<void>)
+    free(bb as ptr<void>)
     return v_int(m as i64)
 }
 
@@ -1000,11 +1039,13 @@ export function v_glob(a: Value, b: Value) -> Value {
     if a.t == TYPE_NULL or b.t == TYPE_NULL {
         return v_null()
     }
-    let mut ab: array<u8, 64> = []
-    let mut bb: array<u8, 64> = []
-    let al: i32 = v_text_repr(a, ab)
-    let bl: i32 = v_text_repr(b, bb)
+    let mut al: i32 = 0
+    let mut bl: i32 = 0
+    let ab: ptr<u8> = v_text_of_alloc(a, &al)
+    let bb: ptr<u8> = v_text_of_alloc(b, &bl)
     let m: i32 = pattern_match(bb, bl, ab, al, 1, 0)
+    free(ab as ptr<void>)
+    free(bb as ptr<void>)
     return v_int(m as i64)
 }
 
@@ -2125,6 +2166,53 @@ export const FN_SCALAR_CHANGES: i32 = 133
 export const FN_SCALAR_TOTAL_CHANGES: i32 = 134
 export const FN_SCALAR_TIMEDIFF: i32 = 135
 export const FN_SCALAR_UNHEX: i32 = 136
+export const FN_SCALAR_CONCAT: i32 = 167
+export const FN_SCALAR_CONCAT_WS: i32 = 168
+export const FN_SCALAR_GLOB: i32 = 169
+export const FN_SCALAR_LIKE: i32 = 170
+export const FN_SCALAR_IIF: i32 = 171
+export const FN_SCALAR_LIKELY: i32 = 172
+export const FN_SCALAR_UNLIKELY: i32 = 173
+export const FN_SCALAR_LIKELIHOOD: i32 = 174
+export const FN_SCALAR_OCTET_LENGTH: i32 = 175
+export const FN_SCALAR_SUBTYPE: i32 = 176
+export const FN_SCALAR_UNISTR: i32 = 177
+export const FN_SCALAR_UNISTR_QUOTE: i32 = 178
+export const FN_SCALAR_ZEROBLOB: i32 = 179
+export const FN_SCALAR_SQLITE_COMPILEOPTION_GET: i32 = 180
+export const FN_SCALAR_SQLITE_COMPILEOPTION_USED: i32 = 181
+export const FN_SCALAR_SQLITE_LOG: i32 = 182
+export const FN_SCALAR_UNKNOWN: i32 = 183
+export const FN_SCALAR_ACOS: i32 = 137
+export const FN_SCALAR_ACOSH: i32 = 138
+export const FN_SCALAR_ASIN: i32 = 139
+export const FN_SCALAR_ASINH: i32 = 140
+export const FN_SCALAR_ATAN: i32 = 141
+export const FN_SCALAR_ATAN2: i32 = 142
+export const FN_SCALAR_ATANH: i32 = 143
+export const FN_SCALAR_CEIL: i32 = 144
+export const FN_SCALAR_CEILING: i32 = 145
+export const FN_SCALAR_COS: i32 = 146
+export const FN_SCALAR_COSH: i32 = 147
+export const FN_SCALAR_DEGREES: i32 = 148
+export const FN_SCALAR_EXP: i32 = 149
+export const FN_SCALAR_FLOOR: i32 = 150
+export const FN_SCALAR_LN: i32 = 151
+export const FN_SCALAR_LOG: i32 = 152
+export const FN_SCALAR_LOG10: i32 = 153
+export const FN_SCALAR_LOG2: i32 = 154
+export const FN_SCALAR_MOD: i32 = 155
+export const FN_SCALAR_PI: i32 = 156
+export const FN_SCALAR_POW: i32 = 157
+export const FN_SCALAR_POWER: i32 = 158
+export const FN_SCALAR_RADIANS: i32 = 159
+export const FN_SCALAR_SIGN: i32 = 160
+export const FN_SCALAR_SIN: i32 = 161
+export const FN_SCALAR_SINH: i32 = 162
+export const FN_SCALAR_SQRT: i32 = 163
+export const FN_SCALAR_TAN: i32 = 164
+export const FN_SCALAR_TANH: i32 = 165
+export const FN_SCALAR_TRUNC: i32 = 166
 
 # coerce a value to a number for numeric function args (substr/round/instr's
 # position args): text parses as int or real, non-numeric text is 0
@@ -2167,6 +2255,597 @@ export function v_int_of(v: Value) -> i64 {
         return 0 - 9223372036854775807 - 1
     }
     return x as i64
+}
+
+# ---- scalar functions from issue #25 ----------------------------------------
+# A scalar function cannot return an error, so it sets a flag that the
+# evaluators read through v_fn_err_take() right after the call.
+export function v_fn_err_take() -> i32 {
+    return flw_fnerr_take()
+}
+
+export function v_fn_err_msg(code: i32) -> string {
+    if code == 1 {
+        return "ESCAPE expression must be a single character"
+    }
+    if code == 2 {
+        return "invalid Unicode escape"
+    }
+    return "string or blob too big"
+}
+
+# argument i of a call whose first three arguments came in a, b, c and the
+# rest in xv
+function v_arg_n(i: i32, a: Value, b: Value, c: Value, xv: ptr<Value>) -> Value {
+    if i == 0 {
+        return a
+    }
+    if i == 1 {
+        return b
+    }
+    if i == 2 {
+        return c
+    }
+    return xv[i - 3]
+}
+
+# concat(X, ...) and concat_ws(SEP, X, ...): NULL arguments are skipped and the
+# result is always TEXT. concat_ws gives NULL for a NULL separator.
+function v_concat_fn(ws: i32, a: Value, b: Value, c: Value, nargs: i32, xv: ptr<Value>) -> Value {
+    let mut first: i32 = 0
+    let mut sep: ptr<u8> = null
+    let mut seplen: i32 = 0
+    if ws == 1 {
+        if a.t == TYPE_NULL {
+            return v_null()
+        }
+        sep = v_text_of_alloc(a, &seplen)
+        first = 1
+    }
+    # pass 1: total length
+    let mut total: i32 = 0
+    let mut used: i32 = 0
+    let mut i: i32 = first
+    while i < nargs {
+        let v: Value = v_arg_n(i, a, b, c, xv)
+        if v.t != TYPE_NULL {
+            let mut n: i32 = 0
+            if v.t == TYPE_TEXT or v.t == TYPE_BLOB {
+                n = v.tlen
+            } else {
+                let mut tb: array<u8, 96> = []
+                n = v_format(v, tb, 95)
+            }
+            if used > 0 {
+                total = total + seplen
+            }
+            total = total + n
+            used = used + 1
+        }
+        i = i + 1
+    }
+    let mut out: ptr<u8> = v_txt_alloc(total)
+    let mut op: i32 = 0
+    let mut k: i32 = 0
+    i = first
+    while i < nargs {
+        let v2: Value = v_arg_n(i, a, b, c, xv)
+        if v2.t != TYPE_NULL {
+            if k > 0 {
+                let mut j: i32 = 0
+                while j < seplen {
+                    out[op] = sep[j]
+                    op = op + 1
+                    j = j + 1
+                }
+            }
+            if v2.t == TYPE_TEXT or v2.t == TYPE_BLOB {
+                let mut j2: i32 = 0
+                while j2 < v2.tlen {
+                    out[op] = v2.txt[j2]
+                    op = op + 1
+                    j2 = j2 + 1
+                }
+            } else {
+                let mut tb2: array<u8, 96> = []
+                let n2: i32 = v_format(v2, tb2, 95)
+                let mut j3: i32 = 0
+                while j3 < n2 {
+                    out[op] = tb2[j3]
+                    op = op + 1
+                    j3 = j3 + 1
+                }
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    out[op] = 0
+    let rv: Value = v_text(out, 0, op)
+    free(out as ptr<void>)
+    if sep != null {
+        free(sep as ptr<void>)
+    }
+    return rv
+}
+
+# like(PATTERN, X [, ESCAPE]) is X LIKE PATTERN
+function v_like_fn(a: Value, b: Value, c: Value, nargs: i32) -> Value {
+    let mut esc: i32 = 0
+    if nargs >= 3 {
+        if c.t == TYPE_NULL {
+            return v_null()
+        }
+        let mut en: i32 = 0
+        let eb: ptr<u8> = v_text_of_alloc(c, &en)
+        if en != 1 {
+            free(eb as ptr<void>)
+            flw_fnerr_set(1)
+            return v_null()
+        }
+        esc = eb[0] as i32
+        free(eb as ptr<void>)
+    }
+    return v_like(b, a, esc)
+}
+
+function v_hexv(c: i32) -> i32 {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 97 and c <= 102 {
+        return c - 87
+    }
+    if c >= 65 and c <= 70 {
+        return c - 55
+    }
+    return 0 - 1
+}
+
+# read nd hex digits at z[pos]; -1 when short or not hex
+function v_hexn(z: ptr<u8>, pos: i32, zlen: i32, nd: i32) -> i32 {
+    if pos + nd > zlen {
+        return 0 - 1
+    }
+    let mut acc: i32 = 0
+    let mut k: i32 = 0
+    while k < nd {
+        let h: i32 = v_hexv(z[pos + k] as i32)
+        if h < 0 {
+            return 0 - 1
+        }
+        acc = (acc << 4) | h
+        k = k + 1
+    }
+    return acc
+}
+
+# unistr(X): \XXXX \uXXXX \+XXXXXX \UXXXXXXXX and \\ escapes; each escape is
+# encoded on its own, so a surrogate pair stays two 3-byte sequences
+function v_unistr(v: Value) -> Value {
+    if v.t == TYPE_NULL {
+        return v_null()
+    }
+    let mut n: i32 = 0
+    let z: ptr<u8> = v_text_of_alloc(v, &n)
+    let mut out: ptr<u8> = v_txt_alloc(n + 4)
+    let mut op: i32 = 0
+    let mut i: i32 = 0
+    while i < n {
+        let ch: i32 = z[i] as i32
+        if ch != 92 {
+            out[op] = z[i]
+            op = op + 1
+            i = i + 1
+        } else {
+            i = i + 1
+            if i >= n {
+                flw_fnerr_set(2)
+                free(z as ptr<void>)
+                free(out as ptr<void>)
+                return v_null()
+            }
+            let e: i32 = z[i] as i32
+            let mut cp: i32 = 0 - 1
+            if e == 92 {
+                out[op] = 92
+                op = op + 1
+                i = i + 1
+                continue
+            }
+            if e == 117 {
+                cp = v_hexn(z, i + 1, n, 4)
+                i = i + 5
+            } elif e == 85 {
+                cp = v_hexn(z, i + 1, n, 8)
+                i = i + 9
+            } elif e == 43 {
+                cp = v_hexn(z, i + 1, n, 6)
+                i = i + 7
+            } else {
+                cp = v_hexn(z, i, n, 4)
+                i = i + 4
+            }
+            if cp < 0 {
+                flw_fnerr_set(2)
+                free(z as ptr<void>)
+                free(out as ptr<void>)
+                return v_null()
+            }
+            dt_utf8_put(out, &op, n + 4, cp)
+        }
+    }
+    out[op] = 0
+    let rv: Value = v_text(out, 0, op)
+    free(z as ptr<void>)
+    free(out as ptr<void>)
+    return rv
+}
+
+# unistr_quote(X): like quote(X), but text holding control characters becomes
+# unistr('...') with those characters (and backslashes) escaped
+function v_unistr_quote(v: Value) -> Value {
+    if v.t != TYPE_TEXT {
+        return v_scalar_quote(v)
+    }
+    let mut ctl: i32 = 0
+    let mut i: i32 = 0
+    while i < v.tlen {
+        if (v.txt[i] as i32) < 32 {
+            ctl = 1
+        }
+        i = i + 1
+    }
+    if ctl == 0 {
+        return v_scalar_quote(v)
+    }
+    let mut out: ptr<u8> = v_txt_alloc(v.tlen * 6 + 12)
+    let mut op: i32 = 0
+    let head: ptr<u8> = "unistr('"
+    let mut h: i32 = 0
+    while head[h] != 0 {
+        out[op] = head[h]
+        op = op + 1
+        h = h + 1
+    }
+    i = 0
+    while i < v.tlen {
+        let b: i32 = v.txt[i] as i32
+        if b < 32 {
+            out[op] = 92
+            out[op + 1] = 117
+            out[op + 2] = 48
+            out[op + 3] = 48
+            let hi: i32 = b >> 4
+            let lo: i32 = b & 15
+            if hi < 10 {
+                out[op + 4] = (48 + hi) as u8
+            } else {
+                out[op + 4] = (87 + hi) as u8
+            }
+            if lo < 10 {
+                out[op + 5] = (48 + lo) as u8
+            } else {
+                out[op + 5] = (87 + lo) as u8
+            }
+            op = op + 6
+        } elif b == 92 {
+            out[op] = 92
+            out[op + 1] = 92
+            op = op + 2
+        } elif b == 39 {
+            out[op] = 39
+            out[op + 1] = 39
+            op = op + 2
+        } else {
+            out[op] = b as u8
+            op = op + 1
+        }
+        i = i + 1
+    }
+    out[op] = 39
+    out[op + 1] = 41
+    op = op + 2
+    out[op] = 0
+    let rv: Value = v_text(out, 0, op)
+    free(out as ptr<void>)
+    return rv
+}
+
+# zeroblob(N): N is read like sqlite3_value_int64; negative counts as 0
+function v_zeroblob(v: Value) -> Value {
+    let mut n: i64 = 0
+    if v.t == TYPE_INTEGER {
+        n = v.i
+    } elif v.t == TYPE_REAL {
+        n = v.r as i64
+    } elif v.t != TYPE_NULL {
+        let nv: Value = v_to_num(v)
+        if nv.t == TYPE_REAL {
+            n = nv.r as i64
+        } else {
+            n = nv.i
+        }
+    }
+    if n < 0 {
+        n = 0
+    }
+    if n > 1000000000 {
+        flw_fnerr_set(3)
+        return v_null()
+    }
+    let mut out: ptr<u8> = v_txt_alloc(n as i32)
+    let mut i: i32 = 0
+    while i < (n as i32) {
+        out[i] = 0
+        i = i + 1
+    }
+    out[n as i32] = 0
+    let mut rv: Value = Value { t: TYPE_BLOB, i: 0, r: 0.0, tlen: n as i32, txt: out }
+    return rv
+}
+
+# the scalar functions of issue #25 that take their arguments in a, b, c, xv
+function v_fn25_apply(fnc: i32, a: Value, b: Value, c: Value, nargs: i32, xv: ptr<Value>) -> Value {
+    if fnc == FN_SCALAR_CONCAT {
+        return v_concat_fn(0, a, b, c, nargs, xv)
+    }
+    if fnc == FN_SCALAR_CONCAT_WS {
+        return v_concat_fn(1, a, b, c, nargs, xv)
+    }
+    if fnc == FN_SCALAR_GLOB {
+        return v_glob(b, a)
+    }
+    if fnc == FN_SCALAR_LIKE {
+        return v_like_fn(a, b, c, nargs)
+    }
+    if fnc == FN_SCALAR_LIKELY or fnc == FN_SCALAR_UNLIKELY or fnc == FN_SCALAR_LIKELIHOOD {
+        return a
+    }
+    if fnc == FN_SCALAR_OCTET_LENGTH {
+        return v_scalar_len(a)
+    }
+    if fnc == FN_SCALAR_SUBTYPE {
+        return v_int(0)
+    }
+    if fnc == FN_SCALAR_UNISTR {
+        return v_unistr(a)
+    }
+    if fnc == FN_SCALAR_UNISTR_QUOTE {
+        return v_unistr_quote(a)
+    }
+    if fnc == FN_SCALAR_ZEROBLOB {
+        return v_zeroblob(a)
+    }
+    if fnc == FN_SCALAR_SQLITE_COMPILEOPTION_USED {
+        if a.t == TYPE_NULL {
+            return v_null()
+        }
+        return v_int(0)
+    }
+    # sqlite_compileoption_get (flow-sqlite has no option list), sqlite_log and
+    # unknown (a builtin that returns NULL for any arguments)
+    return v_null()
+}
+
+export function v_to_num_pub(v: Value) -> Value {
+    return v_to_num(v)
+}
+# ---- math functions (sqlite3 math.c) ----------------------------------------
+# Each argument goes through sqlite3_value_numeric_type: INTEGER and REAL pass,
+# text that reads as a whole number (surrounding blanks allowed) is converted,
+# everything else (NULL, BLOB, other text) makes the result NULL. Results are
+# REAL; a NaN result is NULL; ceil/floor/trunc keep an INTEGER argument as is.
+function v_is_blank(c: i32) -> i32 {
+    if c == 32 or (c >= 9 and c <= 13) {
+        return 1
+    }
+    return 0
+}
+
+# integer text that overflows i64 reads as REAL; lim is the digit string of
+# the largest magnitude that still fits (9223372036854775807 or ...808)
+function v_digits_fit(p: ptr<u8>, s: i32, n: i32, neg: i32) -> i32 {
+    let mut i: i32 = s
+    if p[i] == 45 or p[i] == 43 {
+        i = i + 1
+    }
+    while i < s + n and p[i] == 48 {
+        i = i + 1
+    }
+    let nd: i32 = s + n - i
+    if nd < 19 {
+        return 1
+    }
+    if nd > 19 {
+        return 0
+    }
+    let mut lim: string = "9223372036854775807"
+    if neg == 1 {
+        lim = "9223372036854775808"
+    }
+    let lp: ptr<u8> = lim
+    let mut k: i32 = 0
+    while k < 19 {
+        let d: i32 = p[i + k] as i32
+        let l: i32 = lp[k] as i32
+        if d < l {
+            return 1
+        }
+        if d > l {
+            return 0
+        }
+        k = k + 1
+    }
+    return 1
+}
+
+function v_numeric_type(v: Value) -> Value {
+    if v.t == TYPE_INTEGER or v.t == TYPE_REAL {
+        return v
+    }
+    if v.t != TYPE_TEXT {
+        return v_null()
+    }
+    let p: ptr<u8> = v.txt
+    let mut s: i32 = 0
+    let mut e: i32 = v.tlen
+    while s < e and v_is_blank(p[s] as i32) == 1 {
+        s = s + 1
+    }
+    while e > s and v_is_blank(p[e - 1] as i32) == 1 {
+        e = e - 1
+    }
+    let n: i32 = e - s
+    if n <= 0 {
+        return v_null()
+    }
+    if span_is_int(p, s, n) == 1 {
+        let mut neg: i32 = 0
+        if p[s] == 45 {
+            neg = 1
+        }
+        if v_digits_fit(p, s, n, neg) == 1 {
+            return v_int(parse_i64_span(p, s, n))
+        }
+        return v_real(parse_f64_span(p, s, n))
+    }
+    if span_is_num_text(p, s, n) == 1 {
+        return v_real(parse_f64_span(p, s, n))
+    }
+    return v_null()
+}
+
+function v_num_f64(n: Value) -> f64 {
+    if n.t == TYPE_INTEGER {
+        return n.i as f64
+    }
+    return n.r
+}
+
+function v_math_result(r: f64) -> Value {
+    if r != r {
+        return v_null()
+    }
+    return v_real(r)
+}
+
+export function v_math_apply(fnc: i32, a: Value, b: Value, nargs: i32) -> Value {
+    if fnc == FN_SCALAR_PI {
+        return v_real(3.141592653589793)
+    }
+    let na: Value = v_numeric_type(a)
+    if na.t == TYPE_NULL {
+        return v_null()
+    }
+    let x: f64 = v_num_f64(na)
+    if fnc == FN_SCALAR_ATAN2 or fnc == FN_SCALAR_MOD or fnc == FN_SCALAR_POW
+        or fnc == FN_SCALAR_POWER or (fnc == FN_SCALAR_LOG and nargs >= 2) {
+        let nb: Value = v_numeric_type(b)
+        if nb.t == TYPE_NULL {
+            return v_null()
+        }
+        let y: f64 = v_num_f64(nb)
+        if fnc == FN_SCALAR_ATAN2 {
+            return v_math_result(flw_math2(0, x, y))
+        }
+        if fnc == FN_SCALAR_MOD {
+            return v_math_result(flw_math2(1, x, y))
+        }
+        if fnc == FN_SCALAR_LOG {
+            # log(B, X): base first. A base at or below 1 or a non-positive X is NULL.
+            if x <= 1.0 or y <= 0.0 {
+                return v_null()
+            }
+            if x == 2.0 {
+                return v_math_result(flw_math1(13, y))
+            }
+            if x == 10.0 {
+                return v_math_result(flw_math1(12, y))
+            }
+            return v_math_result(flw_math1(11, y) / flw_math1(11, x))
+        }
+        return v_math_result(flw_math2(2, x, y))
+    }
+    if fnc == FN_SCALAR_CEIL or fnc == FN_SCALAR_CEILING {
+        if na.t == TYPE_INTEGER {
+            return na
+        }
+        return v_math_result(flw_math1(6, x))
+    }
+    if fnc == FN_SCALAR_FLOOR {
+        if na.t == TYPE_INTEGER {
+            return na
+        }
+        return v_math_result(flw_math1(10, x))
+    }
+    if fnc == FN_SCALAR_TRUNC {
+        if na.t == TYPE_INTEGER {
+            return na
+        }
+        return v_math_result(flw_math1(19, x))
+    }
+    if fnc == FN_SCALAR_SIGN {
+        if x < 0.0 {
+            return v_int(0 - 1)
+        }
+        if x > 0.0 {
+            return v_int(1)
+        }
+        return v_int(0)
+    }
+    if fnc == FN_SCALAR_DEGREES {
+        return v_math_result(x * (180.0 / 3.141592653589793))
+    }
+    if fnc == FN_SCALAR_RADIANS {
+        return v_math_result(x * (3.141592653589793 / 180.0))
+    }
+    if fnc == FN_SCALAR_LN or fnc == FN_SCALAR_LOG or fnc == FN_SCALAR_LOG10 or fnc == FN_SCALAR_LOG2 {
+        if x <= 0.0 {
+            return v_null()
+        }
+        if fnc == FN_SCALAR_LN {
+            return v_math_result(flw_math1(11, x))
+        }
+        if fnc == FN_SCALAR_LOG2 {
+            return v_math_result(flw_math1(13, x))
+        }
+        return v_math_result(flw_math1(12, x))
+    }
+    let mut op: i32 = 0 - 1
+    if fnc == FN_SCALAR_ACOS {
+        op = 0
+    } elif fnc == FN_SCALAR_ACOSH {
+        op = 1
+    } elif fnc == FN_SCALAR_ASIN {
+        op = 2
+    } elif fnc == FN_SCALAR_ASINH {
+        op = 3
+    } elif fnc == FN_SCALAR_ATAN {
+        op = 4
+    } elif fnc == FN_SCALAR_ATANH {
+        op = 5
+    } elif fnc == FN_SCALAR_COS {
+        op = 7
+    } elif fnc == FN_SCALAR_COSH {
+        op = 8
+    } elif fnc == FN_SCALAR_EXP {
+        op = 9
+    } elif fnc == FN_SCALAR_SIN {
+        op = 14
+    } elif fnc == FN_SCALAR_SINH {
+        op = 15
+    } elif fnc == FN_SCALAR_SQRT {
+        op = 16
+    } elif fnc == FN_SCALAR_TAN {
+        op = 17
+    } elif fnc == FN_SCALAR_TANH {
+        op = 18
+    }
+    if op < 0 {
+        return v_null()
+    }
+    return v_math_result(flw_math1(op, x))
 }
 
 # apply scalar function fnc to args a/b/c (nargs used by coalesce). a is always
@@ -2264,6 +2943,12 @@ export function v_scalar_apply(fnc: i32, a: Value, b: Value, c: Value, nargs: i3
     if fnc == FN_SCALAR_UNICODE {
         return v_scalar_unicode(a)
     }
+    if fnc >= FN_SCALAR_CONCAT and fnc <= FN_SCALAR_UNKNOWN {
+        return v_fn25_apply(fnc, a, b, c, nargs, null)
+    }
+    if fnc >= FN_SCALAR_ACOS and fnc <= FN_SCALAR_TRUNC {
+        return v_math_apply(fnc, a, b, nargs)
+    }
     if fnc == FN_SCALAR_SQLITE_VERSION {
         let mut vbuf: array<u8, 16> = []
         let n: i32 = buf_set_str(vbuf, 15, "3.51.0")
@@ -2298,6 +2983,15 @@ export function v_scalar_apply_more(fnc: i32, a: Value, b: Value, c: Value, narg
             return v_scalar_printf_more(a, b, c, v_null(), nargs, xv, nx)
         }
         return v_scalar_printf(a, b, c, v_null(), nargs)
+    }
+    if fnc == FN_SCALAR_CONCAT or fnc == FN_SCALAR_CONCAT_WS {
+        # the tree walker passes nargs = 3 with the extras in xv, the VDBE the
+        # full count; either way the total is 3 + nx once xv is in use
+        let mut tot: i32 = nargs
+        if nx > 0 {
+            tot = 3 + nx
+        }
+        return v_fn25_apply(fnc, a, b, c, tot, xv)
     }
     if fnc == FN_SCALAR_CHAR {
         if nargs > 3 or nx > 0 {

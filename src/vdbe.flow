@@ -19,7 +19,7 @@
 
 import sqlite.value {
     Value, v_null, v_int, v_real, v_text, v_compare, v_compare_coll, v_truth,
-    v_like, v_glob, v_cast, v_scalar_apply, v_scalar_apply_more,
+    v_like, v_glob, v_cast, v_scalar_apply, v_scalar_apply_more, v_fn_err_take, v_fn_err_msg,
     v_scalar_concat, v_rand_next, buf_eq_ci,
     apply_affinity, aff_dominate, AFF_NONE,
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL
@@ -421,6 +421,12 @@ function collect_aggs(p: ptr<Parser>, prog: ptr<Program>, aggmap: ptr<i32>, eidx
         }
         if e.left >= 0 {
             collect_aggs(p, prog, aggmap, e.left)
+        }
+        # arguments past the third hang off the EX_ROW chain in e.more
+        let mut mcn: i32 = e.more
+        while mcn >= 0 {
+            collect_aggs(p, prog, aggmap, p[0].arena[mcn].left)
+            mcn = p[0].arena[mcn].right
         }
         return
     }
@@ -2150,21 +2156,10 @@ export function vdbe_run_r2(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: 
             vm[0].pc = vm[0].pc + 1
         } elif op == OP_NOT {
             let v: Value = stk_pop(vm)
-            let n: Value = to_number(v)
-            if n.t == TYPE_NULL {
+            if v.t == TYPE_NULL {
                 stk_push(vm, v_null())
             } else {
-                let mut nz: i64 = 1
-                if n.t == TYPE_INTEGER {
-                    if n.i == 0 {
-                        nz = 0
-                    }
-                } elif n.t == TYPE_REAL {
-                    if n.r == 0.0 {
-                        nz = 0
-                    }
-                }
-                if nz == 1 {
+                if v_truth(v) == 1 {
                     stk_push(vm, v_int(0))
                 } else {
                     stk_push(vm, v_int(1))
@@ -2244,6 +2239,12 @@ export function vdbe_run_r2(db: ptr<Database>, ti: i32, prog: ptr<Program>, vm: 
             let rv: Value = v_scalar_apply_more(ins.p1, a, b, c, ins.p2, xv, nx)
             if xv != null {
                 mem_free(xv as ptr<void>)
+            }
+            let ferr: i32 = v_fn_err_take()
+            if ferr != 0 {
+                db_set_err(db, v_fn_err_msg(ferr))
+                vm[0].pc = 0 - 1
+                break
             }
             stk_push(vm, rv)
             vm[0].pc = vm[0].pc + 1
