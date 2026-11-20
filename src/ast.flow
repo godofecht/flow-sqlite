@@ -217,6 +217,24 @@ export const FN_CHANGES: i32 = 133
 export const FN_TOTAL_CHANGES: i32 = 134
 export const FN_TIMEDIFF: i32 = 135
 export const FN_UNHEX: i32 = 136
+# scalar functions from issue #25; iif is desugared to CASE at parse time
+export const FN_CONCAT: i32 = 167
+export const FN_CONCAT_WS: i32 = 168
+export const FN_GLOB: i32 = 169
+export const FN_LIKE: i32 = 170
+export const FN_IIF: i32 = 171
+export const FN_LIKELY: i32 = 172
+export const FN_UNLIKELY: i32 = 173
+export const FN_LIKELIHOOD: i32 = 174
+export const FN_OCTET_LENGTH: i32 = 175
+export const FN_SUBTYPE: i32 = 176
+export const FN_UNISTR: i32 = 177
+export const FN_UNISTR_QUOTE: i32 = 178
+export const FN_ZEROBLOB: i32 = 179
+export const FN_SQLITE_COMPILEOPTION_GET: i32 = 180
+export const FN_SQLITE_COMPILEOPTION_USED: i32 = 181
+export const FN_SQLITE_LOG: i32 = 182
+export const FN_UNKNOWN: i32 = 183
 # math functions (sqlite3 math.c set); dispatched by v_math_apply in value.flow
 export const FN_ACOS: i32 = 137
 export const FN_ACOSH: i32 = 138

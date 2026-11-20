@@ -1,7 +1,7 @@
 {
  "schema_version": 1,
  "generated_by": "python3 tests/audit/audit.py",
- "flow_sqlite_commit": "d372001de33cfb57f898b4e701dcdb0bd8f10424",
+ "flow_sqlite_commit": "f0ecfd107fb0b320c88ab68a8f9d2b1d2f0c8687",
  "reference": {
   "engine": "sqlite3 CLI",
   "version": "3.51.0 2025-06-12 13:14:41 f0ca7bba1c5e232e5d279fad6338121ab55af0c8c68c84cdfb18ba5114dcaapl (64-bit)",
@@ -88,9 +88,9 @@
   },
   "function": {
    "unprobed": 78,
-   "supported": 81,
-   "unsupported": 60,
-   "divergent": 10
+   "supported": 104,
+   "divergent": 13,
+   "unsupported": 34
   },
   "keyword": {
    "supported": 128,
@@ -314,7 +314,7 @@
    "status": "divergent",
    "probe": "PRAGMA database_list",
    "sqlite3": [
-    "0|main|/private/var/folders/6n/6ssrqqs517z9ct_hvszxp0sr0000gn/T/audit.ozqhfp_o/s/oracle.db"
+    "0|main|/private/var/folders/6n/6ssrqqs517z9ct_hvszxp0sr0000gn/T/audit.pw8862fs/s/oracle.db"
    ],
    "flow": [
     "0|main|repl.db"
@@ -1353,16 +1353,15 @@
    "narg": -3,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT concat(1)",
    "sqlite3": [
     "1"
    ],
    "flow": [
-    "ERR unsupported function"
+    "1"
    ],
-   "probes_run": 38,
-   "issue": 25
+   "probes_run": 38
   },
   {
    "area": "function",
@@ -1370,16 +1369,15 @@
    "narg": -4,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT concat_ws(1, 2)",
    "sqlite3": [
     "2"
    ],
    "flow": [
-    "ERR unsupported function"
+    "2"
    ],
-   "probes_run": 22,
-   "issue": 25
+   "probes_run": 22
   },
   {
    "area": "function",
@@ -1818,16 +1816,15 @@
    "narg": 2,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT glob(1, 2)",
    "sqlite3": [
     "0"
    ],
    "flow": [
-    "ERR unsupported function"
+    "0"
    ],
-   "probes_run": 14,
-   "issue": 25
+   "probes_run": 14
   },
   {
    "area": "function",
@@ -1969,16 +1966,15 @@
    "narg": -4,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT if(1, 2)",
    "sqlite3": [
     "2"
    ],
    "flow": [
-    "ERR unsupported function"
+    "2"
    ],
-   "probes_run": 22,
-   "issue": 25
+   "probes_run": 22
   },
   {
    "area": "function",
@@ -2002,16 +1998,15 @@
    "narg": -4,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT iif(1, 2)",
    "sqlite3": [
     "2"
    ],
    "flow": [
-    "ERR unsupported function"
+    "2"
    ],
-   "probes_run": 22,
-   "issue": 25
+   "probes_run": 22
   },
   {
    "area": "function",
@@ -2609,17 +2604,17 @@
    "narg": 2,
    "kind": "window",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT lag(a, b) OVER (ORDER BY a) FROM tt",
    "sqlite3": [
     "1",
     "2"
    ],
    "flow": [
-    "ERR parse error"
+    "1",
+    "2"
    ],
-   "probes_run": 7,
-   "issue": 25
+   "probes_run": 7
   },
   {
    "area": "function",
@@ -2627,17 +2622,17 @@
    "narg": 3,
    "kind": "window",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT lag(a, b, c) OVER (ORDER BY a) FROM tt",
    "sqlite3": [
     "1",
     "2"
    ],
    "flow": [
-    "ERR parse error"
+    "1",
+    "2"
    ],
-   "probes_run": 4,
-   "issue": 25
+   "probes_run": 4
   },
   {
    "area": "function",
@@ -2697,17 +2692,17 @@
    "narg": 2,
    "kind": "window",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT lead(a, b) OVER (ORDER BY a) FROM tt",
    "sqlite3": [
     "1",
     "2"
    ],
    "flow": [
-    "ERR parse error"
+    "1",
+    "2"
    ],
-   "probes_run": 7,
-   "issue": 25
+   "probes_run": 7
   },
   {
    "area": "function",
@@ -2715,17 +2710,17 @@
    "narg": 3,
    "kind": "window",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT lead(a, b, c) OVER (ORDER BY a) FROM tt",
    "sqlite3": [
     "1",
     "2"
    ],
    "flow": [
-    "ERR parse error"
+    "1",
+    "2"
    ],
-   "probes_run": 4,
-   "issue": 25
+   "probes_run": 4
   },
   {
    "area": "function",
@@ -2749,16 +2744,15 @@
    "narg": 2,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT like(1, 2)",
    "sqlite3": [
     "0"
    ],
    "flow": [
-    "ERR unsupported function"
+    "0"
    ],
-   "probes_run": 14,
-   "issue": 25
+   "probes_run": 14
   },
   {
    "area": "function",
@@ -2766,16 +2760,15 @@
    "narg": 3,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT like(1, 2, 3)",
    "sqlite3": [
     "0"
    ],
    "flow": [
-    "ERR unsupported function"
+    "0"
    ],
-   "probes_run": 4,
-   "issue": 25
+   "probes_run": 4
   },
   {
    "area": "function",
@@ -2792,16 +2785,15 @@
    "narg": 1,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT likely(1)",
    "sqlite3": [
     "1"
    ],
    "flow": [
-    "ERR unsupported function"
+    "1"
    ],
-   "probes_run": 16,
-   "issue": 25
+   "probes_run": 16
   },
   {
    "area": "function",
@@ -3110,16 +3102,15 @@
    "narg": 1,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT octet_length(1)",
    "sqlite3": [
     "1"
    ],
    "flow": [
-    "ERR unsupported function"
+    "1"
    ],
-   "probes_run": 16,
-   "issue": 25
+   "probes_run": 16
   },
   {
    "area": "function",
@@ -3293,10 +3284,10 @@
    "status": "supported",
    "probe": "SELECT random()",
    "sqlite3": [
-    "1372328669940216896"
+    "-1802871285003810618"
    ],
    "flow": [
-    "7804628055333522823"
+    "-9004478494590739852"
    ],
    "probes_run": 2,
    "reason": "random output"
@@ -3697,34 +3688,32 @@
    "name": "sqlite_compileoption_get",
    "narg": 1,
    "kind": "scalar",
-   "category": "core",
-   "status": "unsupported",
+   "category": "intentional",
+   "status": "divergent",
    "probe": "SELECT sqlite_compileoption_get(1)",
    "sqlite3": [
     "BUG_COMPATIBLE_20160819"
    ],
-   "flow": [
-    "ERR unsupported function"
-   ],
+   "flow": [],
    "probes_run": 16,
-   "issue": 25
+   "reason": "lists the compile options of the sqlite3 build; flow-sqlite has no option list and returns NULL"
   },
   {
    "area": "function",
    "name": "sqlite_compileoption_used",
    "narg": 1,
    "kind": "scalar",
-   "category": "core",
-   "status": "unsupported",
+   "category": "intentional",
+   "status": "supported",
    "probe": "SELECT sqlite_compileoption_used(1)",
    "sqlite3": [
     "0"
    ],
    "flow": [
-    "ERR unsupported function"
+    "0"
    ],
    "probes_run": 16,
-   "issue": 25
+   "reason": "tests the compile options of the sqlite3 build; flow-sqlite has none and returns 0"
   },
   {
    "area": "function",
@@ -3732,14 +3721,11 @@
    "narg": 2,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT sqlite_log(1, 2)",
    "sqlite3": [],
-   "flow": [
-    "ERR unsupported function"
-   ],
-   "probes_run": 14,
-   "issue": 25
+   "flow": [],
+   "probes_run": 14
   },
   {
    "area": "function",
@@ -3832,16 +3818,18 @@
    "narg": 2,
    "kind": "window",
    "category": "core",
-   "status": "unsupported",
-   "probe": "SELECT string_agg(1, 2)",
+   "status": "divergent",
+   "probe": "SELECT string_agg(a, b) OVER (ORDER BY a) FROM tt",
    "sqlite3": [
-    "1"
+    "1",
+    "1abd2"
    ],
    "flow": [
-    "ERR unsupported function"
+    "0.0",
+    "0.0"
    ],
    "probes_run": 21,
-   "issue": 25
+   "issue": 26
   },
   {
    "area": "function",
@@ -3886,14 +3874,11 @@
    "narg": 2,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT substring(1, 2)",
    "sqlite3": [],
-   "flow": [
-    "ERR unsupported function"
-   ],
-   "probes_run": 14,
-   "issue": 25
+   "flow": [],
+   "probes_run": 14
   },
   {
    "area": "function",
@@ -3901,14 +3886,14 @@
    "narg": 3,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
-   "probe": "SELECT substring(1, 2, 3)",
-   "sqlite3": [],
-   "flow": [
-    "ERR unsupported function"
+   "status": "divergent",
+   "probe": "SELECT substring(a, b, c) FROM tt",
+   "sqlite3": [
+    "3"
    ],
+   "flow": [],
    "probes_run": 8,
-   "issue": 25
+   "issue": 26
   },
   {
    "area": "function",
@@ -3916,16 +3901,15 @@
    "narg": 1,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT subtype(1)",
    "sqlite3": [
     "0"
    ],
    "flow": [
-    "ERR unsupported function"
+    "0"
    ],
-   "probes_run": 16,
-   "issue": 25
+   "probes_run": 16
   },
   {
    "area": "function",
@@ -4013,16 +3997,15 @@
    "narg": 1,
    "kind": "window",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT total(1)",
    "sqlite3": [
     "1.0"
    ],
    "flow": [
-    "ERR unsupported function"
+    "1.0"
    ],
-   "probes_run": 24,
-   "issue": 25
+   "probes_run": 24
   },
   {
    "area": "function",
@@ -4153,16 +4136,15 @@
    "narg": 1,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT unistr(1)",
    "sqlite3": [
     "1"
    ],
    "flow": [
-    "ERR unsupported function"
+    "1"
    ],
-   "probes_run": 16,
-   "issue": 25
+   "probes_run": 16
   },
   {
    "area": "function",
@@ -4170,16 +4152,15 @@
    "narg": 1,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT unistr_quote(1)",
    "sqlite3": [
     "1"
    ],
    "flow": [
-    "ERR unsupported function"
+    "1"
    ],
-   "probes_run": 16,
-   "issue": 25
+   "probes_run": 16
   },
   {
    "area": "function",
@@ -4203,14 +4184,11 @@
    "narg": -1,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT unknown(1)",
    "sqlite3": [],
-   "flow": [
-    "ERR unsupported function"
-   ],
-   "probes_run": 38,
-   "issue": 25
+   "flow": [],
+   "probes_run": 38
   },
   {
    "area": "function",
@@ -4218,16 +4196,15 @@
    "narg": 1,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT unlikely(1)",
    "sqlite3": [
     "1"
    ],
    "flow": [
-    "ERR unsupported function"
+    "1"
    ],
-   "probes_run": 16,
-   "issue": 25
+   "probes_run": 16
   },
   {
    "area": "function",
@@ -4301,14 +4278,11 @@
    "narg": 1,
    "kind": "scalar",
    "category": "core",
-   "status": "unsupported",
+   "status": "supported",
    "probe": "SELECT zeroblob(1)",
    "sqlite3": [],
-   "flow": [
-    "ERR unsupported function"
-   ],
-   "probes_run": 16,
-   "issue": 25
+   "flow": [],
+   "probes_run": 16
   },
   {
    "area": "function",

@@ -48,6 +48,7 @@ import sqlite.ast {
     FN_LENGTH, FN_UPPER, FN_LOWER, FN_ABS, FN_ROUND, FN_COALESCE, FN_IFNULL,
     FN_NULLIF, FN_TYPEOF, FN_SUBSTR, FN_INSTR, FN_REPLACE, FN_TRIM, FN_LTRIM,
     FN_RTRIM, FN_HEX, FN_UNHEX, FN_MIN2, FN_MAX2, FN_RAISE,
+    FN_CONCAT, FN_CONCAT_WS, FN_GLOB, FN_LIKE, FN_IIF, FN_LIKELY, FN_UNLIKELY, FN_LIKELIHOOD, FN_OCTET_LENGTH, FN_SUBTYPE, FN_UNISTR, FN_UNISTR_QUOTE, FN_ZEROBLOB, FN_SQLITE_COMPILEOPTION_GET, FN_SQLITE_COMPILEOPTION_USED, FN_SQLITE_LOG, FN_UNKNOWN,
     FN_ACOS, FN_ACOSH, FN_ASIN, FN_ASINH, FN_ATAN, FN_ATAN2, FN_ATANH, FN_CEIL, FN_CEILING, FN_COS, FN_COSH, FN_DEGREES, FN_EXP, FN_FLOOR, FN_LN, FN_LOG, FN_LOG10, FN_LOG2, FN_MOD, FN_PI, FN_POW, FN_POWER, FN_RADIANS, FN_SIGN, FN_SIN, FN_SINH, FN_SQRT, FN_TAN, FN_TANH, FN_TRUNC,
     FN_DATE, FN_TIME, FN_DATETIME, FN_JULIANDAY, FN_UNIXEPOCH, FN_STRFTIME, FN_TIMEDIFF,
     FN_PRINTF, FN_FORMAT, FN_QUOTE, FN_CHAR, FN_UNICODE, FN_RANDOM,
@@ -1740,7 +1741,152 @@ function p_cast_affinity(w: ptr<u8>, n: i32) -> i32 {
     return AFF_NUMERIC
 }
 
+# arg i (0-based) of an EX_FUNC / EX_WIN node: the first three live in
+# right / col / left, the rest on the EX_ROW chain in more
+function p_func_arg(p: ptr<Parser>, node: i32, i: i32) -> i32 {
+    if i == 0 {
+        return p[0].arena[node].right
+    }
+    if i == 1 {
+        return p[0].arena[node].col
+    }
+    if i == 2 {
+        return p[0].arena[node].left
+    }
+    let mut cn: i32 = p[0].arena[node].more
+    let mut k: i32 = 3
+    while cn >= 0 {
+        if k == i {
+            return p[0].arena[cn].left
+        }
+        k = k + 1
+        cn = p[0].arena[cn].right
+    }
+    return 0 - 1
+}
+
+# iif(c1, v1 [, c2, v2 ...] [, else]) and if(...): a CASE expression
+function p_desugar_iif(p: ptr<Parser>, node: i32) -> i32 {
+    let mut n: i32 = 0
+    while p_func_arg(p, node, n) >= 0 {
+        n = n + 1
+    }
+    let cs: i32 = p_new_expr(p)
+    p[0].arena[cs].kind = EX_CASE
+    p[0].arena[cs].left = 0 - 1
+    p[0].arena[cs].right = 0 - 1
+    p[0].arena[cs].col = 0 - 1
+    buf_set_str(p[0].arena[cs].colname.b, 127, "CASE")
+    let mut prev: i32 = 0 - 1
+    let mut i: i32 = 0
+    while i + 1 < n {
+        let wn: i32 = p_new_expr(p)
+        p[0].arena[wn].kind = EX_WHEN
+        p[0].arena[wn].left = 0 - 1
+        p[0].arena[wn].right = p_func_arg(p, node, i)
+        p[0].arena[wn].col = p_func_arg(p, node, i + 1)
+        if prev >= 0 {
+            p[0].arena[prev].left = wn
+        } else {
+            p[0].arena[cs].right = wn
+        }
+        prev = wn
+        i = i + 2
+    }
+    if i < n {
+        p[0].arena[cs].col = p_func_arg(p, node, i)
+    }
+    return cs
+}
+
+# Aliases and rewrites around p_parse_func_inner. substring is substr, string_agg
+# is group_concat with exactly two arguments, total is sum over REAL values with
+# 0.0 for no input, and iif/if become CASE. Arity errors name the alias.
 function p_parse_func(p: ptr<Parser>) -> i32 {
+    let mut alias: string = "NONE"
+    if p_kw(p, "TOTAL") {
+        alias = "total"
+    }
+    if p_kw(p, "STRING_AGG") {
+        alias = "string_agg"
+    }
+    if p_kw(p, "SUBSTRING") {
+        alias = "substring"
+    }
+    if p_kw(p, "IF") {
+        alias = "if"
+    }
+    let node: i32 = p_parse_func_inner(p)
+    if p[0].ok == 0 {
+        if str_eq(alias, "NONE") == 0 {
+            let mut canon: string = "sum"
+            if str_eq(alias, "string_agg") {
+                canon = "group_concat"
+            }
+            if str_eq(alias, "substring") {
+                canon = "substr"
+            }
+            if str_eq(alias, "if") {
+                canon = "iif"
+            }
+            if buf_eq_str_ci(p[0].err, p_err_two(p_err_two("wrong number of arguments to function ", canon), "()")) == 1 {
+                p_set_err(p, p_err_two(p_err_two("wrong number of arguments to function ", alias), "()"))
+            }
+        }
+        return 0
+    }
+    let k: i32 = p[0].arena[node].kind
+    if k != EX_FUNC and k != EX_WIN {
+        return node
+    }
+    let fnc: i32 = p[0].arena[node].fnc
+    if fnc == FN_LIKELIHOOD {
+        let pe: i32 = p[0].arena[node].col
+        let mut okp: i32 = 0
+        if pe >= 0 and p[0].arena[pe].kind == EX_LITERAL and p[0].arena[pe].lit.t == TYPE_REAL {
+            if p[0].arena[pe].lit.r >= 0.0 and p[0].arena[pe].lit.r <= 1.0 {
+                okp = 1
+            }
+        }
+        if okp == 0 {
+            p_set_err(p, "second argument to likelihood() must be a constant between 0.0 and 1.0")
+            return 0
+        }
+        return node
+    }
+    if fnc == FN_UNKNOWN and p[0].arena[node].right < 0 {
+        p[0].arena[node].kind = EX_LITERAL
+        p[0].arena[node].lit = v_null()
+        return node
+    }
+    if fnc == FN_IIF and k == EX_FUNC {
+        return p_desugar_iif(p, node)
+    }
+    if str_eq(alias, "string_agg") and p[0].arena[node].col < 0 {
+        p_set_err(p, "wrong number of arguments to function string_agg()")
+        return 0
+    }
+    if str_eq(alias, "total") {
+        # total(X) is coalesce(sum(CAST(X AS REAL)), 0.0)
+        let cst: i32 = p_new_expr(p)
+        p[0].arena[cst].kind = EX_CAST
+        p[0].arena[cst].op = AFF_REAL
+        p[0].arena[cst].right = p[0].arena[node].right
+        p[0].arena[node].right = cst
+        let zero: i32 = p_new_expr(p)
+        p[0].arena[zero].lit = v_real(0.0)
+        let co: i32 = p_new_expr(p)
+        p[0].arena[co].kind = EX_FUNC
+        p[0].arena[co].fnc = FN_COALESCE
+        buf_set_str(p[0].arena[co].colname.b, 127, "COALESCE")
+        p[0].arena[co].right = node
+        p[0].arena[co].col = zero
+        return co
+    }
+    return node
+}
+
+function p_parse_func_inner(p: ptr<Parser>) -> i32 {
     # CAST(expr AS type) is function-like but has its own grammar
     if p_kw(p, "CAST") == 1 {
         p_advance(p)   # CAST
@@ -1897,6 +2043,69 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     }
     if str_eq(fname, "NONE") == 1 and p_kw(p, "TOTAL_CHANGES") {
         fname = "TOTAL_CHANGES"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "CONCAT") {
+        fname = "CONCAT"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "CONCAT_WS") {
+        fname = "CONCAT_WS"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "GLOB") {
+        fname = "GLOB"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LIKE") {
+        fname = "LIKE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "IIF") {
+        fname = "IIF"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LIKELY") {
+        fname = "LIKELY"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "UNLIKELY") {
+        fname = "UNLIKELY"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "LIKELIHOOD") {
+        fname = "LIKELIHOOD"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "OCTET_LENGTH") {
+        fname = "OCTET_LENGTH"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SUBTYPE") {
+        fname = "SUBTYPE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "UNISTR") {
+        fname = "UNISTR"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "UNISTR_QUOTE") {
+        fname = "UNISTR_QUOTE"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "ZEROBLOB") {
+        fname = "ZEROBLOB"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SQLITE_COMPILEOPTION_GET") {
+        fname = "SQLITE_COMPILEOPTION_GET"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SQLITE_COMPILEOPTION_USED") {
+        fname = "SQLITE_COMPILEOPTION_USED"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SQLITE_LOG") {
+        fname = "SQLITE_LOG"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "IF") {
+        fname = "IIF"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "SUBSTRING") {
+        fname = "SUBSTR"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "STRING_AGG") {
+        fname = "GROUP_CONCAT"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "TOTAL") {
+        fname = "SUM"
+    }
+    if str_eq(fname, "NONE") == 1 and p_kw(p, "UNKNOWN") {
+        fname = "UNKNOWN"
     }
     if str_eq(fname, "NONE") == 1 and p_kw(p, "ACOS") {
         fname = "ACOS"
@@ -2157,6 +2366,57 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     }
     if str_eq(fname, "RAISE") {
         fnc = FN_RAISE
+    }
+    if str_eq(fname, "CONCAT") {
+        fnc = FN_CONCAT
+    }
+    if str_eq(fname, "CONCAT_WS") {
+        fnc = FN_CONCAT_WS
+    }
+    if str_eq(fname, "GLOB") {
+        fnc = FN_GLOB
+    }
+    if str_eq(fname, "LIKE") {
+        fnc = FN_LIKE
+    }
+    if str_eq(fname, "IIF") {
+        fnc = FN_IIF
+    }
+    if str_eq(fname, "LIKELY") {
+        fnc = FN_LIKELY
+    }
+    if str_eq(fname, "UNLIKELY") {
+        fnc = FN_UNLIKELY
+    }
+    if str_eq(fname, "LIKELIHOOD") {
+        fnc = FN_LIKELIHOOD
+    }
+    if str_eq(fname, "OCTET_LENGTH") {
+        fnc = FN_OCTET_LENGTH
+    }
+    if str_eq(fname, "SUBTYPE") {
+        fnc = FN_SUBTYPE
+    }
+    if str_eq(fname, "UNISTR") {
+        fnc = FN_UNISTR
+    }
+    if str_eq(fname, "UNISTR_QUOTE") {
+        fnc = FN_UNISTR_QUOTE
+    }
+    if str_eq(fname, "ZEROBLOB") {
+        fnc = FN_ZEROBLOB
+    }
+    if str_eq(fname, "SQLITE_COMPILEOPTION_GET") {
+        fnc = FN_SQLITE_COMPILEOPTION_GET
+    }
+    if str_eq(fname, "SQLITE_COMPILEOPTION_USED") {
+        fnc = FN_SQLITE_COMPILEOPTION_USED
+    }
+    if str_eq(fname, "SQLITE_LOG") {
+        fnc = FN_SQLITE_LOG
+    }
+    if str_eq(fname, "UNKNOWN") {
+        fnc = FN_UNKNOWN
     }
     if str_eq(fname, "ACOS") {
         fnc = FN_ACOS
@@ -2517,6 +2777,32 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
         armin = 2
         armax = 2
     }
+    if fnc == FN_UNKNOWN {
+        armin = 0
+    }
+    if fnc >= FN_CONCAT and fnc <= FN_SQLITE_LOG {
+        armin = 1
+        armax = 1
+        if fnc == FN_CONCAT {
+            armax = -1
+        }
+        if fnc == FN_CONCAT_WS {
+            armin = 2
+            armax = -1
+        }
+        if fnc == FN_GLOB or fnc == FN_LIKELIHOOD or fnc == FN_SQLITE_LOG {
+            armin = 2
+            armax = 2
+        }
+        if fnc == FN_LIKE {
+            armin = 2
+            armax = 3
+        }
+        if fnc == FN_IIF {
+            armin = 2
+            armax = -1
+        }
+    }
     if fnc >= FN_ACOS and fnc <= FN_TRUNC {
         armin = 1
         armax = 1
@@ -2534,7 +2820,7 @@ function p_parse_func(p: ptr<Parser>) -> i32 {
     }
     # f(*) is only valid for count(); on a scalar function sqlite reports the
     # arity error
-    if fnc >= 100 and fnc < 200 and p[0].arena[node].right >= 0 and
+    if fnc != FN_COUNT and p[0].arena[node].right >= 0 and
        p[0].arena[p[0].arena[node].right].kind == EX_STAR {
         p_set_err(p, p_err_two(p_err_two("wrong number of arguments to function ", fname_lower(fnc)), "()"))
         return 0
@@ -2811,6 +3097,57 @@ export function fname_lower(fnc: i32) -> string {
     }
     if fnc == FN_TOTAL_CHANGES {
         return "total_changes"
+    }
+    if fnc == FN_CONCAT {
+        return "concat"
+    }
+    if fnc == FN_CONCAT_WS {
+        return "concat_ws"
+    }
+    if fnc == FN_GLOB {
+        return "glob"
+    }
+    if fnc == FN_LIKE {
+        return "like"
+    }
+    if fnc == FN_IIF {
+        return "iif"
+    }
+    if fnc == FN_LIKELY {
+        return "likely"
+    }
+    if fnc == FN_UNLIKELY {
+        return "unlikely"
+    }
+    if fnc == FN_LIKELIHOOD {
+        return "likelihood"
+    }
+    if fnc == FN_OCTET_LENGTH {
+        return "octet_length"
+    }
+    if fnc == FN_SUBTYPE {
+        return "subtype"
+    }
+    if fnc == FN_UNISTR {
+        return "unistr"
+    }
+    if fnc == FN_UNISTR_QUOTE {
+        return "unistr_quote"
+    }
+    if fnc == FN_ZEROBLOB {
+        return "zeroblob"
+    }
+    if fnc == FN_SQLITE_COMPILEOPTION_GET {
+        return "sqlite_compileoption_get"
+    }
+    if fnc == FN_SQLITE_COMPILEOPTION_USED {
+        return "sqlite_compileoption_used"
+    }
+    if fnc == FN_SQLITE_LOG {
+        return "sqlite_log"
+    }
+    if fnc == FN_UNKNOWN {
+        return "unknown"
     }
     if fnc == FN_ACOS {
         return "acos"

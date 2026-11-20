@@ -63,6 +63,8 @@ NOTES = {
     ("pragma", "soft_heap_limit"): ("compile-option", "depends on SQLITE_ENABLE_MEMORY_MANAGEMENT"),
     ("function", "sqlite_version"): ("intentional", "reports the library version string"),
     ("function", "sqlite_source_id"): ("intentional", "reports the library source id"),
+    ("function", "sqlite_compileoption_get"): ("intentional", "lists the compile options of the sqlite3 build; flow-sqlite has no option list and returns NULL"),
+    ("function", "sqlite_compileoption_used"): ("intentional", "tests the compile options of the sqlite3 build; flow-sqlite has none and returns 0"),
     ("pragma", "data_version"): ("nondeterministic", "the value depends on the write history of the connection"),
     ("function", "random"): ("nondeterministic", "random output"),
     ("function", "randomblob"): ("nondeterministic", "random output"),
