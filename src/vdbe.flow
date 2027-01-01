@@ -25,7 +25,7 @@ import sqlite.value {
     TYPE_NULL, TYPE_INTEGER, TYPE_REAL
 }
 import sqlite.dbtypes {
-    Database, Row, ResultBuf, to_number, to_sum_number, num_val, resolve_select,
+    Database, ResultBuf, to_number, to_sum_number, num_val, resolve_select,
     v_int_add, v_int_sub, v_int_mul,
     ord_target, order_is_aliased, db_set_err, find_table, db_temp_make,
     sel_mentions_name,
@@ -33,7 +33,7 @@ import sqlite.dbtypes {
     rbuf_new, rbuf_free, rbuf_put
 }
 import sqlite.ast {
-    Expr, SelectStmt,
+    Expr, Row, SelectStmt,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR,
     EX_CASE, EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_ROWID,
     SUBQ_VALUE, SUBQ_EXISTS, SUBQ_IN, SUBQ_NOTIN,

@@ -34,7 +34,7 @@ extern {
 @cEmbed("#include <time.h>")
 @cEmbed("static inline int64_t flw_unix_time(int64_t* p) { return (int64_t)time((time_t*)p); }")
 @cEmbed("static inline uint8_t* flw_localtime_r(int64_t* t, uint8_t* tm) { return (uint8_t*)localtime_r((const time_t*)t, (struct tm*)tm); }")
-@cEmbed("static inline int64_t flw_strftime(uint8_t* out, int64_t max, char* fmt, uint8_t* tm) { return (int64_t)strftime((char*)out, (size_t)max, fmt, (struct tm*)tm); }")
+@cEmbed("static inline int64_t flw_strftime(uint8_t* out, int64_t max, const char* fmt, uint8_t* tm) { return (int64_t)strftime((char*)out, (size_t)max, fmt, (struct tm*)tm); }")
 
 # ---- Storage classes (SQLite ordering: NULL < INTEGER/REAL < TEXT < BLOB) ----
 export const TYPE_NULL: i32 = 0
@@ -711,6 +711,9 @@ export function v_truth(v: Value) -> i32 {
 
 # manual decimal conversion (avoids extern i64 formatting clashes)
 export function fmt_i64(dst: ptr<u8>, cap: i32, x: i64) -> i32 {
+    if x == 0 - 9223372036854775807 - 1 {
+        return buf_set_str(dst, cap - 1, "-9223372036854775808")
+    }
     let mut buf: array<u8, 24> = []
     let mut i: i32 = 0
     let mut neg: i64 = 0
@@ -2387,19 +2390,6 @@ function v_like_fn(a: Value, b: Value, c: Value, nargs: i32) -> Value {
         free(eb as ptr<void>)
     }
     return v_like(b, a, esc)
-}
-
-function v_hexv(c: i32) -> i32 {
-    if c >= 48 and c <= 57 {
-        return c - 48
-    }
-    if c >= 97 and c <= 102 {
-        return c - 87
-    }
-    if c >= 65 and c <= 70 {
-        return c - 55
-    }
-    return 0 - 1
 }
 
 # read nd hex digits at z[pos]; -1 when short or not hex

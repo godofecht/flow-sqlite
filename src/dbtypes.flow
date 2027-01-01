@@ -14,7 +14,7 @@ import sqlite.value {
 }
 import sqlite.pager { DbFile, pager_init }
 import sqlite.ast {
-    NameBuf, ColDef, Expr, CorrFrame, SelectStmt, WinSpec,
+    NameBuf, ColDef, Expr, CorrFrame, Row, SelectStmt, WinSpec,
     SCHEMA_ANY, SCHEMA_MAIN, SCHEMA_TEMP, SCHEMA_ATTACH,
     EX_LITERAL, EX_COLUMN, EX_BINARY, EX_UNARY, EX_FUNC, EX_STAR, EX_CASE,
     EX_WHEN, EX_CAST, EX_SUBQ, EX_ROW, EX_WIN, EX_ROWID, SUBQ_IN,
@@ -36,22 +36,6 @@ extern {
     # `time` would make the transpiler auto-include <time.h> and clash with
     # the shims value.flow defines for localtime_r/strftime)
     function flw_unix_time(p: ptr<i64>) -> i64
-}
-
-# A Row is a heap cell array (width varies: a table's column count, or the
-# summed widths of every FROM table for a joined row). Rows are shallow-copied
-# by struct assignment (the cells pointer is shared), so a row that is mutated
-# after a copy must be cloned first (row_clone); see the ownership rules in
-# engine.flow / vdbe.flow.
-export struct Row {
-    cells: ptr<Value>,
-    cap: i32,
-    rowid: i64,
-    # per-FROM-table rowids for joined rows: rids[k] is the rowid of the k-th
-    # FROM table (v_null() when a LEFT/RIGHT/FULL join padded that table with
-    # no match). null for ordinary (single-table / result) rows; nrid = 0.
-    rids: ptr<Value>,
-    nrid: i32
 }
 
 export struct Table {

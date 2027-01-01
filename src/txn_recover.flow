@@ -3,8 +3,8 @@
 # back (undo the uncommitted transaction), and delete it — restoring the
 # last committed state. Exits 0 only if the verification passes.
 #
-# Usage: FLOW_HOST=python ~/flow/flow run src/txn_write.flow
-#        FLOW_HOST=python ~/flow/flow run src/txn_recover.flow
+# Usage: flow compile src/txn_write.flow --lenient && ./build/txn_write
+#        flow compile src/txn_recover.flow --lenient && ./build/txn_recover
 
 import sqlite.dbtypes { Database }
 import sqlite.engine { db_open, db_close, db_query_i64, db_query_str }

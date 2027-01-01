@@ -3503,6 +3503,18 @@ function main() -> i32 {
     pass = pass + run_check(dbp, "SELECT 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1", 64, "statement of exactly 128 tokens")
     total = total + 1
 
+    # ---- fmt_i64: INT64_MIN must not overflow its negation ----
+    let mut minb: array<u8, 24> = []
+    let minv: i64 = 0 - 9223372036854775807 - 1
+    let minn: i32 = fmt_i64(minb, 24, minv)
+    let mins: string = minb
+    if minn == 20 and str_eq(mins, "-9223372036854775808") == 1 {
+        pass = pass + 1
+    } else {
+        header("  FAIL fmt_i64: INT64_MIN")
+    }
+    total = total + 1
+
     # ---- negative test: dropping then querying must fail ----
     let mut droprc: i32 = db_exec(dbp, "DROP TABLE users;")
     let mut outq: i64 = 0

@@ -23,7 +23,7 @@
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-FLOW_BIN="${FLOW:-$HOME/flow/flow}"
+FLOW_BIN="${FLOW:-flow}"
 REF="${1:-$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null || echo HEAD)}"
 # Neutral temp prefix: on shared machines other agents' test suites have been
 # seen cleaning dirs matching this repo's name under /tmp. Use an anonymous
@@ -65,19 +65,14 @@ if [ -n "$(git status --porcelain)" ]; then
     fail "dirty tree after checkout"
 fi
 
-# Force a rebuild from THIS tree: the hermetic build below always compiles,
-# but touching keeps every file's mtime newer than any stale cached binary in
-# case a later step reverts to the shared ~/flow/build launcher.
+# Force a rebuild from THIS tree: the flow compile below writes into this
+# checkout's build/ directory, so no cached binary is reused.
 find src -name '*.flow' -exec touch {} +
 
 echo "==> self-test demo (src/main.flow)"
-# Hermetic build: Python transpiler + clang into build/ (not the shared
-# ~/flow/build dir), so a concurrent build elsewhere on the machine cannot
-# clobber this run and the binary provably comes from this checkout's tree.
-FLOW_SRC="$(dirname "$FLOW_BIN")/src"
+# Build with the current Flow CLI into this checkout's build/ directory.
 mkdir -p build
-if ! $TIMEOUT env PYTHONPATH="$FLOW_SRC" python3 -m flow.transpiler src/main.flow --c --lenient -o build/main.c > main.log 2>&1 \
-    || ! $TIMEOUT clang -std=c11 -O2 -Wno-everything -lm build/main.c -o build/main >> main.log 2>&1; then
+if ! $TIMEOUT "$FLOW_BIN" compile src/main.flow --lenient > main.log 2>&1; then
     echo "    self-test build failed"
     tail -5 main.log
     fail "self-test"

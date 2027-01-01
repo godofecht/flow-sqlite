@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""bench_cli.py — differential latency micro-benchmark: flow-sqlite vs sqlite3.
+"""Compare latency in flow-sqlite and sqlite3.
 
 Runs every SQL script in tests/corpus/ through both engines (fresh database
 per script, disk-backed for both) and times each one. Reports per-script and
 per-statement latencies after subtracting process-startup overhead, and the
 flow/sqlite ratio for both, aggregated with a geometric mean.
 
-Run counts are configurable (default: 1 warm-up + 9 timed, taking the
-median — the median is robust to scheduler stalls without being biased by
-startup variance).
+By default, the benchmark reports the median of nine timed runs after one warm-up.
 
 Usage:
     python3 tests/bench_cli.py [--reps N] [--quick] [script.sql ...]
@@ -25,38 +23,15 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPUS = os.path.join(ROOT, "tests", "corpus")
-REPL_SRC = os.path.join(ROOT, "src", "repl.flow")
-FLOW = os.environ.get("FLOW", os.path.expanduser("~/flow/flow"))
-BUILD = os.path.join(os.path.expanduser("~/flow"), "build", "repl")
+from difftest import BUILD, ensure_built
 SQLITE3 = os.environ.get("SQLITE3", "sqlite3")
 TIMEOUT = 300
 
 
-def stale() -> bool:
-    """True when any src/*.flow is newer than the built REPL binary."""
-    if not os.path.exists(BUILD):
-        return True
-    bt = os.path.getmtime(BUILD)
-    return any(os.path.getmtime(p) > bt for p in glob.glob(os.path.join(ROOT, "src", "*.flow")))
-
-
-def ensure_built():
-    if not stale():
-        return
-    print("rebuilding flow REPL binary (src changed)...", flush=True)
-    env = dict(os.environ, FLOW_HOST="python")
-    subprocess.run([FLOW, "run", REPL_SRC], cwd=ROOT, env=env,
-                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, timeout=TIMEOUT, check=True)
-
-
 def run_flow(sql: bytes, cwd: str) -> float:
-    """Wall time for one flow REPL run over `sql` in a fresh db state.
-    The REPL always uses repl.db in its cwd, so delete it first — otherwise
-    a second rep of a CREATE-heavy script would hit "already exists" error
-    paths and under-report latency. The exit code is ignored: scripts may
-    contain expected errors (the corpus exercises error paths), and we are
-    timing, not validating."""
+    """Time a fresh database so repeated CREATE statements do the same work.
+    The corpus includes expected errors. The differential suite checks results.
+    """
     db = os.path.join(cwd, "repl.db")
     for side in ("repl.db-journal", "repl.db"):
         p = os.path.join(cwd, side)
@@ -81,10 +56,7 @@ def run_sqlite(sql: bytes, db: str) -> float:
 
 
 def timed(fn, *args, reps: int) -> float:
-    """One warm-up run, then reps timed runs; return the median (ms).
-    The median is robust to the occasional scheduler stall; the min is
-    biased low for the engine with the higher startup (its added work is a
-    smaller fraction of the total, so min-of-total collapses toward startup)."""
+    """Return the median runtime in milliseconds after a warm-up."""
     fn(*args)  # warm-up
     samples = [fn(*args) for _ in range(reps)]
     return statistics.median(samples)
@@ -106,7 +78,7 @@ def gen_deepsplit(rows: int = 100_000, batch: int = 200,
     in rowid order, then VACUUM. Ascending INTEGER PRIMARY KEY inserts always
     land on the right-most leaf, so a tree this size (with a ~40-byte text
     column forcing many rows per page) grows deep enough to split the root
-    several times — the workload the corpus scripts never reach.
+    several times, the workload the corpus scripts never reach.
 
     The inserts are wrapped in BEGIN/COMMIT so both engines pay one journal
     transaction instead of a per-statement fsync (how a real bulk load
@@ -115,7 +87,7 @@ def gen_deepsplit(rows: int = 100_000, batch: int = 200,
     string, so line-loop overhead is amortized away and the benchmark times
     engine work. Rows go in as multi-row VALUES INSERTs of `batch` tuples
     each (200 = ~9 KB/statement; the engine's per-statement journal flush is
-    the pageio hot spot, so larger batches amortize it — the phase probe
+    the pageio hot spot, so larger batches amortize it, the phase probe
     measured 43 ms -> 20 ms pageio going 40 -> 200 tuples/statement).
     Returns (sql, nstatements)."""
     pad = "'abcdefghijklmnopqrstuvwxyz0123456789'"
@@ -191,7 +163,7 @@ def main(argv):
 
     # startup baseline: one bracketing pair per script (measured immediately
     # before and after its timed runs) so background load is shared between
-    # the baseline and the work — a single global baseline drifts with the
+    # the baseline and the work, a single global baseline drifts with the
     # machine and makes small scripts look negative/zero.
     def measure_startup():
         return timed(run_flow, b"", tempfile.mkdtemp(prefix="flowbm-"), reps=args.reps)

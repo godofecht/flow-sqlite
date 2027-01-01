@@ -31,7 +31,7 @@ import sqlite.tokenizer {
     TK_EOF, TK_NUMBER, TK_STRING, TK_WORD
 }
 import sqlite.ast {
-    NameBuf, Expr, CorrFrame, ColDef, CteClause, CreateStmt, InsertStmt, SelectStmt,
+    NameBuf, Expr, CorrFrame, Row, ColDef, CteClause, CreateStmt, InsertStmt, SelectStmt,
     DropStmt, UpdateStmt, DeleteStmt, CreateIndexStmt, DropIndexStmt, Stmt,
     AlterStmt, TriggerStmt, AttachStmt, DetachStmt, ExplainStmt,
     SCHEMA_ANY, SCHEMA_MAIN, SCHEMA_TEMP, SCHEMA_ATTACH,
@@ -70,7 +70,7 @@ import sqlite.ast {
 }
 import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free, parser_reset, p_parse_expr_export, p_row_width, p_err_num, fname_lower, strict_type_ok }
 import sqlite.dbtypes {
-    Database, Row, Table, Index, View, Trigger, Savepoint, ResultBuf,
+    Database, Table, Index, View, Trigger, Savepoint, ResultBuf,
     db_init, db_set_err, find_table, find_table_sc, find_index, find_index_sc,
     find_view, find_view_sc, find_trigger, find_trigger_sc,
     db_schema_file, db_schema_seq, db_find_attach, attacharr_grow,
@@ -1750,7 +1750,7 @@ function load_index(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
         db_set_err(db, "malformed database schema")
         return 1
     }
-    let mut sqlbuf: string = malloc((vals[4].tlen + 1) as i64) as string
+    let mut sqlbuf: ptr<u8> = malloc((vals[4].tlen + 1) as i64) as ptr<u8>
     let mut k: i32 = 0
     while k < vals[4].tlen {
         sqlbuf[k] = vals[4].txt[k]
@@ -1761,7 +1761,7 @@ function load_index(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
     p.db = db as ptr<void>
     let mut st: Stmt = zero_stmt()
     let mut pr: i32 = 0
-    if parser_tokenize(&p, sqlbuf) >= 0 {
+    if parser_tokenize(&p, sqlbuf as string) >= 0 {
         pr = parse_statement(&p, &st)
     }
     if pr == 0 or st.kind != ST_CREATE_INDEX {
@@ -1893,7 +1893,7 @@ function load_table(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
         db_set_err(db, "malformed database schema")
         return 1
     }
-    let mut sqlbuf: string = malloc((vals[4].tlen + 1) as i64) as string
+    let mut sqlbuf: ptr<u8> = malloc((vals[4].tlen + 1) as i64) as ptr<u8>
     let mut kk: i32 = 0
     while kk < vals[4].tlen {
         sqlbuf[kk] = vals[4].txt[kk]
@@ -1904,7 +1904,7 @@ function load_table(db: ptr<Database>, file: ptr<DbFile>, vals: ptr<Value>, rid:
     p.db = db as ptr<void>
     let mut st: Stmt = zero_stmt()
     let mut pr: i32 = 0
-    if parser_tokenize(&p, sqlbuf) >= 0 {
+    if parser_tokenize(&p, sqlbuf as string) >= 0 {
         pr = parse_statement(&p, &st)
     }
     if pr == 0 or st.kind != ST_CREATE {
@@ -2049,7 +2049,7 @@ function load_view(db: ptr<Database>, vals: ptr<Value>, rid: i64, schema: i32, n
         db_set_err(db, "malformed database schema")
         return 1
     }
-    let mut fullbuf: string = malloc((vals[4].tlen + 1) as i64) as string
+    let mut fullbuf: ptr<u8> = malloc((vals[4].tlen + 1) as i64) as ptr<u8>
     let mut k: i32 = 0
     while k < vals[4].tlen {
         fullbuf[k] = vals[4].txt[k]
@@ -2060,7 +2060,7 @@ function load_view(db: ptr<Database>, vals: ptr<Value>, rid: i64, schema: i32, n
     p.db = db as ptr<void>
     let mut st: Stmt = zero_stmt()
     let mut pr: i32 = 0
-    if parser_tokenize(&p, fullbuf) >= 0 {
+    if parser_tokenize(&p, fullbuf as string) >= 0 {
         pr = parse_statement(&p, &st)
     }
     if pr == 0 or st.kind != ST_CREATE_VIEW {
@@ -2108,7 +2108,7 @@ function load_trigger(db: ptr<Database>, vals: ptr<Value>, rid: i64, schema: i32
         db_set_err(db, "malformed database schema")
         return 1
     }
-    let mut sqlbuf: string = malloc((vals[4].tlen + 1) as i64) as string
+    let mut sqlbuf: ptr<u8> = malloc((vals[4].tlen + 1) as i64) as ptr<u8>
     let mut k: i32 = 0
     while k < vals[4].tlen {
         sqlbuf[k] = vals[4].txt[k]
@@ -2119,7 +2119,7 @@ function load_trigger(db: ptr<Database>, vals: ptr<Value>, rid: i64, schema: i32
     p.db = db as ptr<void>
     let mut st: Stmt = zero_stmt()
     let mut pr: i32 = 0
-    if parser_tokenize(&p, sqlbuf) >= 0 {
+    if parser_tokenize(&p, sqlbuf as string) >= 0 {
         pr = parse_statement(&p, &st)
     }
     if pr == 0 or st.kind != ST_CREATE_TRIGGER {
@@ -2278,10 +2278,11 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
             let mut fdef: FkDef = c[0].fks[fk]
             let mut ci: i32 = 0
             while ci < fdef.ncols {
+                let cname: NameBuf = fdef.cnames[ci]
                 let mut found: i32 = 0
                 let mut cc2: i32 = 0
                 while cc2 < c[0].col_count {
-                    if buf_eq_ci(fdef.cnames[ci].b, c[0].cols[cc2].name.b) == 1 {
+                    if buf_eq_ci(cname.b, c[0].cols[cc2].name.b) == 1 {
                         fdef.cidx[ci] = cc2
                         found = 1
                         break
@@ -2289,7 +2290,7 @@ function exec_create_inner(db: ptr<Database>, c: ptr<CreateStmt>, load_mode: i32
                     cc2 = cc2 + 1
                 }
                 if found == 0 {
-                    let cn: string = fdef.cnames[ci].b
+                    let cn: string = cname.b
                     db_set_err(db, "unknown column \"" + cn + "\" in foreign key definition")
                     return 1
                 }
@@ -6554,10 +6555,11 @@ function fk_resolve_parent(db: ptr<Database>, ti: i32, k: i32) -> i32 {
     } else {
         let mut i3: i32 = 0
         while i3 < f.ncols {
+            let pname: NameBuf = f.pnames[i3]
             let mut found: i32 = 0
             let mut c3: i32 = 0
             while c3 < db[0].tables[pti].col_count {
-                if buf_eq_ci(f.pnames[i3].b, db[0].tables[pti].cols[c3].name.b) == 1 {
+                if buf_eq_ci(pname.b, db[0].tables[pti].cols[c3].name.b) == 1 {
                     f.pidx[i3] = c3
                     found = 1
                     break
@@ -7387,9 +7389,10 @@ function fk_child_prepare(db: ptr<Database>, ti: i32, is_update: i32, upd_cols: 
             need = 0
             let mut c: i32 = 0
             while c < f.ncols {
+                let cname: NameBuf = f.cnames[c]
                 let mut u: i32 = 0
                 while u < upd_n {
-                    if buf_eq_ci(f.cnames[c].b, upd_cols[u].b) == 1 {
+                    if buf_eq_ci(cname.b, upd_cols[u].b) == 1 {
                         need = 1
                     }
                     u = u + 1
@@ -14436,6 +14439,8 @@ function pragma_fk_list(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf
         let f: FkDef = db[0].tables[ti].fks[nfk - 1 - id]
         let mut sq: i32 = 0
         while sq < f.ncols {
+            let cname: NameBuf = f.cnames[sq]
+            let pname: NameBuf = f.pnames[sq]
             let mut vals: ptr<Value> = valarr_alloc(8)
             vals[0] = v_int(id as i64)
             vals[1] = v_int(sq as i64)
@@ -14443,10 +14448,10 @@ function pragma_fk_list(db: ptr<Database>, pg: ptr<PragStmt>, res: ptr<ResultBuf
             if f.cidx[sq] >= 0 and f.cidx[sq] < db[0].tables[ti].col_count {
                 vals[3] = v_text(db[0].tables[ti].cols[f.cidx[sq]].name.b, 0, buf_len(db[0].tables[ti].cols[f.cidx[sq]].name.b))
             } else {
-                vals[3] = v_text(f.cnames[sq].b, 0, buf_len(f.cnames[sq].b))
+                vals[3] = v_text(cname.b, 0, buf_len(cname.b))
             }
             if f.pcol_given == 1 {
-                vals[4] = v_text(f.pnames[sq].b, 0, buf_len(f.pnames[sq].b))
+                vals[4] = v_text(pname.b, 0, buf_len(pname.b))
             } else {
                 vals[4] = v_null()
             }

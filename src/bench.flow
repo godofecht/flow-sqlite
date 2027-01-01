@@ -11,7 +11,7 @@
 #      Speedup is tree / vdbe-prep (the standard prepared comparison).
 # Timing uses the runtime's flow_rt_monotonic_ns (CLOCK_MONOTONIC).
 
-import sqlite.dbtypes { Database, Row, ResultBuf, resolve_select, rbuf_new, rbuf_free }
+import sqlite.dbtypes { Database, ResultBuf, resolve_select, rbuf_new, rbuf_free }
 import sqlite.engine {
     db_open, db_close, db_exec, exec_select_tree, exec_select_stmt, zero_stmt, stmt_free
 }
@@ -19,7 +19,7 @@ import sqlite.vdbe {
     exec_select_vdbe, compile_select, vdbe_run, Program, Vm, program_free, vm_free
 }
 import sqlite.parser { Parser, new_parser, parse_statement, parser_tokenize, parser_free }
-import sqlite.ast { Stmt, SelectStmt, ST_SELECT }
+import sqlite.ast { Row, Stmt, SelectStmt, ST_SELECT }
 import sqlite.value { v_compare, fmt_i64 }
 
 extern {

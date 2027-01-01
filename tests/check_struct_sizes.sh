@@ -15,7 +15,7 @@ C="$ROOT/${C#./}"
 DYNARR="$ROOT/src/dynarr.flow"
 
 if [ ! -f "$C" ]; then
-  echo "generated C not found: $C — run the transpiler first" >&2
+  echo "Missing $C. Run 'flow compile src/repl.flow --lenient' first." >&2
   exit 2
 fi
 

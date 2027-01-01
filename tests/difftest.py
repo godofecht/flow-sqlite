@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""difftest.py — differential harness: flow-sqlite vs the system sqlite3 CLI.
+"""Compare flow-sqlite results with the system sqlite3 CLI.
 
 Runs every SQL script in tests/corpus/ through both engines with a fresh
 database and diffs the normalized outputs. Any mismatch (wrong values,
@@ -8,10 +8,11 @@ different row counts, different error behavior) fails the run.
 Engines
 -------
 * flow-sqlite: the compiled REPL binary (build/repl in this repo, rebuilt
-  whenever any src/*.flow is newer), run against a fresh repl.db (the REPL
-  reloads that file, so deleting it per script gives a clean start). The build
-  is hermetic (Python transpiler + clang into build/, not the shared
-  ~/flow/build dir), so concurrent builds elsewhere can't collide with it.
+  with the current Flow CLI (`flow compile src/repl.flow --lenient`) whenever
+  any src/*.flow is newer), run against a fresh repl.db (the REPL reloads that
+  file, so deleting it per script gives a clean start). The build writes into
+  this checkout's build/ directory, so concurrent builds elsewhere can't
+  collide with it.
 * sqlite3: the system CLI with `-header` on `:memory:` (list mode is the
   default pipe-separated output; NULL renders as the empty string, matching
   the flow REPL).
@@ -34,7 +35,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPUS = os.path.join(ROOT, "tests", "corpus")
 REPL_SRC = os.path.join(ROOT, "src", "repl.flow")
-FLOW = os.environ.get("FLOW", os.path.expanduser("~/flow/flow"))
+FLOW = os.environ.get("FLOW", "flow")
 BUILD = os.path.join(ROOT, "build", "repl")
 SQLITE3 = os.environ.get("SQLITE3", "sqlite3")
 DB = os.path.join(ROOT, "repl.db")
@@ -177,26 +178,26 @@ def canon_sqlite(out: str):
 # Engine runners
 # ---------------------------------------------------------------------------
 def _build_hermetic():
-    """Build the REPL into build/ via the Python transpiler + clang.
+    """Build the REPL into build/ with the current Flow CLI.
 
-    Deliberately avoids the shared ~/flow/build dir and the `flow run`
-    launcher: a concurrent build elsewhere on the machine cannot clobber this
-    build, and the binary provably comes from this checkout's own tree.
+    `flow compile` writes build/repl.c and build/repl in this checkout, so a
+    concurrent build elsewhere on the machine cannot clobber this build and
+    the binary provably comes from this checkout's own tree.
     """
     build_dir = os.path.dirname(BUILD)
     os.makedirs(build_dir, exist_ok=True)
-    c_path = BUILD + ".c"
-    flow_src = os.path.join(os.path.dirname(FLOW), "src")
-    env = dict(os.environ, PYTHONPATH=flow_src)
     print("building flow REPL binary...")
-    subprocess.run([sys.executable, "-m", "flow.transpiler", REPL_SRC, "--c", "--lenient", "-o", c_path],
-                   cwd=ROOT, check=True, env=env, capture_output=True, text=True)
-    subprocess.run(["clang", "-std=c11", "-O2", "-Wno-everything", "-lm", c_path, "-o", BUILD],
-                   check=True, capture_output=True, text=True)
+    p = subprocess.run([FLOW, "compile", REPL_SRC, "--lenient"],
+                       cwd=ROOT, capture_output=True, text=True, timeout=300)
+    if p.returncode != 0:
+        sys.stderr.write(p.stdout)
+        sys.stderr.write(p.stderr)
+        raise SystemExit("flow compile failed (exit %d)" % p.returncode)
 
 
 def ensure_built():
     newest = max(os.path.getmtime(p) for p in glob.glob(os.path.join(ROOT, "src", "*.flow")))
+    newest = max(newest, os.path.getmtime(os.path.join(ROOT, "flow.toml")), os.path.getmtime(__file__))
     if os.path.exists(BUILD) and os.path.getmtime(BUILD) >= newest:
         return
     _build_hermetic()

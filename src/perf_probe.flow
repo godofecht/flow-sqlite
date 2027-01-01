@@ -21,7 +21,7 @@
 # once after `PRAGMA journal_mode=WAL;`, so the -wal path's effect on the
 # pageio/journal share of the insert phase is attributed directly.
 # Run: rm -f perf.db perf.db-journal perf.db-wal perf.db-shm && \
-#      flow run src/perf_probe.flow
+#      flow compile src/perf_probe.flow --lenient && ./build/perf_probe
 
 import sqlite.dbtypes { Database }
 import sqlite.engine { db_open, db_close, db_exec_p }

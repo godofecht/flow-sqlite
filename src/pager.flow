@@ -37,7 +37,7 @@ extern {
 # so a tiny C shim is embedded instead — the transpiler skips emitting a
 # conflicting prototype for @cEmbed functions.
 @cEmbed("#include <unistd.h>")
-@cEmbed("static inline int32_t flow_ftruncate(void* fp, int64_t len) { FILE* f = (FILE*)fp; return ftruncate(fileno(f), (off_t)len); }")
+@cEmbed("static inline int32_t flow_ftruncate(uint8_t* fp, int64_t len) { FILE* f = (FILE*)fp; return ftruncate(fileno(f), (off_t)len); }")
 
 # ---- write-ahead log (milestone 31: journal_mode=WAL) ----
 # A real sqlite WAL: the <database>-wal file is a 32-byte header followed by
@@ -527,9 +527,10 @@ export function pager_get(db: ptr<DbFile>, pageno: i32) -> ptr<u8> {
     let t0: i64 = ph_now()
     let mut i: i32 = 0
     while i < db[0].ncache {
-        if db[0].pages[i].valid == 1 and db[0].pages[i].pageno == pageno {
+        let hitp: ptr<Page> = &db[0].pages[i]
+        if hitp[0].valid == 1 and hitp[0].pageno == pageno {
             ph_add(PH_PAGEIO, ph_now() - t0)
-            return db[0].pages[i].data
+            return hitp[0].data
         }
         i = i + 1
     }
@@ -538,34 +539,34 @@ export function pager_get(db: ptr<DbFile>, pageno: i32) -> ptr<u8> {
     if db[0].next_slot >= db[0].ncache {
         db[0].next_slot = 0
     }
-    let mut p: Page = db[0].pages[slot]
-    if p.valid == 1 and p.dirty == 1 {
+    let pgp: ptr<Page> = &db[0].pages[slot]
+    if pgp[0].valid == 1 and pgp[0].dirty == 1 {
         if db[0].wok == 1 {
             # WAL mode: the wal is the only write path; the db file is only
             # touched by checkpoint/recovery
-            wal_append(db, p.pageno, p.data, 0)
+            wal_append(db, pgp[0].pageno, pgp[0].data, 0)
         } else {
             # write back the evicted page
-            let off: i64 = (p.pageno - 1) * PAGE_SIZE
+            let off: i64 = (pgp[0].pageno - 1) * PAGE_SIZE
             fseek(db[0].fp, off, 0)
-            fwrite(p.data, PAGE_SIZE, 1, db[0].fp)
+            fwrite(pgp[0].data, PAGE_SIZE, 1, db[0].fp)
         }
     }
-    db[0].pages[slot].valid = 1
-    db[0].pages[slot].dirty = 0
-    db[0].pages[slot].pageno = pageno
+    pgp[0].valid = 1
+    pgp[0].dirty = 0
+    pgp[0].pageno = pageno
     db[0].jflag[slot] = 0 - 1   # fresh page: not yet journaled for any statement
-    memset(db[0].pages[slot].data, 0, PAGE_SIZE)
+    memset(pgp[0].data, 0, PAGE_SIZE)
     let off2: i64 = (pageno - 1) * PAGE_SIZE
     fseek(db[0].fp, off2, 0)
-    let rd: i64 = fread(db[0].pages[slot].data, 1, PAGE_SIZE, db[0].fp)
+    let rd: i64 = fread(pgp[0].data, 1, PAGE_SIZE, db[0].fp)
     if db[0].wok == 1 {
         # WAL mode: the wal holds the authoritative version of any page that
         # was written since the last checkpoint — overlay its latest frame
-        wal_find(db, pageno, db[0].pages[slot].data)
+        wal_find(db, pageno, pgp[0].data)
     }
     ph_add(PH_PAGEIO, ph_now() - t0)
-    return db[0].pages[slot].data
+    return pgp[0].data
 }
 
 export function pager_dirty(db: ptr<DbFile>, pageno: i32) {
@@ -684,9 +685,10 @@ export function pager_flush(db: ptr<DbFile>) {
         # commit marker is set on the last frame at pager_commit)
         let mut i: i32 = 0
         while i < db[0].ncache {
-            if db[0].pages[i].valid == 1 and db[0].pages[i].dirty == 1 {
-                wal_append(db, db[0].pages[i].pageno, db[0].pages[i].data, 0)
-                db[0].pages[i].dirty = 0
+            let mut pgp: ptr<Page> = &db[0].pages[i]
+            if pgp[0].valid == 1 and pgp[0].dirty == 1 {
+                wal_append(db, pgp[0].pageno, pgp[0].data, 0)
+                pgp[0].dirty = 0
             }
             i = i + 1
         }
@@ -923,13 +925,14 @@ export function pager_commit(db: ptr<DbFile>) -> i32 {
         }
         let mut j: i32 = 0
         while j < db[0].ncache {
-            if db[0].pages[j].valid == 1 and db[0].pages[j].dirty == 1 {
+            let mut pgp2: ptr<Page> = &db[0].pages[j]
+            if pgp2[0].valid == 1 and pgp2[0].dirty == 1 {
                 let mut ic: i32 = 0
                 if j == lastidx {
                     ic = 1
                 }
-                wal_append(db, db[0].pages[j].pageno, db[0].pages[j].data, ic)
-                db[0].pages[j].dirty = 0
+                wal_append(db, pgp2[0].pageno, pgp2[0].data, ic)
+                pgp2[0].dirty = 0
             }
             j = j + 1
         }

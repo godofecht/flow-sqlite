@@ -357,6 +357,23 @@ export struct WinSpec {
     is_named: i32        # 1 if this slot is a WINDOW-clause named definition
 }
 
+# A Row is a heap cell array (width varies: a table's column count, or the
+# summed widths of every FROM table for a joined row). Rows are shallow-copied
+# by struct assignment (the cells pointer is shared), so a row that is mutated
+# after a copy must be cloned first (row_clone); see the ownership rules in
+# engine.flow / vdbe.flow. Defined here (before CorrFrame) because CorrFrame
+# embeds one by value and ast.flow is compiled before dbtypes.flow.
+export struct Row {
+    cells: ptr<Value>,
+    cap: i32,
+    rowid: i64,
+    # per-FROM-table rowids for joined rows: rids[k] is the rowid of the k-th
+    # FROM table (v_null() when a LEFT/RIGHT/FULL join padded that table with
+    # no match). null for ordinary (single-table / result) rows; nrid = 0.
+    rids: ptr<Value>,
+    nrid: i32
+}
+
 export struct CorrFrame {
     ntis: i32,
     tis: ptr<i32>,          # heap copies (owned by the frame)

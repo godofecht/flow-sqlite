@@ -115,6 +115,10 @@ extern {
     function printf(fmt: string, val: i64) -> i32
     function malloc(size: i64) -> ptr<void>
     function realloc(p: ptr<void>, size: i64) -> ptr<void>
+    # statement lifecycle helpers defined in engine.flow (declared here as C
+    # forward prototypes so the parser's generated C sees them before use)
+    function zero_stmt() -> Stmt
+    function stmt_free(s: ptr<Stmt>) -> void
 }
 
 # ============================================================================
@@ -5494,7 +5498,8 @@ function parse_fk_clause(p: ptr<Parser>, s: ptr<Stmt>, child: ptr<NameBuf>, nchi
     if p_accept_op(p, "(") == 1 {
         let mut k: i32 = 0
         while k < 16 {
-            if p_read_name(p, f.pnames[k].b, 127) == 0 {
+            let pnb: ptr<NameBuf> = &f.pnames[k]
+            if p_read_name(p, pnb[0].b, 127) == 0 {
                 return 0
             }
             if p_accept_op(p, ",") == 1 {
